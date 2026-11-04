@@ -88,7 +88,7 @@ class ModelPolicyTest(unittest.TestCase):
         app.config = config
         app.proxy = self.proxy
         app.policy = self.policy
-        app.ultrafast_auth_ids = []
+        app.ultrafast_auth_ids = None
         app.snapshot = {'updated_at': updated_at, 'accounts': accounts}
         return app
 
@@ -166,6 +166,17 @@ class ModelPolicyTest(unittest.TestCase):
         self.assertEqual(restarted.codex_catalog('0.166.0'), good)
         self.assertEqual(restarted.codex_catalog('0.167.0'), good)
 
+    def test_empty_inventory_after_startup_keeps_last_good_catalog(self):
+        self.proxy.get_models = lambda provider, version: [{'slug': 'gpt-6.1-sol'}]
+        app = self.app({}, [{'provider': 'codex', 'enabled': True, 'models': ['gpt-6.1-sol']}])
+        good = app.codex_catalog('0.166.0')
+        self.proxy.get_models = lambda provider, version: []
+        self.assertEqual(app.codex_catalog('0.166.0'), good)
+        self.proxy.get_models = lambda provider, version: [{'slug': 'gpt-6.1-sol'}]
+        app.snapshot = {'updated_at': 2, 'accounts': [{'provider': 'codex', 'enabled': True, 'models': []}]}
+        self.assertEqual(app.codex_catalog('0.166.0'), good)
+        self.assertEqual(json.loads(app.catalog_file.read_text())['0.166.0'], good)
+
     def test_ultrafast_entitlement_evidence(self):
         native = {'gpt-6.1-sol': [{'id': 'priority'}, {'id': 'ultrafast'}], 'gpt-6.1-terra': [{'id': 'priority'}]}
         models = ['gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.1-terra']
@@ -192,7 +203,13 @@ class ModelPolicyTest(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text()), {'fast_auth_ids': ['a']})
         unconfigured = self.app({}, [])
         unconfigured.publish_tier_policy(['x'])
-        self.assertEqual(unconfigured.ultrafast_auth_ids, [])
+        self.assertIsNone(unconfigured.ultrafast_auth_ids)
+
+    def test_first_publish_clears_policy_left_by_an_earlier_run(self):
+        path = Path(self.temporary.name) / 'tier-policy.json'
+        path.write_text(json.dumps({'ultrafast_auth_ids': ['old'], 'ultrafast_auth_id': 'old', 'fast_auth_ids': ['a']}))
+        self.app({'tier_policy_path': str(path)}, []).publish_tier_policy([])
+        self.assertEqual(json.loads(path.read_text()), {'fast_auth_ids': ['a']})
 
 if __name__ == '__main__':
     unittest.main()
