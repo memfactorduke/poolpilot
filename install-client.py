@@ -49,6 +49,10 @@ def main():
         candidate = staging / 'PoolPilot.app'
         subprocess.run([str(ROOT / 'menu/build.sh'), str(candidate), hub], check=True,
                        env={**os.environ, 'POOLPILOT_PYTHON': sys.executable})
+        # Configure clients before stopping the running menu, so a config error leaves it running.
+        if not args.menu_only:
+            subprocess.run([sys.executable, str(ROOT / 'install-clients.py'), str(args.key_file.resolve()),
+                            '--defaults', '--catalog', hub + '/codex/models', '--inference', inference], check=True)
         subprocess.run(['launchctl', 'bootout', f'gui/{os.getuid()}/local.poolpilot.menu'], capture_output=True)
         subprocess.run(['pkill', '-TERM', '-f', str(destination / 'Contents/MacOS/PoolPilot')], capture_output=True)
         deadline = time.monotonic() + 5
@@ -65,9 +69,6 @@ def main():
             if previous.exists():
                 previous.rename(destination)
             raise
-        if not args.menu_only:
-            subprocess.run([sys.executable, str(ROOT / 'install-clients.py'), str(args.key_file.resolve()),
-                            '--defaults', '--catalog', hub + '/codex/models', '--inference', inference], check=True)
         agents = home / 'Library/LaunchAgents'
         agents.mkdir(parents=True, exist_ok=True)
         agent = agents / 'local.poolpilot.menu.plist'
