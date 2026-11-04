@@ -242,10 +242,16 @@ class PoolController(mb.Controller):
         for url in urls:
             parsed = urlsplit(str(url.absoluteString()))
             query = parse_qs(parsed.query)
-            if parsed.scheme != 'poolpilot' or parsed.netloc != 'reauth' or query.get('hub') != [BASE]:
+            if parsed.scheme != 'poolpilot' or parsed.netloc not in {'reauth', 'add'} or query.get('hub') != [BASE]:
                 continue
-            identifier = query.get('account', [''])[0]
-            self.reauthenticate(identifier)
+            if parsed.netloc == 'add':
+                provider = query.get('provider', [''])[0]
+                label = query.get('label', [''])[0].strip()
+                if provider in {'codex', 'claude'} and 1 <= len(label) <= 80:
+                    self.signin.start({'provider': provider, 'label': label})
+            else:
+                identifier = query.get('account', [''])[0]
+                self.reauthenticate(identifier)
 
     @mb.objc.python_method
     def open_signin_url(self, url):

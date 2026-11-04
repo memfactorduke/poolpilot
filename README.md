@@ -16,7 +16,7 @@ cd poolpilot
 
 Use `--menu-only` to install the menu without changing Codex or Claude Code configuration. The installer preserves existing client settings in timestamped backups, installs the menu in `~/Applications`, and configures login startup. The key file is the hub's inference client key. Keep it out of Git. Provider OAuth credentials and the management key stay on the hub.
 
-The menu includes account quotas, Compact/Full views, account actions, Open Web UI, Settings, and Quit. The account pool is the default web page. Model and routing controls can be expanded there independently of the menu.
+The menu includes account quotas, Compact/Full views, account actions, Open Web UI, Settings, and Quit. The account pool is the default web page. The web UI controls account sign-in and shared model availability.
 
 ## Reauthenticate an account
 
@@ -24,11 +24,19 @@ Click an account in the menu and choose **Reauthenticate…**. PoolPilot opens p
 
 The account pool also has **Reauthenticate…**. **Open PoolPilot** uses the installed native helper. **Sign in in browser** works without the helper. Complete provider sign-in, then paste the final localhost callback URL into the dialog. The local callback page may fail to load when the helper is absent. Close the dialog to cancel. Sessions expire after about five minutes. Success requires the proxy to report both persistence and adoption under the original credential ID.
 
+## Add accounts and choose models
+
+Choose **Add account** in the account pool, select Codex or Claude, and enter a recognizable name. Sign in through the native helper or browser callback flow. The credential is stored and adopted on the hub. An existing account keeps its operator settings and name. New names persist in the dashboard state directory.
+
+The **Models** page shows the full discovered inventory, including disabled entries. Each switch changes the proxy's persisted OAuth exclusions. Connected devices share this catalog through the inference API and the Codex desktop catalog endpoint. Restart Codex desktop or other clients with a cached model picker to load new availability. The bundled app-server keeps an in-memory catalog across repeated picker reads. Existing conversations retain their selected model until a new request applies the hub's current routing configuration.
+
+The first deployment disables GPT 6 Sol, GPT 6 Luna, the three GPT 5.6 chat models, and Claude Fable 5/5.1. The three current Codex chat models remain enabled. Image generation and the internal review model retain their existing availability. Newly discovered entries follow the current exclusion rules, including the GPT 5.6 and Claude Fable family rules. Later restarts preserve operator changes. Concurrent configuration edits use the proxy's ETag and reject stale changes.
+
 ## Hub deployment and upstream
 
-`proxy/upstream.json` pins the exact upstream commit and archive checksum. `proxy/build.sh` downloads it, verifies the archive, applies our two patches, and builds the proxy with Go 1.26 or newer. `scheduler/build.sh` builds the separate macOS tier scheduler plugin. The scheduler selects only the entitlement-verified credential for Ultrafast and rejects incompatible pinned turns.
+`proxy/upstream.json` pins the exact upstream commit and archive checksum. `proxy/build.sh` downloads it, verifies the archive, applies our three patches, and builds the proxy with Go 1.26 or newer. `scheduler/build.sh` builds the separate macOS tier scheduler plugin. The scheduler selects only the entitlement-verified credential for Ultrafast and rejects incompatible pinned turns.
 
-The dashboard runs `python3 dashboard.py /absolute/private/path/dashboard.json` on loopback. Start from `config.example.json`, fill in private file paths and authorized Tailscale users, and keep the real configuration outside this checkout. Publish only the private dashboard and inference ports through Tailscale Serve. ClickHouse and the management API stay local. Existing installations can replace the application files and restart the dashboard without restarting inference.
+The dashboard runs `python3 dashboard.py /absolute/private/path/dashboard.json` on loopback. Start from `config.example.json`, fill in private file paths and authorized Tailscale users, and keep the real configuration outside this checkout. Publish only the private dashboard and inference ports through Tailscale Serve. ClickHouse and the management API stay local. Dashboard-only updates can replace application files and restart the dashboard. This version also requires the rebuilt proxy for new Claude account sign-in outcome reporting. Restart inference after replacing that binary.
 
 The dashboard account metadata accepts `label`, `plan`, and `weight` per canonical credential filename. The native menu reads those values from the hub, so every client uses the same account roster and quota weights. Unknown capacity remains uncounted until configured.
 
@@ -39,14 +47,14 @@ Session affinity binds a provider, session identity, and model to an account. Th
 ## Verification
 
 ```sh
-python3 -m unittest test_reauth.py test_traces.py
+python3 -m unittest test_model_policy.py test_reauth.py test_traces.py
 ./scheduler/build.sh
 python3 scheduler/test_scheduler.py
 ```
 
-Reauth tests exercise targeted sessions, owner isolation, callback validation, retries, expiry, adoption, and the real local HTTP callback receiver. Live provider consent still requires signing in to the intended account.
+Tests exercise model persistence, concurrent edits, disabled-model discovery, account creation, targeted sessions, owner isolation, callback validation, retries, expiry, adoption, and the real local HTTP callback receiver. Live provider consent still requires signing in to the intended account.
 
-Full traces up to 32 MiB are ingested into ClickHouse. Oversized traces are reported as deferred and stay unacknowledged in the existing disk spool, subject to its retention policy. Ultrafast remains hidden until the provider actually returns the Ultrafast tier. Current native requests from the entitled seat return Standard for both Sol and Astra.
+Full traces up to 32 MiB are ingested into ClickHouse. Oversized traces are reported as deferred and stay unacknowledged in the existing disk spool, subject to its retention policy. The November 4 paired FD_MF throughput check measured faster generation for requested Ultrafast on Sol and Astra even while both response tiers reported `default`. Catalog exposure uses the hub configuration’s `ultrafast_models` and the entitlement-verified account’s `ultrafast` flag. Sol and Astra are speed tiers of their existing model entries.
 
 ## Third-party code
 

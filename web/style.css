@@ -65,3 +65,16 @@ dialog::backdrop{background:#101b17a0}
 dialog header{display:flex;justify-content:space-between;align-items:center;gap:10px}
 pre{background:var(--bg);border:1px solid var(--line);padding:12px;border-radius:10px;font-size:12px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;max-height:66vh;overflow:auto}
 @media(max-width:620px){.top{padding:9px 12px;gap:8px}.brand span{display:none}nav button{padding:6px 8px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}main{padding:27px 14px}.hero{align-items:start}.hero .button{margin-top:7px}}
+
+.account-bottom{flex-wrap:wrap}
+.model-id{display:block;color:var(--muted);font-size:11px;overflow-wrap:anywhere}
+.model-disabled td{color:var(--muted)}
+input[role="switch"]{width:35px;height:20px;accent-color:var(--green);cursor:pointer}
+input[role="switch"]:disabled{cursor:wait}
+#models .filters{margin-top:15px}
+#add,#signin{width:min(600px,calc(100vw - 30px))}
+#signin p{margin-top:16px}
+.account-form{display:grid;gap:16px;margin-top:20px}
+.account-form label{display:grid;gap:5px}
+.account-form input,.account-form select{padding:9px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.account-form p{color:var(--muted);font-size:13px}

@@ -6,6 +6,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -13,9 +14,11 @@ from threading import Event, Lock, Thread
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 
 import traces
 from reauth import Reauth, ReauthError
+from model_policy import ModelPolicy, excluded
 
 WEB = Path(__file__).resolve().parent / "web"
 MANAGEMENT = "/v8/management"
@@ -65,11 +68,36 @@ class Proxy:
         data = json.loads(http(self.url + path, headers))
         return data.get("models", data.get("data", []))
 
+    def inventory(self, provider):
+        catalog = {model.get('slug') or model.get('id'): model for model in self.get_models(provider)}
+        models = []
+        for definition in self.manage('/routing/model-definitions/' + provider).get('models', []):
+            model = {**definition, **catalog.get(definition['id'], {})}
+            models.append({key: model[key] for key in ('id', 'slug', 'display_name', 'service_tiers') if key in model})
+        return models
+
     def manage(self, path, method="GET", body=None, timeout=12):
         headers = {"Authorization": f"Bearer {self.admin_key}", "Content-Type": "application/json"}
         raw = http(self.url + MANAGEMENT + path, headers, method,
                    json.dumps(body).encode() if body is not None else None, timeout)
         return json.loads(raw) if raw else {}
+
+    def configuration(self):
+        headers = {"Authorization": f"Bearer {self.admin_key}"}
+        with urlopen(Request(self.url + MANAGEMENT + '/config', headers=headers), timeout=12) as response:
+            return json.load(response), response.headers['ETag']
+
+    def configure_exclusions(self, rules, revision):
+        headers = {"Authorization": f"Bearer {self.admin_key}", "Content-Type": "application/json", "If-Match": revision}
+        request = Request(self.url + MANAGEMENT + '/config/oauth/excluded-models',
+                          headers=headers, method='PATCH', data=json.dumps(rules).encode())
+        try:
+            with urlopen(request, timeout=12) as response:
+                response.read()
+        except HTTPError as error:
+            if error.code == 412:
+                raise ReauthError(409, 'Proxy configuration changed. Refresh and try again.') from error
+            raise
 
     def quota(self, provider, auth_index, account_id):
         headers = {"Authorization": "Bearer $TOKEN$", "Accept": "application/json"}
@@ -130,7 +158,30 @@ class Dashboard:
         self.ingest_ok = False
         self.deferred_oversize_traces = 0
         self.db_ready = False
-        self.reauth = Reauth(self.proxy, self.resolve_account, self.refresh.set)
+        self.label_lock = Lock()
+        self.labels_file = self.state / 'account-labels.json'
+        if self.labels_file.exists():
+            self.labels = {**json.loads(self.labels_file.read_text()), **self.labels}
+        self.policy = ModelPolicy(self.proxy, self.state)
+        self.reauth = Reauth(self.proxy, self.resolve_account, self.refresh.set, self.adopt_account)
+
+    def adopt_account(self, auth_id, provider, label):
+        records = self.proxy.manage('/credentials')['files']
+        target = next((row for row in records if row.get('id', row.get('name')) == auth_id
+                       and (row.get('provider') or row.get('type')) == provider), None)
+        if target is None or target.get('requires_sign_in'):
+            raise ReauthError(502, 'The new credential is not active on the proxy host.')
+        with self.label_lock:
+            if target['name'] not in self.labels:
+                labels = {**self.labels, target['name']: {'label': label}}
+                temporary = self.labels_file.with_suffix('.tmp')
+                with temporary.open('w', opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
+                    json.dump(labels, output)
+                    output.flush()
+                    os.fsync(output.fileno())
+                temporary.replace(self.labels_file)
+                self.labels = labels
+        return account_id(target)
 
     def resolve_account(self, identifier):
         for record in self.proxy.manage('/credentials')['files']:
@@ -147,12 +198,10 @@ class Dashboard:
         quota_cache = {}
         while True:
             try:
+                self.policy.initialize()
                 files = self.proxy.manage("/credentials")["files"]
                 models = {
-                    provider: [
-                        {key: model[key] for key in ("slug", "id", "display_name", "service_tiers") if key in model}
-                        for model in self.proxy.get_models(provider)
-                    ]
+                    provider: self.proxy.inventory(provider)
                     for provider in ("codex", "claude")
                 }
                 rows = []
@@ -186,9 +235,6 @@ class Dashboard:
                                  "status": "Sign-in required" if file.get("requires_sign_in") else file.get("status", "unknown"),
                                  "ultrafast": bool(seat.get("ultrafast")), "models": [item["id"] for item in record_models],
                                  "quota": old[1]})
-                for provider, catalog in models.items():
-                    registered = {model for row in rows if row["provider"] == provider for model in row["models"]}
-                    models[provider] = [model for model in catalog if (model.get("slug") or model.get("id")) in registered]
                 with self.lock:
                     self.snapshot = {"accounts": rows, "models": models, "proxy_ok": True, "updated_at": int(time.time())}
                 if quota_jobs:
@@ -239,7 +285,11 @@ class Dashboard:
     def status(self):
         with self.lock:
             snapshot = json.loads(json.dumps(self.snapshot))
-        return {**snapshot, "trace_storage_ok": self.ingest_ok, "last_trace_import": self.last_import,
+        rules, revision = self.policy.read()
+        for provider, catalog in snapshot['models'].items():
+            for model in catalog:
+                model['enabled'] = not excluded(model.get('slug') or model.get('id'), rules.get(provider, []))
+        return {**snapshot, 'model_revision': revision, "trace_storage_ok": self.ingest_ok, "last_trace_import": self.last_import,
                 'hub_name': self.config.get('name', 'PoolPilot'),
                 "deferred_oversize_traces": self.deferred_oversize_traces,
                 "last_catalog_refresh": self.last_catalog_refresh,
@@ -255,18 +305,17 @@ class Dashboard:
         eligible = {model for account in seats for model in account["models"]}
         ultra_models = set(self.config.get("ultrafast_models", []))
         ultra_models &= {model for account in seats if account["ultrafast"] for model in account["models"]}
+        rules, _ = self.policy.read()
         models = []
         for model in self.proxy.get_models("codex", version):
             slug = model.get("slug")
-            if slug not in eligible:
+            if slug not in eligible or excluded(slug, rules.get('codex', [])):
                 continue
             if slug in ultra_models:
                 tiers = [tier for tier in model.get("service_tiers", []) if tier.get("id") != "ultrafast"]
                 tiers.append({"id": "ultrafast", "name": "Ultrafast", "description": "Routed only to the entitled seat"})
                 model = {**model, "service_tiers": tiers}
             models.append(model)
-        if not models:
-            raise OSError("Codex inventory unavailable")
         return {"models": models}
 
     def reserve(self, identifier, reserve):
@@ -404,11 +453,24 @@ class Handler(BaseHTTPRequestHandler):
                 self.app.refresh.set()
                 self.respond(202, {"queued": True})
                 return
+            if self.path == '/api/models':
+                provider = body.get('provider')
+                if not isinstance(provider, str):
+                    raise ValueError('Invalid provider')
+                with self.app.lock:
+                    inventory = list(self.app.snapshot['models'].get(provider, []))
+                result = self.app.policy.update(provider, body.get('id'), body.get('enabled'), body.get('revision'), inventory)
+                self.app.refresh.set()
+                self.respond(200, result)
+                return
             match = re.fullmatch(r"/api/accounts/([0-9a-f]{24})/reserve", self.path)
             if match:
                 self.respond(200, self.app.reserve(match[1], body.get("reserve")))
                 return
             owner = self.headers.get('Tailscale-User-Login', '').casefold()
+            if self.path == '/api/accounts/add':
+                self.respond(200, self.app.reauth.create(body.get('provider'), body.get('label'), owner))
+                return
             match = re.fullmatch(r'/api/accounts/([0-9a-f]{24})/reauth', self.path)
             if match:
                 self.respond(200, self.app.reauth.start(match[1], owner))

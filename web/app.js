@@ -106,12 +106,36 @@ function showModels() {
       const ultrafast = accounts.some(a => a.ultrafast) && snapshot.ultrafast_models.includes(id);
       const fast = (model.service_tiers ?? []).some(tier => tier.id === "priority");
       const speed = ultrafast ? "Ultrafast" : fast ? "Fast" : "Standard";
-      const row = node("tr");
-      for (const value of [id, provider, accounts.map(a => a.label).join(", ") || "Catalog only", speed]) row.append(node("td", value));
+      const row = node("tr", undefined, model.enabled ? "" : "model-disabled");
+      const availability = node("td");
+      const toggle = node("input");
+      toggle.type = "checkbox";
+      toggle.checked = model.enabled;
+      toggle.setAttribute("role", "switch");
+      toggle.setAttribute("aria-label", `Enable ${model.display_name || id} on all devices`);
+      toggle.addEventListener("change", async () => {
+        toggle.disabled = true;
+        try {
+          await request("/api/models", {provider, id, enabled: toggle.checked, revision: snapshot.model_revision});
+          notice(`${model.display_name || id} ${toggle.checked ? "enabled" : "disabled"} on the shared proxy.`);
+          await refresh();
+        } catch (error) {
+          toggle.checked = model.enabled;
+          notice(error.message);
+          await refresh();
+        } finally { toggle.disabled = false; }
+      });
+      availability.append(toggle);
+      const name = node("td");
+      name.append(node("strong", model.display_name || id), node("small", id, "model-id"));
+      row.append(availability, name);
+      for (const value of [provider, (model.enabled ? accounts.map(a => a.label).join(", ") || "No ready account" : "Disabled globally"), speed]) row.append(node("td", value));
       rows.push(row);
     }
   }
   element("model-rows").replaceChildren(...rows);
+  const all = Object.values(snapshot.models).flat();
+  element("model-count").textContent = `${all.filter(model => model.enabled).length} of ${all.length} enabled`;
   element("catalog-time").textContent = `Last upstream catalog refresh ${stamp(snapshot.last_catalog_refresh)}`;
 }
 
@@ -185,7 +209,7 @@ async function loadTraces(append) {
 
 const pages = {
   pool: ["Account pool", "Check seats, quota windows, and which accounts are in reserve."],
-  models: ["Model catalog", "See what the gateway advertises and which seats can serve it."],
+  models: ["Model catalog", "Choose which models your connected apps can use."],
   traces: ["Request traces", "Inspect the request path, account, speed tier, and full captured payloads."],
 };
 
@@ -219,26 +243,30 @@ setInterval(refresh, 15000);
 selectPage(location.hash.slice(1));
 
 function openSignIn(account) {
-  element("signin-title").textContent = `Reauthenticate ${account.label}`;
-  element("signin-native").href = `poolpilot://reauth?${new URLSearchParams({hub: location.origin, account: account.id})}`;
+  const adding = !account.id;
+  element("signin-title").textContent = `${adding ? "Add" : "Reauthenticate"} ${account.label}`;
+  const action = adding ? "add" : "reauth";
+  const parameters = adding ? {provider: account.provider, label: account.label} : {account: account.id};
+  element("signin-native").href = `poolpilot://${action}?${new URLSearchParams({hub: location.origin, ...parameters})}`;
   element("signin-native").hidden = false;
   element("signin-browser").hidden = false;
   element("signin-browser").onclick = () => startBrowserSignIn(account);
   element("signin-manual").hidden = true;
-  element("signin-state").textContent = "Open PoolPilot for automatic sign-in on this computer. Your proxy host saves the renewed credential.";
+  element("signin-state").textContent = "Open PoolPilot for automatic sign-in on this computer. Your proxy host saves the account credential.";
   element("signin").showModal();
 }
 
 async function startBrowserSignIn(account) {
   element("signin-browser").disabled = true;
   try {
-    signInSession = await request(`/api/accounts/${account.id}/reauth`, {});
+    signInSession = account.id ? await request(`/api/accounts/${account.id}/reauth`, {}) :
+      await request("/api/accounts/add", {provider: account.provider, label: account.label});
     element("signin-native").hidden = true;
     element("signin-browser").hidden = true;
     element("signin-link").href = signInSession.url;
     element("signin-manual").hidden = false;
     element("signin-callback").value = "";
-    element("signin-state").textContent = "Sign in with this account and workspace. Paste the final localhost callback URL below, including when the browser says it cannot connect.";
+    element("signin-state").textContent = `${account.id ? "Sign in with the original account and workspace." : "Sign in to the account you want to add."} Paste the final localhost callback URL below, including when the browser says it cannot connect.`;
     signInPoll = setInterval(pollSignIn, 2000);
   } catch (error) { element("signin-state").textContent = error.message; }
   finally { element("signin-browser").disabled = false; }
@@ -251,9 +279,9 @@ async function pollSignIn() {
     if (state.status === "wait") return;
     clearInterval(signInPoll);
     element("signin-manual").hidden = true;
-    element("signin-state").textContent = state.status === "ok" ? "Reauthenticated on the proxy host." :
+    element("signin-state").textContent = state.status === "ok" ? "Account saved and active on the proxy host." :
       state.status === "expired" ? "Sign-in expired. Close this window and try again." :
-      "Sign-in failed. Use the original account and workspace, then try again.";
+      "Sign-in could not be verified. Close this window and try again.";
     signInSession = null;
     refresh();
   } catch (error) { element("signin-state").textContent = error.message; }
@@ -282,4 +310,14 @@ element("signin").addEventListener("close", async () => {
     try { await request(`/api/reauth/${id}/cancel`, {}); }
     catch (error) { notice(error.message); }
   }
+});
+
+element("add-account").addEventListener("click", () => element("add").showModal());
+element("close-add").addEventListener("click", () => element("add").close());
+element("add-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const label = element("add-label").value.trim();
+  if (!label) return;
+  element("add").close();
+  openSignIn({provider: element("add-provider").value, label});
 });

@@ -28,6 +28,7 @@ class Session:
     expires_at: float
     status: str = 'wait'
     callback_received: bool = False
+    label: str = ''
 
 
 def callback_url(value, provider, state):
@@ -52,10 +53,11 @@ def callback_url(value, provider, state):
 
 
 class Reauth:
-    def __init__(self, proxy, resolve, changed):
+    def __init__(self, proxy, resolve, changed, adopt=None):
         self.proxy = proxy
         self.resolve = resolve
         self.changed = changed
+        self.adopt = adopt
         self.sessions = {}
         self.lock = Lock()
 
@@ -76,9 +78,17 @@ class Reauth:
 
     def _view(self, identifier, session):
         return {'id': identifier, 'status': session.status, 'provider': session.provider,
-                'expires_at': session.expires_at, 'account_id': session.account}
+                'expires_at': session.expires_at, 'account_id': session.account,
+                'action': 'reauth' if session.name else 'add'}
 
-    def start(self, account, owner):
+    def create(self, provider, label, owner):
+        if not isinstance(provider, str) or provider not in CALLBACKS or not isinstance(label, str) or not 1 <= len(label.strip()) <= 80:
+            raise ReauthError(400, 'Choose Codex or Claude and an account name of 1–80 characters.')
+        if any(ord(character) < 32 for character in label):
+            raise ReauthError(400, 'Account names must use printable characters.')
+        return self.start(None, owner, provider, label.strip())
+
+    def start(self, account, owner, provider=None, label=''):
         with self.lock:
             now = time.time()
             for identifier, session in list(self.sessions.items()):
@@ -86,22 +96,24 @@ class Reauth:
                     if session.status == 'wait':
                         self._cancel(session)
                     del self.sessions[identifier]
-                elif session.account == account and session.status == 'wait':
+                elif (session.account == account and session.status == 'wait'
+                      and (account is not None or session.provider == provider)):
                     if session.owner == owner:
                         return {**self._view(identifier, session), 'url': session.url}
                     raise ReauthError(409, 'This account already has a sign-in in progress.')
-            target = self.resolve(account)
-            provider = target.get('provider') or target.get('type')
+            target = self.resolve(account) if account is not None else {}
+            provider = (target.get('provider') or target.get('type')) if target else provider
             if provider not in CALLBACKS:
                 raise ReauthError(400, 'Browser reauthentication is not supported for this account.')
-            result = self.proxy.manage('/oauth/auth-url?' + urlencode({
-                'provider': provider, 'name': target['name'], 'is_webui': 'false',
-            }))
+            parameters = {'provider': provider, 'is_webui': 'false'}
+            if target:
+                parameters['name'] = target['name']
+            result = self.proxy.manage('/oauth/auth-url?' + urlencode(parameters))
             state, url = result.get('state'), result.get('url')
             try:
                 parsed = urlsplit(url)
                 query = parse_qs(parsed.query)
-                valid = (result.get('target_auth_id') == target.get('id', target['name'])
+                valid = ((not target or result.get('target_auth_id') == target.get('id', target['name']))
                          and isinstance(state, str) and 8 <= len(state) <= 512
                          and parsed.scheme == 'https' and parsed.hostname in PROVIDER_HOSTS[provider]
                          and parsed.username is None and parsed.password is None
@@ -113,9 +125,10 @@ class Reauth:
             if not valid:
                 if isinstance(state, str):
                     self.proxy.manage('/oauth/session?' + urlencode({'state': state}), 'DELETE')
-                raise ReauthError(502, 'The proxy returned an invalid targeted sign-in session.')
+                raise ReauthError(502, 'The proxy returned an invalid sign-in session.')
             identifier = secrets.token_urlsafe(32)
-            session = Session(owner, account, target['name'], target.get('id', target['name']), provider, state, url, now + 290)
+            session = Session(owner, account, target.get('name', ''), target.get('id', target.get('name', '')),
+                              provider, state, url, now + 290, label=label)
             self.sessions[identifier] = session
             return {**self._view(identifier, session), 'url': url}
 
@@ -126,13 +139,19 @@ class Reauth:
                 result = self.proxy.manage('/oauth/status?' + urlencode({'state': session.state}))
                 state = result.get('status')
                 if state == 'ok':
-                    target = self.resolve(session.account)
-                    if (result.get('saved') is not True or result.get('adopted') is not True
-                            or result.get('auth_id') != session.auth_id
-                            or target['name'] != session.name or target.get('requires_sign_in')):
+                    if result.get('saved') is not True or result.get('adopted') is not True:
                         session.status = 'error'
-                    else:
+                    elif session.name:
+                        target = self.resolve(session.account)
+                        session.status = ('ok' if result.get('auth_id') == session.auth_id
+                                          and target['name'] == session.name
+                                          and not target.get('requires_sign_in') else 'error')
+                    elif isinstance(result.get('auth_id'), str) and result['auth_id'] and self.adopt:
+                        session.account = self.adopt(result['auth_id'], session.provider, session.label)
                         session.status = 'ok'
+                    else:
+                        session.status = 'error'
+                    if session.status == 'ok':
                         self.changed()
                 elif state == 'error':
                     session.status = 'error'

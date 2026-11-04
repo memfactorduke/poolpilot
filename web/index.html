@@ -32,14 +32,15 @@
         <article><span>Requests · 24h</span><strong id="request-count">—</strong></article>
         <article><span>Errors · 24h</span><strong id="error-count">—</strong></article>
       </div>
-      <div class="section-title"><h2>Accounts</h2><p>Reserve seats take new standard work when regular seats are unavailable.</p></div>
+      <div class="section-title"><h2>Accounts</h2><button id="add-account" class="button">Add account</button><p>Reserve seats take new standard work when regular seats are unavailable.</p></div>
       <div class="accounts" id="accounts"></div>
       <footer class="metadata"><span id="pool-updated"></span><span id="storage-state"></span></footer>
     </section>
     <section id="models" aria-label="Models" hidden>
-      <div class="section-title"><h2>Discovered catalog</h2><p id="catalog-time"></p></div>
+      <div class="section-title"><h2>Models on all devices</h2><p id="model-count"></p><p id="catalog-time"></p></div>
+      <p class="subtitle">Changes apply to the shared proxy, Codex desktop, Codex CLI, and Claude Code. Restart clients with a cached model picker to load changes. New catalog entries follow the proxy’s current rules.</p>
       <div class="filters"><label>Search <input id="model-filter" type="search" placeholder="Model or account"></label></div>
-      <div class="table-wrap"><table><thead><tr><th>Model</th><th>Provider</th><th>Available on</th><th>Speed</th></tr></thead><tbody id="model-rows"></tbody></table></div>
+      <div class="table-wrap"><table><thead><tr><th>Enabled</th><th>Model</th><th>Provider</th><th>Available on</th><th>Speed</th></tr></thead><tbody id="model-rows"></tbody></table></div>
     </section>
     <section id="traces" aria-label="Traces" hidden>
       <div class="section-title"><h2>Recent requests</h2><p>Full request and response records are stored on the Mini.</p></div>
@@ -57,6 +58,15 @@
     <header><div><p class="eyebrow">REQUEST TRACE</p><h2 id="detail-title">Trace</h2></div><button class="button" id="close-detail">Close</button></header>
     <p id="detail-meta" class="subtitle"></p>
     <pre id="trace-body" tabindex="0"></pre>
+  </dialog>
+  <dialog id="add" aria-labelledby="add-title">
+    <header><h2 id="add-title">Add account</h2><button class="button" id="close-add">Close</button></header>
+    <form id="add-form" class="account-form">
+      <label>Provider <select id="add-provider"><option value="codex">Codex / ChatGPT</option><option value="claude">Claude</option></select></label>
+      <label>Account name <input id="add-label" required maxlength="80" placeholder="A name you recognize" autocomplete="off"></label>
+      <p>Sign in on this computer. The proxy host saves the account and shares it with your connected devices. Signing in to an existing account preserves its name and settings.</p>
+      <button class="button" type="submit">Continue to sign-in</button>
+    </form>
   </dialog>
   <dialog id="signin" aria-labelledby="signin-title">
     <header><h2 id="signin-title">Reauthenticate account</h2><button class="button" id="close-signin">Close</button></header>

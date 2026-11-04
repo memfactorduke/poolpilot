@@ -73,6 +73,27 @@ class ReauthTest(unittest.TestCase):
         with patch('reauth.time.time', return_value=other['expires_at'] + 1):
             self.assertEqual(self.broker.status(other['id'], 'owner')['status'], 'expired')
 
+    def test_add_account_omits_target_and_requires_adoption(self):
+        adopted = []
+        self.broker.adopt = lambda auth_id, provider, label: adopted.append((auth_id, provider, label)) or 'b' * 24
+        session = self.broker.create('codex', 'New account', 'owner')
+        path = next(path for path, _, _ in reversed(self.proxy.calls) if path.startswith('/oauth/auth-url?'))
+        self.assertNotIn('name', parse_qs(urlsplit(path).query))
+        self.assertEqual(session['action'], 'add')
+        self.assertEqual(self.broker.create('codex', 'New account', 'owner')['id'], session['id'])
+        with self.assertRaises(ReauthError):
+            self.broker.status(session['id'], 'another-owner')
+        self.proxy.result = 'ok'
+        result = self.broker.status(session['id'], 'owner')
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(result['account_id'], 'b' * 24)
+        self.assertEqual(adopted, [('existing.json', 'codex', 'New account')])
+        self.broker.status(session['id'], 'owner')
+        self.assertEqual(len(adopted), 1)
+        for provider, label in [('other', 'New'), ('codex', ''), ('codex', 'x' * 81), ('claude', 'bad\nlabel')]:
+            with self.assertRaises(ReauthError):
+                self.broker.create(provider, label, 'owner')
+
     def test_native_callback_reaches_original_host(self):
         import socket
         with socket.socket() as socket_:

@@ -31,7 +31,7 @@ class NativeSignIn:
                 self.finished('A sign-in is already open. Finish or cancel it first.')
                 return
             cancel = Event()
-            self.active = (account['id'], cancel)
+            self.active = (account.get('id') or account['provider'], cancel)
         Thread(target=self._run, args=(account, cancel), daemon=True).start()
 
     def cancel(self):
@@ -43,6 +43,7 @@ class NativeSignIn:
         session = None
         server = None
         result = 'Sign-in cancelled.'
+        completed = False
         request = self.request
         port, path = CALLBACKS[account['provider']]
 
@@ -79,7 +80,8 @@ class NativeSignIn:
         try:
             server = CallbackServer(('127.0.0.1', port), Callback)
             server.timeout = 0.5
-            session = request(f"api/accounts/{account['id']}/reauth", {})
+            session = (request(f"api/accounts/{account['id']}/reauth", {}) if account.get('id') else
+                       request('api/accounts/add', {'provider': account['provider'], 'label': account['label']}))
             self.open_url(session['url'])
             next_poll = 0
             while not cancel.is_set() and time.time() < session['expires_at']:
@@ -89,7 +91,9 @@ class NativeSignIn:
                 next_poll = time.monotonic() + 2
                 status = request(f"api/reauth/{session['id']}")['status']
                 if status == 'ok':
-                    result = f"{account['label']} reauthenticated on the proxy host."
+                    verb = 'reauthenticated' if account.get('id') else 'added'
+                    result = f"{account['label']} {verb} on the proxy host."
+                    completed = True
                     return
                 if status != 'wait':
                     result = ('Sign-in expired. Try again.' if status == 'expired' else
@@ -105,7 +109,7 @@ class NativeSignIn:
         finally:
             if server is not None:
                 server.server_close()
-            if session is not None and not result.endswith('reauthenticated on the proxy host.'):
+            if session is not None and not completed:
                 try:
                     request(f"api/reauth/{session['id']}/cancel", {})
                 except OSError:

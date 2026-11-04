@@ -14,6 +14,7 @@ source_dir=$(mktemp -d "$destination/source.XXXXXX")
 tar -xzf "$archive" -C "$source_dir" --strip-components=1
 patch -p1 -d "$source_dir" < "$project/lossless-request-log.patch"
 patch -p1 -d "$source_dir" < "$project/claude-catalog.patch"
+patch -p1 -d "$source_dir" < "$project/oauth-outcomes.patch"
 cd "$source_dir"
 go build -trimpath -ldflags '-s -w -X main.Version=8.0.53-poolpilot' -o "$destination/cliproxyapi" ./cmd/server
 printf 'Built %s\n' "$destination/cliproxyapi"
