@@ -18,5 +18,6 @@
     "password_file": "/absolute/private/poolpilot/clickhouse-password"
   },
   "accounts": {},
-  "ultrafast_models": []
+  "ultrafast_models": ["gpt-6-astra", "gpt-6.1-sol"],
+  "tier_policy_path": "/absolute/private/poolpilot/tier-policy.json"
 }

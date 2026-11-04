@@ -31,6 +31,8 @@ Use the exact `id` string from `GET /v8/management/credentials` for the entitlem
 }
 ```
 
+The dashboard can maintain this file automatically when its configuration sets `tier_policy_path` to the same path. It then writes `ultrafast_auth_ids`, a list of every Ultrafast-entitled credential ID, and keeps `ultrafast_auth_id` set to the first entry for older plugin builds. The plugin accepts both keys. The highest-priority eligible candidate in the list wins, and list order breaks ties.
+
 Give the policy file mode 0600 and replace it atomically to update the rules. A missing or invalid policy rejects Ultrafast requests with HTTP 409. Confirm the credential is entitled with the actual provider account and a controlled upstream request. The `plan_type` label alone cannot distinguish the Pro pricing tiers. The launchd environment variable `POOLPILOT_TIER_POLICY` can supply the absolute path when a block-form `policy_path` is absent.
 
 The C ABI scheduler gets candidates that passed the host's model, cooldown, pinned credential, and other eligibility checks. The plugin opts into seeing all ready priorities, which lets explicit Ultrafast requests select a verified credential in reserve. When that exact candidate is missing it rejects the request instead of routing to another account or changing the requested service tier.

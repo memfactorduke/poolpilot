@@ -106,6 +106,18 @@ class RoutingTest(unittest.TestCase):
         self.assertTrue(self.intercept("ultrafast", "reserve-special", to_format="claude")["Terminate"])
         self.assertTrue(self.intercept(None, "ordinary", initial_tier="ultrafast")["Terminate"])
 
+    def test_detected_ultrafast_list_prefers_priority_then_list_order(self):
+        self.policy.write_text(json.dumps({"ultrafast_auth_ids": ["second", "first"], "ultrafast_auth_id": "second"}))
+        candidates = [("ordinary", "codex", 0), ("first", "codex", -100), ("second", "codex", -100)]
+        self.assertEqual(self.select("ultrafast", candidates)["auth_id"], "second")
+        self.assertEqual(self.select("ultrafast", candidates[:2])["auth_id"], "first")
+        self.assertEqual(self.select("ultrafast", [("first", "codex", 5), ("second", "codex", 0)])["auth_id"], "first")
+        self.assertTrue(self.select("ultrafast", candidates[:1])["reject"])
+        self.assertEqual(self.intercept("ultrafast", "first"), {})
+        self.assertEqual(self.intercept("ultrafast", "ordinary")["StatusCode"], 409)
+        self.policy.write_text('{"ultrafast_auth_ids": []}')
+        self.assertTrue(self.select("ultrafast", candidates)["reject"])
+
     def test_missing_policy_fails_closed_for_ultrafast(self):
         self.policy.unlink()
         self.assertTrue(self.select("ultrafast", [("reserve-special", "codex", -100)])["reject"])

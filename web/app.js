@@ -85,7 +85,8 @@ function accountCard(account) {
   if (["codex", "claude"].includes(account.provider)) {
     details.append(node("span", `${auth.reauth_count_30d || 0} reauthentications recorded · 30 days`));
   }
-  details.append(node("span", `${account.models.length} available models${account.ultrafast ? " · Ultrafast seat" : ""}`));
+  const ultrafastNote = {catalog: "Ultrafast detected from the account catalog", plan: "Ultrafast included in plan", operator: "Ultrafast set by operator"}[account.ultrafast_source];
+  details.append(node("span", `${account.models.length} available models${account.ultrafast && ultrafastNote ? ` · ${ultrafastNote}` : ""}`));
   card.append(details);
   const actions = node("div", undefined, "account-actions");
   if (["codex", "claude"].includes(account.provider)) {
@@ -142,7 +143,7 @@ function showModels() {
       if (!id) continue;
       const accounts = snapshot.accounts.filter(account => account.provider === provider && account.available && account.models.includes(id));
       if (![id, provider, ...accounts.map(a => a.label)].join(" ").toLowerCase().includes(term)) continue;
-      const ultrafast = accounts.some(a => a.ultrafast) && snapshot.ultrafast_models.includes(id);
+      const ultrafast = snapshot.accounts.some(a => a.provider === provider && a.enabled && (a.ultrafast_models ?? []).includes(id));
       const fast = (model.service_tiers ?? []).some(tier => tier.id === "priority");
       const speed = ultrafast ? "Ultrafast" : fast ? "Fast" : "Standard";
       const row = node("tr", undefined, model.enabled ? "" : "model-disabled");

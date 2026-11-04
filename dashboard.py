@@ -24,6 +24,35 @@ from auth_history import AuthHistory
 WEB = Path(__file__).resolve().parent / "web"
 MANAGEMENT = "/v8/management"
 RESERVE_PRIORITY = -100
+CODEX_CLIENT_VERSION = "0.166.0"
+# ChatGPT plans whose subscription includes Ultrafast, matching the Codex app's own plan picker.
+ULTRAFAST_PLANS = {"promax"}
+ULTRAFAST_TIER = {"id": "ultrafast", "name": "Ultrafast",
+                  "description": "The fastest available responses for latency-sensitive work"}
+NATIVE_CATALOG_SECONDS = 1800
+CAPABILITY_ORDER = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
+
+
+def ultrafast_entitlement(seat, plan, native_tiers, account_models, configured_models):
+    """Return the models an account may serve at Ultrafast and the evidence used.
+
+    Evidence, strongest first: an explicit operator setting in the account metadata, the
+    account's own upstream Codex catalog advertising an `ultrafast` service tier, then a plan
+    that includes Ultrafast. Plan evidence applies to the hub's configured Ultrafast models.
+    """
+    native = sorted(slug for slug, tiers in native_tiers.items()
+                    if any(tier.get('id') == 'ultrafast' for tier in tiers))
+    planned = sorted(set(configured_models) & set(account_models))
+    override = seat.get('ultrafast')
+    if override is False:
+        return [], 'operator'
+    if override is True:
+        return native or planned, 'operator'
+    if native:
+        return native, 'catalog'
+    if plan in ULTRAFAST_PLANS and planned:
+        return planned, 'plan'
+    return [], None
 
 
 def http(url, headers=None, method="GET", data=None, timeout=12):
@@ -58,7 +87,7 @@ class Proxy:
         self.client_key = Path(config["client_key_file"]).read_text().strip()
         self.admin_key = Path(config["management_key_file"]).read_text().strip()
 
-    def get_models(self, provider, client_version="0.166.0"):
+    def get_models(self, provider, client_version=CODEX_CLIENT_VERSION):
         headers = {"Authorization": f"Bearer {self.client_key}"}
         path = "/v1/models"
         if provider == "codex":
@@ -99,6 +128,22 @@ class Proxy:
             if error.code == 412:
                 raise ReauthError(409, 'Proxy configuration changed. Refresh and try again.') from error
             raise
+
+    def native_catalog(self, auth_index, account_id, client_version=CODEX_CLIENT_VERSION):
+        """Read one Codex account's own upstream catalog: {slug: [service tier, ...]}."""
+        headers = {"Authorization": "Bearer $TOKEN$", "Accept": "application/json",
+                   "User-Agent": f"codex_cli_rs/{client_version}", "originator": "codex_cli_rs"}
+        if account_id:
+            headers["ChatGPT-Account-ID"] = account_id
+        response = self.manage("/requests/api-call", "POST", {
+            "auth_index": auth_index, "method": "GET", "header": headers,
+            "url": "https://chatgpt.com/backend-api/codex/models?" + urlencode({"client_version": client_version}),
+        }, timeout=16)
+        if response.get("status_code") != 200:
+            raise ValueError("Native catalog unavailable")
+        return {model["slug"]: [tier for tier in model.get("service_tiers") or [] if isinstance(tier, dict)]
+                for model in json.loads(response["body"]).get("models", [])
+                if isinstance(model, dict) and isinstance(model.get("slug"), str)}
 
     def quota(self, provider, auth_index, account_id):
         headers = {"Authorization": "Bearer $TOKEN$", "Accept": "application/json"}
@@ -163,6 +208,15 @@ class Dashboard:
         if self.labels_file.exists():
             self.labels = {**json.loads(self.labels_file.read_text()), **self.labels}
         self.policy = ModelPolicy(self.proxy, self.state)
+        self.catalog_lock = Lock()
+        self.catalog_file = self.state / 'codex-catalog.json'
+        self.catalogs = {}
+        if self.catalog_file.exists():
+            try:
+                self.catalogs = json.loads(self.catalog_file.read_text())
+            except ValueError:
+                self.catalogs = {}
+        self.ultrafast_auth_ids = []
         self.auth_history = AuthHistory(self.state)
         self.reauth = Reauth(self.proxy, self.resolve_account, self.refresh.set, self.adopt_account, self.auth_history.record)
 
@@ -196,8 +250,61 @@ class Dashboard:
         Thread(target=self.refresh_catalog, daemon=True, name="catalog-refresh").start()
         Thread(target=self.reauth.watch, daemon=True, name="sign-in-observer").start()
 
+    def probe_native_catalogs(self, files, cache, now):
+        """Refresh each signed-in Codex account's own upstream catalog at a slow cadence."""
+        jobs = []
+        for file in files:
+            if not file.get("name") or (file.get("provider") or file.get("type")) != "codex":
+                continue
+            identifier = account_id(file)
+            if (not file.get("auth_index") or file.get("disabled") or file.get("requires_sign_in")
+                    or now - cache.get(identifier, (float("-inf"), {}))[0] < NATIVE_CATALOG_SECONDS):
+                continue
+            seat = self.labels.get(file["name"], {})
+            jobs.append((identifier, file["auth_index"],
+                         (file.get("id_token") or {}).get("chatgpt_account_id") or seat.get("account_id")))
+
+        def fetch(job):
+            identifier, auth_index, upstream_id = job
+            try:
+                return identifier, self.proxy.native_catalog(auth_index, upstream_id)
+            except (OSError, ValueError, KeyError, TypeError):
+                return identifier, None
+
+        if jobs:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                for identifier, tiers in pool.map(fetch, jobs):
+                    previous = cache.get(identifier, (float("-inf"), {}))[1]
+                    # A failed probe keeps earlier evidence and retries after a short delay.
+                    cache[identifier] = (now if tiers is not None else now - NATIVE_CATALOG_SECONDS + 120,
+                                         previous if tiers is None else tiers)
+
+    def publish_tier_policy(self, auth_ids):
+        """Write the scheduler's Ultrafast credential list when the hub config names the policy file."""
+        path = self.config.get("tier_policy_path")
+        if not path or auth_ids == self.ultrafast_auth_ids:
+            return
+        path = Path(path)
+        try:
+            current = json.loads(path.read_text()) if path.exists() else {}
+        except ValueError:
+            current = {}
+        policy = {key: value for key, value in (current if isinstance(current, dict) else {}).items()
+                  if key not in ("ultrafast_auth_id", "ultrafast_auth_ids")}
+        if auth_ids:
+            # The single-ID key keeps an older scheduler build routing to the preferred credential.
+            policy.update({"ultrafast_auth_ids": auth_ids, "ultrafast_auth_id": auth_ids[0]})
+        temporary = path.with_name(path.name + ".tmp")
+        with open(temporary, "w", opener=lambda name, flags: os.open(name, flags, 0o600)) as output:
+            json.dump(policy, output, indent=2)
+            output.flush()
+            os.fsync(output.fileno())
+        temporary.replace(path)
+        self.ultrafast_auth_ids = auth_ids
+
     def collect(self):
         quota_cache = {}
+        native_cache = {}
         while True:
             try:
                 self.policy.initialize()
@@ -208,7 +315,9 @@ class Dashboard:
                 }
                 rows = []
                 quota_jobs = []
+                ultrafast_ids = []
                 now = time.monotonic()
+                self.probe_native_catalogs(files, native_cache, now)
                 for index, file in enumerate(files, 1):
                     if not file.get("name"):
                         continue
@@ -230,12 +339,24 @@ class Dashboard:
                     weight = seat.get('weight')
                     if weight is None:
                         weight = {'plus': 1, 'team': 1, 'prolite': 5, 'self_serve_business_prolite': 5, 'promax': 25}.get(plan)
+                    model_ids = [item["id"] for item in record_models]
+                    ultra_models, ultra_source = ([], None)
+                    if provider == "codex":
+                        ultra_models, ultra_source = ultrafast_entitlement(
+                            seat, plan, native_cache.get(identifier, (0, {}))[1], model_ids,
+                            self.config.get("ultrafast_models", []))
+                        if ultra_models and enabled:
+                            ultrafast_ids.append((-priority, file.get("id") or file["name"]))
                     rows.append({"id": identifier, "label": seat.get("label", f"{provider.title()} {index}"),
                                  'plan': plan, 'weight': weight, 'capacity_known': weight is not None,
                                  "provider": provider, "enabled": enabled, "available": available,
                                  "reserve": priority < 0, "priority": priority,
                                  "status": "Sign-in required" if file.get("requires_sign_in") else file.get("status", "unknown"),
-                                 "ultrafast": bool(seat.get("ultrafast")), "models": [item["id"] for item in record_models],
+                                 "ultrafast": bool(ultra_models), "ultrafast_models": ultra_models,
+                                 "ultrafast_source": ultra_source,
+                                 "ultrafast_tiers": {slug: tier for slug, tiers in native_cache.get(identifier, (0, {}))[1].items()
+                                                     for tier in tiers if tier.get('id') == 'ultrafast'},
+                                 "models": model_ids,
                                  "quota": old[1],
                                  'requires_sign_in': bool(file.get('requires_sign_in')),
                                  'access_token_expires_at': file.get('access_token_expires_at'),
@@ -244,6 +365,10 @@ class Dashboard:
                 self.auth_history.observe(rows)
                 with self.lock:
                     self.snapshot = {"accounts": rows, "models": models, "proxy_ok": True, "updated_at": int(time.time())}
+                try:
+                    self.publish_tier_policy([auth for _, auth in sorted(ultrafast_ids)])
+                except OSError as error:
+                    print(f"Tier policy update failed: {type(error).__name__}", file=sys.stderr, flush=True)
                 if quota_jobs:
                     def fetch(job):
                         identifier, provider, auth_index, upstream_id = job
@@ -307,29 +432,67 @@ class Dashboard:
                 "inference_url": self.config["inference_url"]}
 
     def codex_catalog(self, version):
+        """Serve the shared Codex picker catalog.
+
+        Codex clients with `model_catalog_url` have no bundled fallback, so a failed or empty
+        response leaves the picker empty. A transient hub or proxy failure therefore serves the
+        last catalog built from a loaded inventory instead of an error.
+        """
         if not re.fullmatch(r"\d{1,3}\.\d{1,4}\.\d{1,4}", version):
             raise ValueError("invalid client version")
+        try:
+            catalog = self.build_codex_catalog(version)
+        except (OSError, ValueError, KeyError, TypeError, ReauthError):
+            with self.catalog_lock:
+                cached = self.catalogs.get(version) or next(iter(self.catalogs.values()), None)
+            if cached is None:
+                raise OSError("Codex catalog is not available yet")
+            return cached
+        self.remember_catalog(version, catalog)
+        return catalog
+
+    def remember_catalog(self, version, catalog):
+        with self.catalog_lock:
+            if self.catalogs.get(version) == catalog:
+                return
+            # Keep the newest client version first; older clients rarely coexist for long.
+            self.catalogs = {version: catalog, **{key: value for key, value in self.catalogs.items()
+                                                   if key != version}}
+            self.catalogs = dict(list(self.catalogs.items())[:4])
+            temporary = self.catalog_file.with_suffix('.tmp')
+            try:
+                with open(temporary, 'w', opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
+                    json.dump(self.catalogs, output)
+                temporary.replace(self.catalog_file)
+            except OSError as error:
+                print(f"Catalog cache write failed: {type(error).__name__}", file=sys.stderr, flush=True)
+
+    def build_codex_catalog(self, version):
         with self.lock:
             if self.snapshot["updated_at"] is None:
                 raise OSError("Account inventory is still loading")
             seats = [account for account in self.snapshot["accounts"]
                      if account["provider"] == "codex" and account["enabled"]]
         eligible = {model for account in seats for model in account["models"]}
-        ultra_models = set(self.config.get("ultrafast_models", []))
-        ultra_models &= {model for account in seats if account["ultrafast"] for model in account["models"]}
+        # Ultrafast follows each account's detected entitlement, so it appears only when an
+        # enabled account in the pool can actually serve it.
+        ultra_tiers = {}
+        for account in seats:
+            for slug in account.get("ultrafast_models", []):
+                native = (account.get("ultrafast_tiers") or {}).get(slug)
+                if native or slug not in ultra_tiers:
+                    ultra_tiers[slug] = {**ULTRAFAST_TIER, **(native or {}), "id": "ultrafast"}
         rules, _ = self.policy.read()
         models = []
         for model in self.proxy.get_models("codex", version):
             slug = model.get("slug")
             if slug not in eligible or excluded(slug, rules.get('codex', [])):
                 continue
-            if slug in ultra_models:
-                tiers = [tier for tier in model.get("service_tiers", []) if tier.get("id") != "ultrafast"]
-                tiers.append({"id": "ultrafast", "name": "Ultrafast", "description": "Routed only to the entitled seat"})
-                model = {**model, "service_tiers": tiers}
-            models.append(model)
-        capability_order = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
-        rank = {slug: i for i, slug in enumerate(capability_order)}
+            tiers = [tier for tier in model.get("service_tiers") or [] if tier.get("id") != "ultrafast"]
+            if slug in ultra_tiers:
+                tiers.append(ultra_tiers[slug])
+            models.append({**model, "service_tiers": tiers})
+        rank = {slug: i for i, slug in enumerate(CAPABILITY_ORDER)}
         models.sort(key=lambda model: (rank.get(model.get('slug'), len(rank)), model.get('priority', 100)))
         models = [{**model, 'priority': i} for i, model in enumerate(models)]
         return {"models": models}

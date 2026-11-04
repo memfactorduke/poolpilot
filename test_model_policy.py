@@ -3,7 +3,10 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from dashboard import Dashboard
+import json
+from threading import Lock
+
+from dashboard import Dashboard, ultrafast_entitlement
 from model_policy import ModelPolicy, excluded
 from reauth import ReauthError
 
@@ -76,15 +79,22 @@ class ModelPolicyTest(unittest.TestCase):
             with self.assertRaises(ReauthError):
                 self.policy.update(provider, identifier, enabled, revision, self.inventory)
 
-    def test_codex_catalog_observes_shared_setting(self):
-        from threading import Lock
+    def app(self, config, accounts, updated_at=1):
         app = Dashboard.__new__(Dashboard)
         app.lock = Lock()
-        app.config = {}
+        app.catalog_lock = Lock()
+        app.catalogs = {}
+        app.catalog_file = Path(self.temporary.name) / 'codex-catalog.json'
+        app.config = config
         app.proxy = self.proxy
         app.policy = self.policy
-        app.snapshot = {'updated_at': 1, 'accounts': [{'provider': 'codex', 'enabled': True, 'available': True,
-                                     'ultrafast': False, 'models': ['gpt-6.1-sol', 'gpt-6-sol']}]}
+        app.ultrafast_auth_ids = []
+        app.snapshot = {'updated_at': updated_at, 'accounts': accounts}
+        return app
+
+    def test_codex_catalog_observes_shared_setting(self):
+        app = self.app({}, [{'provider': 'codex', 'enabled': True, 'available': True,
+                                     'ultrafast': False, 'models': ['gpt-6.1-sol', 'gpt-6-sol']}])
         self.policy.initialize()
         self.assertEqual([model['slug'] for model in app.codex_catalog('0.166.0')['models']], ['gpt-6.1-sol'])
         self.policy.update('codex', 'gpt-6-sol', True, self.proxy.revision, self.inventory)
@@ -94,54 +104,95 @@ class ModelPolicyTest(unittest.TestCase):
         self.assertEqual(app.codex_catalog('0.166.0')['models'], [])
 
     def test_catalog_does_not_publish_empty_inventory_during_startup(self):
-        from threading import Lock
-        app = Dashboard.__new__(Dashboard)
-        app.lock = Lock()
-        app.config = {}
-        app.proxy = self.proxy
-        app.policy = self.policy
-        app.snapshot = {"accounts": [], "updated_at": None}
+        app = self.app({}, [], updated_at=None)
         with self.assertRaises(OSError):
             app.codex_catalog('0.166.0')
 
     def test_temporarily_unavailable_seat_keeps_model_and_speed_options(self):
-        from threading import Lock
-        app = Dashboard.__new__(Dashboard)
-        app.lock = Lock()
-        app.config = {'ultrafast_models': ['gpt-6.1-sol']}
-        app.proxy = self.proxy
-        app.policy = self.policy
-        app.snapshot = {'updated_at': 1, 'accounts': [
+        app = self.app({'ultrafast_models': ['gpt-6.1-sol']}, [
             {'provider': 'codex', 'enabled': True, 'available': False,
-             'ultrafast': True, 'models': ['gpt-6.1-sol']},
+             'ultrafast': True, 'ultrafast_models': ['gpt-6.1-sol'], 'models': ['gpt-6.1-sol']},
             {'provider': 'codex', 'enabled': False, 'available': False,
              'ultrafast': False, 'models': ['gpt-6-sol']},
-        ]}
+        ])
         models = app.codex_catalog('0.166.0')['models']
         self.assertEqual([model['slug'] for model in models], ['gpt-6.1-sol'])
         self.assertIn('ultrafast', [tier['id'] for tier in models[0]['service_tiers']])
 
     def test_catalog_capability_order_and_speed_metadata(self):
-        from threading import Lock
         order = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
         upstream = [{'slug': slug, 'priority': 99 - i,
                      'service_tiers': [{'id': 'priority'}], 'context_window': 12345}
                     for i, slug in enumerate(reversed(order))]
-        app = Dashboard.__new__(Dashboard)
-        app.lock = Lock()
-        app.config = {'ultrafast_models': order[:2]}
-        app.proxy = self.proxy
-        app.proxy.get_models = lambda provider, version: upstream
-        app.policy = self.policy
-        app.snapshot = {'updated_at': 1, 'accounts': [{'provider': 'codex', 'enabled': True, 'available': True,
-                                     'ultrafast': True, 'models': order}]}
+        self.proxy.get_models = lambda provider, version: upstream
+        app = self.app({'ultrafast_models': order[:2]}, [
+            {'provider': 'codex', 'enabled': True, 'available': True, 'ultrafast': True,
+             'ultrafast_models': order[:2], 'models': order}])
         self.policy.initialize()
         models = app.codex_catalog('0.166.0')['models']
         self.assertEqual([m['slug'] for m in models], order)
         self.assertEqual([m['slug'] for m in sorted(models, key=lambda m: m['priority'])], order)
         self.assertEqual([t['id'] for t in models[0]['service_tiers']], ['priority', 'ultrafast'])
+        self.assertEqual(models[0]['service_tiers'][1]['name'], 'Ultrafast')
+        self.assertEqual([t['id'] for t in models[2]['service_tiers']], ['priority'])
         self.assertTrue(all(m['context_window'] == 12345 for m in models))
 
+    def test_ultrafast_appears_only_with_an_enabled_entitled_account(self):
+        upstream = [{'slug': 'gpt-6.1-sol', 'service_tiers': [{'id': 'priority'}, {'id': 'ultrafast'}]}]
+        self.proxy.get_models = lambda provider, version: upstream
+        accounts = [{'provider': 'codex', 'enabled': True, 'models': ['gpt-6.1-sol'], 'ultrafast_models': []},
+                    {'provider': 'codex', 'enabled': False, 'models': ['gpt-6.1-sol'],
+                     'ultrafast_models': ['gpt-6.1-sol']}]
+        app = self.app({'ultrafast_models': ['gpt-6.1-sol']}, accounts)
+        tiers = app.codex_catalog('0.166.0')['models'][0]['service_tiers']
+        self.assertEqual([t['id'] for t in tiers], ['priority'])
+        native = {'id': 'ultrafast', 'name': 'Ultrafast', 'description': 'Native copy'}
+        accounts[1].update(enabled=True, ultrafast_tiers={'gpt-6.1-sol': native})
+        tiers = app.codex_catalog('0.166.0')['models'][0]['service_tiers']
+        self.assertEqual(tiers[-1], native)
+
+    def test_last_good_catalog_survives_restart_and_proxy_outage(self):
+        self.proxy.get_models = lambda provider, version: [{'slug': 'gpt-6.1-sol'}]
+        app = self.app({}, [{'provider': 'codex', 'enabled': True, 'models': ['gpt-6.1-sol']}])
+        good = app.codex_catalog('0.166.0')
+        self.assertEqual(json.loads(app.catalog_file.read_text())['0.166.0'], good)
+
+        def down(*_):
+            raise OSError('proxy restarting')
+        self.proxy.get_models = down
+        self.assertEqual(app.codex_catalog('0.166.0'), good)
+        restarted = self.app({}, [], updated_at=None)
+        restarted.catalogs = json.loads(app.catalog_file.read_text())
+        self.assertEqual(restarted.codex_catalog('0.166.0'), good)
+        self.assertEqual(restarted.codex_catalog('0.167.0'), good)
+
+    def test_ultrafast_entitlement_evidence(self):
+        native = {'gpt-6.1-sol': [{'id': 'priority'}, {'id': 'ultrafast'}], 'gpt-6.1-terra': [{'id': 'priority'}]}
+        models = ['gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.1-terra']
+        configured = ['gpt-6.1-sol', 'gpt-6-astra']
+        self.assertEqual(ultrafast_entitlement({}, 'pro', native, models, configured), (['gpt-6.1-sol'], 'catalog'))
+        self.assertEqual(ultrafast_entitlement({}, 'promax', {}, models, configured),
+                         (['gpt-6-astra', 'gpt-6.1-sol'], 'plan'))
+        self.assertEqual(ultrafast_entitlement({}, 'promax', {}, ['gpt-6.1-terra'], configured), ([], None))
+        self.assertEqual(ultrafast_entitlement({}, 'pro', {}, models, configured), ([], None))
+        self.assertEqual(ultrafast_entitlement({}, 'prolite', {}, models, configured), ([], None))
+        self.assertEqual(ultrafast_entitlement({'ultrafast': False}, 'promax', native, models, configured), ([], 'operator'))
+        self.assertEqual(ultrafast_entitlement({'ultrafast': True}, 'pro', {}, models, configured),
+                         (['gpt-6-astra', 'gpt-6.1-sol'], 'operator'))
+
+    def test_tier_policy_publishes_detected_credentials_and_keeps_fast_rules(self):
+        path = Path(self.temporary.name) / 'tier-policy.json'
+        path.write_text(json.dumps({'ultrafast_auth_id': 'manual', 'fast_auth_ids': ['a']}))
+        app = self.app({'tier_policy_path': str(path)}, [])
+        app.publish_tier_policy(['promax-1', 'promax-2'])
+        self.assertEqual(json.loads(path.read_text()), {
+            'fast_auth_ids': ['a'], 'ultrafast_auth_ids': ['promax-1', 'promax-2'], 'ultrafast_auth_id': 'promax-1'})
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        app.publish_tier_policy([])
+        self.assertEqual(json.loads(path.read_text()), {'fast_auth_ids': ['a']})
+        unconfigured = self.app({}, [])
+        unconfigured.publish_tier_policy(['x'])
+        self.assertEqual(unconfigured.ultrafast_auth_ids, [])
 
 if __name__ == '__main__':
     unittest.main()
