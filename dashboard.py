@@ -32,10 +32,11 @@ ULTRAFAST_TIER = {"id": "ultrafast", "name": "Ultrafast",
 NATIVE_CATALOG_SECONDS = 1800
 CLAUDE_PLAN_SECONDS = 6 * 3600
 # Weekly allowance relative to the smallest plan, which the menu's weekly pool percentage weighs.
-# Codex (as reported, OpenAI publishes no multiples): Plus and standard Business 1x, Pro $100 5x,
-# Pro $200 10x (20x before 2026-10-30), Pro $500 about 25x, a premium Business seat 5x.
-PLAN_WEIGHTS = {'plus': 1, 'team': 1, 'business': 1, 'prolite': 5, 'self_serve_business_prolite': 5,
-                'pro': 10, 'promax': 25}
+# Codex (OpenAI publishes no multiples): Plus and standard Business 1x. On 2026-10-29 OpenAI doubled
+# Pro $100 (5x to 10x), Pro $500 (25x to 50x) and premium Business (5x to 10x), and cancelled the
+# planned Pro $200 cut from 20x to 10x, so Pro $200 stays 20x.
+PLAN_WEIGHTS = {'plus': 1, 'team': 1, 'business': 1, 'prolite': 10, 'self_serve_business_prolite': 10,
+                'pro': 20, 'promax': 50}
 # Claude (claude.com/pricing since 2026-10-30): Pro 1x, Max 5x, Ultra 10x a week. Ultra's old
 # "Max 20x" name described its five-hour window, which verified Ultra accounts no longer have.
 CLAUDE_WEIGHTS = {'pro': 1, 'max': 5, 'ultra': 10}

@@ -112,6 +112,16 @@ class InventoryTest(unittest.TestCase):
             'Max': ('ultra', 10, True), 'Five': ('max', 5, True), 'Pro': ('pro', 1, True),
             'Down': ('', None, False)})
 
+    def test_codex_plan_sets_account_weight(self):
+        # After OpenAI's 2026-10-29 change: Pro $100 10x, Pro $200 20x, Pro $500 50x Plus.
+        plans = {'plus': 'plus', 'pro100': 'prolite', 'pro200': 'pro', 'pro500': 'promax',
+                 'premium': 'self_serve_business_prolite'}
+        _, rows = collect_once([{'name': name, 'id': name, 'provider': 'codex', 'status': 'active',
+                                 'id_token': {'chatgpt_plan_type': plan}} for name, plan in plans.items()],
+                               labels={name: {'label': name} for name in plans})
+        self.assertEqual({label: row['weight'] for label, row in rows.items()},
+                         {'plus': 1, 'pro100': 10, 'pro200': 20, 'pro500': 50, 'premium': 10})
+
     def test_operator_plan_and_weight_win(self):
         _, rows = collect_once([claude_file('max.json', 'a')],
                                {'a': {'organization_type': 'claude_max', 'rate_limit_tier': 'default_claude_max_20x'}},
