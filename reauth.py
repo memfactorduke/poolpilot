@@ -116,6 +116,7 @@ class Reauth:
                 valid = ((not target or result.get('target_auth_id') == target.get('id', target['name']))
                          and isinstance(state, str) and 8 <= len(state) <= 512
                          and parsed.scheme == 'https' and parsed.hostname in PROVIDER_HOSTS[provider]
+                         and parsed.port in {None, 443} and not parsed.fragment
                          and parsed.username is None and parsed.password is None
                          and query.get('state') == [state])
                 redirect = query.get('redirect_uri', [''])[0]

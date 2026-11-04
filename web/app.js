@@ -258,6 +258,7 @@ function openSignIn(account) {
 
 async function startBrowserSignIn(account) {
   element("signin-browser").disabled = true;
+  element("close-signin").disabled = true;
   try {
     signInSession = account.id ? await request(`/api/accounts/${account.id}/reauth`, {}) :
       await request("/api/accounts/add", {provider: account.provider, label: account.label});
@@ -269,14 +270,18 @@ async function startBrowserSignIn(account) {
     element("signin-state").textContent = `${account.id ? "Sign in with the original account and workspace." : "Sign in to the account you want to add."} Paste the final localhost callback URL below, including when the browser says it cannot connect.`;
     signInPoll = setInterval(pollSignIn, 2000);
   } catch (error) { element("signin-state").textContent = error.message; }
-  finally { element("signin-browser").disabled = false; }
+  finally {
+    element("signin-browser").disabled = false;
+    element("close-signin").disabled = false;
+  }
 }
 
 async function pollSignIn() {
-  if (!signInSession) return;
+  const session = signInSession;
+  if (!session) return;
   try {
-    const state = await request(`/api/reauth/${signInSession.id}`);
-    if (state.status === "wait") return;
+    const state = await request(`/api/reauth/${session.id}`);
+    if (signInSession !== session || state.status === "wait") return;
     clearInterval(signInPoll);
     element("signin-manual").hidden = true;
     element("signin-state").textContent = state.status === "ok" ? "Account saved and active on the proxy host." :
@@ -284,25 +289,34 @@ async function pollSignIn() {
       "Sign-in could not be verified. Close this window and try again.";
     signInSession = null;
     refresh();
-  } catch (error) { element("signin-state").textContent = error.message; }
+  } catch (error) {
+    if (signInSession === session) element("signin-state").textContent = error.message;
+  }
 }
 
 element("signin-submit").addEventListener("click", async () => {
-  if (!signInSession) return;
+  const session = signInSession;
+  if (!session) return;
   const button = element("signin-submit");
   button.disabled = true;
   try {
-    await request(`/api/reauth/${signInSession.id}/callback`, {redirect_url: element("signin-callback").value.trim()});
+    await request(`/api/reauth/${session.id}/callback`, {redirect_url: element("signin-callback").value.trim()});
+    if (signInSession !== session) return;
     element("signin-callback").value = "";
     element("signin-state").textContent = "Completing sign-in on the proxy host…";
     await pollSignIn();
-  } catch (error) { element("signin-state").textContent = error.message; }
-  finally { button.disabled = false; }
+  } catch (error) {
+    if (signInSession === session) element("signin-state").textContent = error.message;
+  } finally { button.disabled = false; }
 });
 
 element("close-signin").addEventListener("click", () => element("signin").close());
+element("signin").addEventListener("cancel", (event) => {
+  if (element("signin-browser").disabled) event.preventDefault();
+});
 element("signin").addEventListener("close", async () => {
   clearInterval(signInPoll);
+  element("signin-link").removeAttribute("href");
   element("signin-callback").value = "";
   if (signInSession) {
     const id = signInSession.id;

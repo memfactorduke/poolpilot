@@ -120,13 +120,12 @@ class Proxy:
         if provider == "codex":
             limit = body.get("rate_limit") or {}
             fields = []
-            for fallback, key in (("Session", "primary_window"), ("Weekly", "secondary_window")):
+            for key, fallback in (("primary_window", "Primary"), ("secondary_window", "Secondary")):
                 window = limit.get(key)
-                if not isinstance(window, dict):
-                    continue
-                seconds = window.get("limit_window_seconds")
-                name = ("Weekly" if seconds >= 6 * 86400 else "Session") if isinstance(seconds, (int, float)) else fallback
-                fields.append((name, window))
+                if isinstance(window, dict):
+                    seconds = window.get("limit_window_seconds")
+                    name = {18000: "Session", 604800: "Weekly"}.get(seconds, fallback)
+                    fields.append((name, window))
         else:
             fields = ((name, body.get(key)) for name, key in
                       (("Session", "five_hour"), ("Weekly", "seven_day"),
@@ -175,7 +174,7 @@ class Dashboard:
             if target['name'] not in self.labels:
                 labels = {**self.labels, target['name']: {'label': label}}
                 temporary = self.labels_file.with_suffix('.tmp')
-                with temporary.open('w', opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
+                with open(temporary, 'w', opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
                     json.dump(labels, output)
                     output.flush()
                     os.fsync(output.fileno())
@@ -251,7 +250,7 @@ class Dashboard:
                     with self.lock:
                         for row in rows:
                             row["quota"] = quota_cache.get(row["id"], (0, {}))[1]
-            except (OSError, ValueError, KeyError, TypeError) as error:
+            except (OSError, ValueError, KeyError, TypeError, ReauthError) as error:
                 with self.lock:
                     self.snapshot = {**self.snapshot, "proxy_ok": False}
                 print(f"Inventory unavailable: {type(error).__name__}", file=sys.stderr, flush=True)
