@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>PoolPilot · Mini</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <a href="/" class="brand"><img src="/icon.svg" alt=""><span>PoolPilot</span></a>
+    <nav aria-label="Dashboard">
+      <button data-page="pool" aria-current="page">Pool</button>
+      <button data-page="models">Models</button>
+      <button data-page="traces">Traces</button>
+    </nav>
+    <span class="badge" id="health"><span class="dot"></span> Connecting</span>
+  </header>
+  <main>
+    <div class="hero">
+      <div><p class="eyebrow">MINI · PRIVATE GATEWAY</p><h1 id="page-title">Account pool</h1><p class="subtitle" id="page-subtitle">Check seats, quota windows, and which accounts are in reserve.</p></div>
+      <button id="refresh" class="button">Refresh models</button>
+    </div>
+    <p class="notice" id="notice" role="status" hidden></p>
+    <section id="pool" aria-label="Account pool">
+      <div class="metrics">
+        <article><span>Available seats</span><strong id="active-count">—</strong></article>
+        <article><span>In reserve</span><strong id="reserve-count">—</strong></article>
+        <article><span>Requests · 24h</span><strong id="request-count">—</strong></article>
+        <article><span>Errors · 24h</span><strong id="error-count">—</strong></article>
+      </div>
+      <div class="section-title"><h2>Accounts</h2><p>Reserve seats take new standard work when regular seats are unavailable.</p></div>
+      <div class="accounts" id="accounts"></div>
+      <footer class="metadata"><span id="pool-updated"></span><span id="storage-state"></span></footer>
+    </section>
+    <section id="models" aria-label="Models" hidden>
+      <div class="section-title"><h2>Discovered catalog</h2><p id="catalog-time"></p></div>
+      <div class="filters"><label>Search <input id="model-filter" type="search" placeholder="Model or account"></label></div>
+      <div class="table-wrap"><table><thead><tr><th>Model</th><th>Provider</th><th>Available on</th><th>Speed</th></tr></thead><tbody id="model-rows"></tbody></table></div>
+    </section>
+    <section id="traces" aria-label="Traces" hidden>
+      <div class="section-title"><h2>Recent requests</h2><p>Full request and response records are stored on the Mini.</p></div>
+      <div class="filters">
+        <label>Provider <select id="trace-provider"><option value="">All</option><option value="codex">Codex</option><option value="claude">Claude</option><option value="xai">xAI</option></select></label>
+        <label>Tier <select id="trace-tier"><option value="">All</option><option value="auto">Auto</option><option value="default">Default</option><option value="priority">Fast</option><option value="ultrafast">Ultrafast</option></select></label>
+        <label>Model ID <input type="search" id="trace-model" placeholder="Exact model ID"></label>
+        <button class="button" id="apply-filters">Apply</button>
+      </div>
+      <div class="table-wrap"><table><thead><tr><th>Time</th><th>Model / path</th><th>Account</th><th>Status</th><th>Requested → upstream</th><th>Transport</th></tr></thead><tbody id="trace-rows"></tbody></table></div>
+      <button id="more" class="button load" hidden>Load earlier traces</button>
+    </section>
+  </main>
+  <dialog id="detail" aria-labelledby="detail-title">
+    <header><div><p class="eyebrow">REQUEST TRACE</p><h2 id="detail-title">Trace</h2></div><button class="button" id="close-detail">Close</button></header>
+    <p id="detail-meta" class="subtitle"></p>
+    <pre id="trace-body" tabindex="0"></pre>
+  </dialog>
+  <dialog id="signin" aria-labelledby="signin-title">
+    <header><h2 id="signin-title">Reauthenticate account</h2><button class="button" id="close-signin">Close</button></header>
+    <p id="signin-state" role="status"></p>
+    <p><a class="button" id="signin-native">Open PoolPilot</a> <button class="button" id="signin-browser">Sign in in browser</button></p>
+    <div id="signin-manual" hidden>
+      <p><a class="button" id="signin-link" target="_blank" rel="noreferrer">Open provider sign-in</a></p>
+      <label>Final callback URL <input id="signin-callback" type="password" autocomplete="off" spellcheck="false" style="width:100%"></label>
+      <p><button class="button" id="signin-submit">Complete sign-in</button></p>
+    </div>
+  </dialog>
+</body>
+</html>

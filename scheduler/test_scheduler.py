@@ -1,0 +1,116 @@
+"""Drive the same exported plugin API as the v8 host with synthetic candidates."""
+import base64
+import ctypes as c
+import json
+import pathlib
+import tempfile
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+
+
+class Buffer(c.Structure):
+    _fields_ = [("ptr", c.c_void_p), ("length", c.c_size_t)]
+
+
+class Host(c.Structure):
+    _fields_ = [("abi_version", c.c_uint32), ("context", c.c_void_p),
+                ("call", c.c_void_p), ("free", c.c_void_p)]
+
+
+class Plugin(c.Structure):
+    _fields_ = [
+        ("abi_version", c.c_uint32),
+        ("call", c.CFUNCTYPE(c.c_int, c.c_char_p, c.c_char_p, c.c_size_t, c.POINTER(Buffer))),
+        ("free", c.CFUNCTYPE(None, c.c_void_p, c.c_size_t)),
+        ("shutdown", c.CFUNCTYPE(None)),
+    ]
+
+
+class RoutingTest(unittest.TestCase):
+    def setUp(self):
+        self.lib = c.CDLL(str(HERE / "poolpilot-tier.dylib"))
+        self.lib.cliproxy_plugin_init.argtypes = [c.POINTER(Host), c.POINTER(Plugin)]
+        self.lib.cliproxy_plugin_init.restype = c.c_int
+        self.plugin = Plugin()
+        self.assertEqual(self.lib.cliproxy_plugin_init(c.byref(Host(1)), c.byref(self.plugin)), 0)
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.addCleanup(self.plugin.shutdown)
+        self.policy = pathlib.Path(self.directory.name) / "policy.json"
+        self.policy.write_text('{"ultrafast_auth_id":"reserve-special"}')
+        encoded = base64.b64encode(f"enabled: true\npolicy_path: {self.policy}\n".encode()).decode()
+        self.registration = self.call("plugin.register", {"config_yaml": encoded})
+
+    def call(self, method, request):
+        raw = json.dumps(request).encode()
+        output = Buffer()
+        self.assertEqual(self.plugin.call(method.encode(), raw, len(raw), c.byref(output)), 0)
+        try:
+            response = json.loads(c.string_at(output.ptr, output.length))
+        finally:
+            self.plugin.free(output.ptr, output.length)
+        if response["ok"]:
+            return response["result"]
+        self.assertEqual(response["error"]["code"], "poolpilot_tier_unavailable")
+        self.assertEqual(response["error"]["http_status"], 409)
+        return {"reject": True}
+
+    def select(self, tier, candidates):
+        return self.call("scheduler.pick", {
+            "Options": {"Metadata": {"service_tier": tier}},
+            "Candidates": [
+                {"ID": name, "Provider": provider, "Priority": priority, "Status": "active"}
+                for name, provider, priority in candidates
+            ],
+        })
+
+    def intercept(self, body_tier, selected, initial_tier="auto", to_format="codex"):
+        body = {} if body_tier is None else {"service_tier": body_tier}
+        return self.call("request.intercept_after", {
+            "ToFormat": to_format,
+            "Metadata": {"service_tier": initial_tier, "selected_auth_id": selected},
+            "Body": base64.b64encode(json.dumps(body).encode()).decode(),
+        })
+
+    def test_uses_native_strategy_for_standard_and_fast_without_policy(self):
+        self.assertTrue(self.registration["capabilities"]["scheduler_across_priorities"])
+        self.assertTrue(self.registration["capabilities"]["request_interceptor"])
+        for tier in ["auto", "default", "standard", "priority", "fast"]:
+            self.assertEqual(self.select(tier, [("ordinary", "codex", 0)]), {"handled": False})
+
+    def test_ultrafast_can_select_only_exact_eligible_reserved_credential(self):
+        candidates = [("ordinary", "codex", 0), ("reserve-special", "codex", -100)]
+        self.assertEqual(self.select(" ULTRAFAST ", candidates),
+                         {"auth_id": "reserve-special", "handled": True})
+        self.assertTrue(self.select("ultrafast", candidates[:1])["reject"])
+        self.assertTrue(self.select("ultrafast", [("reserve-special", "claude", 0)])["reject"])
+
+    def test_fast_policy_does_not_authorize_ultrafast_or_bypass_priority(self):
+        self.policy.write_text(json.dumps({
+            "ultrafast_auth_id": "reserve-special",
+            "fast_auth_ids": ["reserve-special", "ordinary"],
+        }))
+        candidates = [("ordinary", "codex", 0), ("reserve-special", "codex", -100)]
+        self.assertEqual(self.select("fast", candidates)["auth_id"], "ordinary")
+        self.assertEqual(self.select("ultrafast", candidates)["auth_id"], "reserve-special")
+        self.policy.write_text('{"fast_auth_ids":[]}')
+        self.assertTrue(self.select("fast", candidates)["reject"])
+        self.assertTrue(self.select("ultrafast", candidates)["reject"])
+
+    def test_duplex_guard_checks_each_body_not_the_initial_turn_tier(self):
+        self.assertEqual(self.intercept("ultrafast", "reserve-special"), {})
+        self.assertEqual(self.intercept("default", "ordinary", initial_tier="ultrafast"), {})
+        self.assertEqual(self.intercept("priority", "ordinary"), {})
+        self.assertEqual(self.intercept("ultrafast", "ordinary")["StatusCode"], 409)
+        self.assertTrue(self.intercept("ultrafast", "reserve-special", to_format="claude")["Terminate"])
+        self.assertTrue(self.intercept(None, "ordinary", initial_tier="ultrafast")["Terminate"])
+
+    def test_missing_policy_fails_closed_for_ultrafast(self):
+        self.policy.unlink()
+        self.assertTrue(self.select("ultrafast", [("reserve-special", "codex", -100)])["reject"])
+        self.assertTrue(self.intercept("ultrafast", "reserve-special")["Terminate"])
+
+
+if __name__ == "__main__":
+    unittest.main()

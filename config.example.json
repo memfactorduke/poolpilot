@@ -1,0 +1,22 @@
+{
+  "port": 8319,
+  "public_url": "https://openclaws-mac-mini.tailc90c8f.ts.net:8319",
+  "inference_url": "https://openclaws-mac-mini.tailc90c8f.ts.net:8317",
+  "allowed_tailscale_users": ["you@example.com"],
+  "state_dir": "/absolute/private/poolpilot/state",
+  "logs_dir": "/absolute/private/cliproxyapi/logs",
+  "catalog_refresh_seconds": 120,
+  "proxy": {
+    "url": "http://127.0.0.1:8317",
+    "client_key_file": "/absolute/private/cliproxyapi/client-key",
+    "management_key_file": "/absolute/private/cliproxyapi/management-key"
+  },
+  "clickhouse": {
+    "url": "http://127.0.0.1:18123",
+    "database": "poolpilot",
+    "user": "poolpilot",
+    "password_file": "/absolute/private/poolpilot/clickhouse-password"
+  },
+  "accounts": {},
+  "ultrafast_models": []
+}

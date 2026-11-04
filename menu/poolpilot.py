@@ -1,0 +1,405 @@
+"""Subpool's native presentation, connected to the private PoolPilot hub."""
+from __future__ import annotations
+
+import datetime as dt
+import fcntl
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from urllib.request import Request, urlopen
+from Foundation import NSURL
+from urllib.parse import parse_qs, urlsplit
+from signin import NativeSignIn
+
+ROOT = Path(__file__).resolve().parent
+STATE = Path.home() / 'Library' / 'Application Support' / 'PoolPilot'
+STATE.mkdir(parents=True, exist_ok=True)
+BASE = os.environ.get('POOLPILOT_URL', 'https://openclaws-mac-mini.tailc90c8f.ts.net:8319').rstrip('/')
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+mb = load_module('poolpilot_subpool', ROOT / 'vendor' / 'subpool_menubar.py')
+claude = load_module('poolpilot_claude', ROOT / 'vendor' / 'claude_ext.py')
+claude.mb = mb
+
+def request(path, body=None):
+    headers = {'Accept': 'application/json'}
+    data = None
+    if body is not None:
+        headers.update({'Content-Type': 'application/json', 'Origin': BASE})
+        data = json.dumps(body).encode()
+    with urlopen(Request(BASE + '/' + path, data=data, headers=headers), timeout=12) as response:
+        return json.load(response)
+
+
+def atomic_json(path, value):
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(value))
+    temporary.replace(path)
+
+
+def reset_time(value):
+    if isinstance(value, (int, float)):
+        return dt.datetime.fromtimestamp(value, dt.timezone.utc).isoformat()
+    return value if isinstance(value, str) else None
+
+
+def quota_window(row, key, minutes):
+    quota = row.get('quota', {}).get(key, {})
+    return {'used': quota.get('used'), 'reset_at': reset_time(quota.get('reset')), 'window_min': minutes}
+
+
+def seat_record(row):
+    week = quota_window(row, 'Weekly', 10080)
+    short = quota_window(row, 'Session', 300)
+    exhausted = any((window['used'] or 0) >= 100 for window in (week, short))
+    state = ('disabled' if not row.get('enabled', True) else
+             'blocked' if not row.get('available') else
+             'exhausted' if exhausted else 'ready')
+    plan, weight = row.get('plan', ''), row.get('weight')
+    return {'name': row['id'], 'label': row['label'], 'provider': row['provider'],
+            'state': state, 'detail': row.get('status', '') if state == 'blocked' else '',
+            'priority': row.get('priority', 0), 'reserve': row.get('reserve', False),
+            'plan': plan, 'weight': weight, 'capacity_known': row.get('capacity_known', False),
+            'week': week, 'short': short,
+            'until': next((w['reset_at'] for w in (short, week) if (w['used'] or 0) >= 100), None),
+            'scoped': [{'name': key, 'used': value.get('used'), 'reset_at': reset_time(value.get('reset'))}
+                       for key, value in row.get('quota', {}).items() if key not in ('Session', 'Weekly')]}
+
+
+class Hub:
+    def __init__(self):
+        self.snapshot = {}
+        self.error = None
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.stop = threading.Event()
+
+    def fetch(self):
+        with self.lock:
+            snapshot = request('api/status')
+            if not isinstance(snapshot.get('accounts'), list) or not isinstance(snapshot.get('updated_at'), (int, float)):
+                raise ValueError('Invalid hub status')
+            for provider in ('codex', 'claude'):
+                seats = [seat_record(row) for row in snapshot['accounts'] if row['provider'] == provider]
+                seats.sort(key=lambda seat: -seat['priority'])
+                regular = [seat for seat in seats if not seat['reserve']]
+                ready = lambda seat: seat['state'] == 'ready'
+                reserve = not any(map(ready, regular)) and any(ready(seat) for seat in seats if seat['reserve'])
+                raw = {'generated_at': reset_time(snapshot['updated_at']), 'seats': seats,
+                       'pool': {'running': snapshot.get('proxy_ok') is True, 'headline': display_scope(),
+                                'display': display_mode(), 'reserve_in_use': reserve}}
+                atomic_json(STATE / f'{provider}-status.json', raw)
+                self.record_history(provider, raw)
+            self.snapshot = snapshot
+            self.error = None
+
+    def record_history(self, provider, raw):
+        path = STATE / f'{provider}-history.jsonl'
+        history = []
+        try:
+            history = [json.loads(line) for line in path.read_text().splitlines()]
+        except (OSError, ValueError):
+            pass
+        generated = mb.parse_time(raw['generated_at']).timestamp()
+        if history and generated <= history[-1]['t'] + 55:
+            return
+        seats = [mb.parse_seat(seat) for seat in raw['seats']]
+        all_used = mb.weighted_used([seat for seat in seats if seat.state != 'disabled'])
+        regular_used = mb.weighted_used([seat for seat in seats if not seat.reserve and seat.state != 'disabled'])
+        membership = sorted((seat.name, seat.weight, seat.state != 'disabled') for seat in seats)
+        signature = json.dumps(membership)
+        if history and history[-1].get('membership') != signature:
+            history = []
+        history.append({'t': generated, 'all': all_used, 'used': regular_used,
+                        'reserve': raw['pool']['reserve_in_use'], 'membership': signature})
+        history = [sample for sample in history if sample['t'] > generated - 8 * 86400]
+        temporary = path.with_suffix('.tmp')
+        temporary.write_text(''.join(json.dumps(sample) + '\n' for sample in history))
+        temporary.replace(path)
+
+    def run(self):
+        while not self.stop.is_set():
+            self.wake.clear()
+            try:
+                self.fetch()
+            except Exception as error:
+                self.error = f'Mini unavailable over Tailscale ({type(error).__name__})'
+            self.wake.wait(15)
+
+
+def display_mode():
+    return mb.NSUserDefaults.standardUserDefaults().stringForKey_('PoolPilotDisplay') or 'left'
+
+
+def display_scope():
+    return mb.NSUserDefaults.standardUserDefaults().stringForKey_('PoolPilotHeadline') or 'all'
+
+
+hub = Hub()
+
+
+class ClaudeUI(claude.PoolUI):
+    status_file = STATE / 'claude-status.json'
+    history_file = STATE / 'claude-history.jsonl'
+    footer_items = ()
+
+    @staticmethod
+    def installed(raw, problem, age=None):
+        return True
+
+    @staticmethod
+    def parse_seat(data, seat, now=None):
+        seat.scoped = [mb.Scoped(item['name'], item['used'], mb.parse_time(item['reset_at']))
+                       for item in data.get('scoped', [])]
+
+    @staticmethod
+    def footer_rows(layout, y, row_height, font):
+        for symbol, title, action in mb.FOOTER_ROWS:
+            y = layout.footer_row(y, row_height, symbol, title, action, font)
+        return y
+
+    @staticmethod
+    def subtitle(model, updated):
+        return updated + ' · Mini online'
+
+
+mb.register_pool_ui(ClaudeUI())
+mb.BUNDLE_ID = 'com.memfactor.poolpilot'
+mb.AUTOSAVE_NAME = 'PoolPilot'
+mb.SETUP_SHOWN = STATE / 'setup-shown'
+mb.FOOTER_ROWS = (
+    ('globe', 'Open Web UI', 'web'),
+)
+mb.APP_ROWS = (('gearshape', 'Settings…', 'settings', '⌘,'),)
+
+original_pool_line = mb.pool_line
+
+
+def pool_line(model):
+    if model.status == 'regular' and model.serving is None:
+        ready = sum(seat.available for seat in model.seats)
+        return f'{model.name} {mb.fmt_pct(model.shown(model.headline))} {model.word} this week · {ready} ready'
+    return original_pool_line(model)
+
+
+mb.pool_line = pool_line
+
+
+class PoolLayout(mb.PopoverLayout):
+    def compact_hero(self, y):
+        self.text(mb.total_text(self.m), mb.PAD, y, mb.font(11), mb.C.secondary(), width=mb.INNER)
+        return y + mb.line_height(mb.font(11))
+
+    def subtitle(self):
+        return self.toast or hub.error or f'Updated {mb.fmt_age(self.m.age)} · Mini online'
+
+    def banner_copy(self):
+        if self.m.status in ('down', 'stale', 'missing'):
+            return ('Mini not reporting', 'Check the Mini connection and Tailscale, then refresh.', ('Refresh', 'refresh'))
+        return super().banner_copy()
+
+
+mb.PopoverLayout = PoolLayout
+
+
+class PoolController(mb.Controller):
+    def applicationDidFinishLaunching_(self, notification):
+        if self.item is None:
+            mb.objc.super(PoolController, self).applicationDidFinishLaunching_(notification)
+
+    def applicationShouldHandleReopen_hasVisibleWindows_(self, app, visible):
+        if not self.popover.isShown():
+            self.show_popover(self.tab)
+        return False
+
+    def init(self):
+        self = mb.objc.super(PoolController, self).init()
+        if self is None:
+            return None
+        self.source = mb.DataSource(STATE / 'codex-status.json', STATE / 'codex-history.jsonl')
+        self.sources['codex'] = self.source
+        self.signin = NativeSignIn(request, self.open_signin_url,
+                                   lambda message: mb.AppHelper.callAfter(self.finished, message))
+        return self
+
+    def application_openURLs_(self, app, urls):
+        for url in urls:
+            parsed = urlsplit(str(url.absoluteString()))
+            query = parse_qs(parsed.query)
+            if parsed.scheme != 'poolpilot' or parsed.netloc != 'reauth' or query.get('hub') != [BASE]:
+                continue
+            identifier = query.get('account', [''])[0]
+            self.reauthenticate(identifier)
+
+    @mb.objc.python_method
+    def open_signin_url(self, url):
+        mb.AppHelper.callAfter(mb.NSWorkspace.sharedWorkspace().openURL_, NSURL.URLWithString_(url))
+
+    @mb.objc.python_method
+    def reauthenticate(self, identifier):
+        def begin():
+            try:
+                snapshot = request('api/status')
+                account = next(row for row in snapshot['accounts'] if row['id'] == identifier)
+                self.signin.start(account)
+            except (OSError, ValueError, KeyError, StopIteration):
+                mb.AppHelper.callAfter(self.finished, 'This account is unavailable. Refresh the account pool and retry.')
+        self.say('Opening account sign-in…')
+        self.dismiss()
+        threading.Thread(target=begin, daemon=True).start()
+
+    @mb.objc.python_method
+    def run_action(self, action):
+        if action == 'quit':
+            self.signin.cancel()
+            hub.stop.set()
+            hub.wake.set()
+            mb.NSApplication.sharedApplication().terminate_(None)
+        elif action == 'refresh':
+            self.background(hub.fetch, 'Refreshing…', 'Updated')
+        elif action == 'models':
+            self.background(lambda: request('api/refresh', {}), 'Refreshing models…', 'Model refresh queued')
+        elif action == 'settings':
+            self.settings()
+        else:
+            self.dismiss()
+            mb.NSWorkspace.sharedWorkspace().openURL_(NSURL.URLWithString_(BASE + '/#pool'))
+
+    @mb.objc.python_method
+    def background(self, operation, doing, done):
+        self.say(doing)
+
+        def work():
+            try:
+                operation()
+                hub.fetch()
+                message = done
+            except Exception as error:
+                message = f'Action failed ({type(error).__name__})'
+            mb.AppHelper.callAfter(self.finished, message)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    @mb.objc.python_method
+    def finished(self, message):
+        self.say(message)
+        self.refresh(force=True)
+
+    @mb.objc.python_method
+    def seat_menu(self, seat):
+        menu = mb.NSMenu.alloc().initWithTitle_(seat.label)
+        menu.setAutoenablesItems_(False)
+        heading = menu.addItemWithTitle_action_keyEquivalent_(seat.label, None, '')
+        heading.setEnabled_(False)
+        menu.addItem_(mb.NSMenuItem.separatorItem())
+        if seat.provider in {'codex', 'claude'}:
+            login = menu.addItemWithTitle_action_keyEquivalent_('Reauthenticate…', 'reauthenticateSeat:', '')
+            login.setTarget_(self)
+            login.setRepresentedObject_(seat.name)
+            login.setEnabled_(True)
+        if self.signin.active is not None:
+            cancel = menu.addItemWithTitle_action_keyEquivalent_('Cancel sign-in', 'cancelSignIn:', '')
+            cancel.setTarget_(self)
+            cancel.setEnabled_(True)
+        item = menu.addItemWithTitle_action_keyEquivalent_('Make regular' if seat.reserve else 'Move to reserve',
+                                                          'seatAction:', '')
+        item.setTarget_(self)
+        item.setRepresentedObject_([seat.name, seat.reserve])
+        item.setEnabled_(True)
+        status = menu.addItemWithTitle_action_keyEquivalent_('Open Web UI', 'openDashboard:', '')
+        status.setTarget_(self)
+        status.setEnabled_(True)
+        return menu
+
+    def seatAction_(self, item):
+        identifier, reserved = item.representedObject()
+        self.background(lambda: request(f'api/accounts/{identifier}/reserve', {'reserve': not bool(reserved)}),
+                        'Updating reserve…', 'Reserve updated')
+
+    def openDashboard_(self, sender):
+        self.run_action('web')
+
+    def reauthenticateSeat_(self, sender):
+        self.reauthenticate(str(sender.representedObject()))
+
+    def cancelSignIn_(self, sender):
+        self.signin.cancel()
+
+    @mb.objc.python_method
+    def settings(self):
+        self.dismiss()
+        alert = mb.NSAlert.alloc().init()
+        alert.setMessageText_('PoolPilot settings')
+        alert.setInformativeText_('Choose how quota appears in the menu bar and popover.')
+        view = mb.NSView.alloc().initWithFrame_(((0, 0), (300, 78)))
+        from AppKit import NSPopUpButton, NSTextField
+        mode = NSPopUpButton.alloc().initWithFrame_pullsDown_(((110, 44), (185, 26)), False)
+        mode.addItemsWithTitles_(['Quota left', 'Quota used'])
+        mode.selectItemAtIndex_(1 if display_mode() == 'used' else 0)
+        scope = NSPopUpButton.alloc().initWithFrame_pullsDown_(((110, 8), (185, 26)), False)
+        scope.addItemsWithTitles_(['All seats', 'Regular seats'])
+        scope.selectItemAtIndex_(1 if display_scope() == 'regular' else 0)
+        for title, y in (('Display', 48), ('Headline', 12)):
+            label = NSTextField.labelWithString_(title)
+            label.setFrame_(((0, y), (105, 20)))
+            view.addSubview_(label)
+        view.addSubview_(mode)
+        view.addSubview_(scope)
+        alert.setAccessoryView_(view)
+        alert.addButtonWithTitle_('Save')
+        alert.addButtonWithTitle_('Cancel')
+        alert.addButtonWithTitle_('Dashboard…')
+        mb.activate_app()
+        result = alert.runModal()
+        if result == mb.NSAlertFirstButtonReturn:
+            defaults = mb.NSUserDefaults.standardUserDefaults()
+            defaults.setObject_forKey_('used' if mode.indexOfSelectedItem() else 'left', 'PoolPilotDisplay')
+            defaults.setObject_forKey_('regular' if scope.indexOfSelectedItem() else 'all', 'PoolPilotHeadline')
+            hub.wake.set()
+        elif result == mb.NSAlertFirstButtonReturn + 2:
+            self.run_action('web')
+
+
+def main():
+    mb.patch_bundle_identity()
+    mb.NSBundle.mainBundle().infoDictionary()['CFBundleName'] = 'PoolPilot'
+    if '--snapshot' in sys.argv:
+        if not (STATE / 'codex-status.json').exists():
+            hub.fetch()
+        arguments = sys.argv[1:] + ['--status', str(STATE / 'codex-status.json'),
+                                    '--pool-status', str(STATE / 'claude-status.json'),
+                                    '--history', str(STATE / 'codex-history.jsonl'),
+                                    '--pool-history', str(STATE / 'claude-history.jsonl')]
+        mb.main(arguments)
+        return
+    singleton = (STATE / 'menu.lock').open('w')
+    try:
+        fcntl.flock(singleton, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+    threading.Thread(target=hub.run, daemon=True).start()
+    mb.MARKS = 'drawn'
+    app = mb.NSApplication.sharedApplication()
+    app.setActivationPolicy_(mb.NSApplicationActivationPolicyAccessory)
+    controller = PoolController.alloc().init()
+    app.setDelegate_(controller)
+    controller.applicationDidFinishLaunching_(None)
+    if '--show' in sys.argv:
+        mb.AppHelper.callLater(1, controller.show_popover)
+    mb.AppHelper.runEventLoop(unexpectedErrorAlert=lambda: True)
+
+
+if __name__ == '__main__':
+    main()

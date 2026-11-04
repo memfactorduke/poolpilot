@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Configure local Codex and Claude Code clients for PoolPilot."""
+import argparse
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import tomllib
+
+INFERENCE = "https://openclaws-mac-mini.tailc90c8f.ts.net:8317"
+CATALOG = "https://openclaws-mac-mini.tailc90c8f.ts.net:8319/codex/models"
+
+
+def atomic_private(path, value):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        temp.write(value.encode())
+        temp.flush()
+        os.fsync(temp.fileno())
+    os.replace(temp.name, path)
+
+
+def backup(path):
+    if path.exists():
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        atomic_private(path.with_name(path.name + ".before-poolpilot-" + timestamp), path.read_text())
+
+
+def provider(key_path, catalog, inference=INFERENCE):
+    return f'''
+[model_providers.poolpilot]
+name = "PoolPilot"
+base_url = "{inference}/v1"
+model_catalog_url = "{catalog}"
+wire_api = "responses"
+supports_websockets = true
+
+[model_providers.poolpilot.auth]
+command = "/bin/cat"
+args = [{json.dumps(str(key_path))}]
+timeout_ms = 5000
+refresh_interval_ms = 300000
+'''
+
+
+def codex_config(raw, key_path, catalog, inference=INFERENCE):
+    begin = "# BEGIN POOLPILOT MANAGED PROVIDER"
+    end = "# END POOLPILOT MANAGED PROVIDER"
+    original = tomllib.loads(raw)
+    if original.get("model_catalog_json"):
+        raise ValueError("A local Codex catalog is configured and overrides remote discovery.")
+    if begin in raw:
+        raw = re.sub(re.escape(begin) + r"[\s\S]*?" + re.escape(end) + r"\n?", "", raw, count=1)
+    elif "poolpilot" in original.get("model_providers", {}):
+        raise ValueError("A different PoolPilot provider already exists.")
+    raw, count = re.subn(r"(?m)^model_provider\s*=.*$", 'model_provider = "poolpilot"', raw, count=1)
+    if not count:
+        raw = 'model_provider = "poolpilot"\n' + raw
+    updated = raw.rstrip() + "\n\n" + begin + "\n" + provider(key_path, catalog, inference).lstrip() + end + "\n"
+    tomllib.loads(updated)
+    return updated
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("key_file", type=Path)
+    parser.add_argument("--defaults", action="store_true", help="Select PoolPilot for normal Codex and Claude Code launches.")
+    parser.add_argument("--catalog", default=CATALOG)
+    parser.add_argument('--inference', default=INFERENCE)
+    args = parser.parse_args()
+    key = args.key_file.read_text().strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{24,256}", key):
+        raise ValueError("Invalid Mini client key file.")
+    home = Path.home()
+    support = home / "Library/Application Support/PoolPilot"
+    local_key = support / "mini-client-key"
+    codex = home / ".codex"
+    global_config = codex / "config.toml"
+    profile = codex / "poolpilot.config.toml"
+    claude_config = home / ".claude" / "settings.json"
+    profile_text = 'model_provider = "poolpilot"\n' + provider(local_key, args.catalog, args.inference)
+    updated_codex = updated_claude = None
+    if args.defaults:
+        updated_codex = codex_config(global_config.read_text() if global_config.exists() else "",
+                                     local_key, args.catalog, args.inference)
+        settings = json.loads(claude_config.read_text()) if claude_config.exists() else {}
+        env = settings.setdefault("env", {})
+        header = env.get("ANTHROPIC_CUSTOM_HEADERS", "")
+        lines = [line for line in header.splitlines() if not line.casefold().startswith("x-poolpilot-catalog:")]
+        env.update({
+            "ANTHROPIC_BASE_URL": args.inference,
+            "ANTHROPIC_AUTH_TOKEN": key,
+            "ANTHROPIC_CUSTOM_HEADERS": "\n".join([*lines, "X-PoolPilot-Catalog: claude"]),
+            "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
+        })
+        updated_claude = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+    backup(profile)
+    atomic_private(local_key, key + "\n")
+    atomic_private(profile, profile_text)
+    if args.defaults:
+        backup(global_config)
+        backup(claude_config)
+        atomic_private(global_config, updated_codex)
+        atomic_private(claude_config, updated_claude)
+    print("PoolPilot Codex profile installed" + (" and Codex and Claude Code defaults updated." if args.defaults else "."))
+
+
+if __name__ == "__main__":
+    main()

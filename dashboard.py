@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+"""Private account, model, and trace dashboard for a local CLIProxyAPI instance."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
+import json
+from pathlib import Path
+import re
+import sys
+from threading import Event, Lock, Thread
+import time
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import Request, urlopen
+
+import traces
+from reauth import Reauth, ReauthError
+
+WEB = Path(__file__).resolve().parent / "web"
+MANAGEMENT = "/v8/management"
+RESERVE_PRIORITY = -100
+
+
+def http(url, headers=None, method="GET", data=None, timeout=12):
+    request = Request(url, headers=headers or {}, method=method, data=data)
+    with urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+class ClickHouse:
+    def __init__(self, config):
+        self.url = config["url"].rstrip("/") + "/"
+        self.database = config.get("database", "poolpilot")
+        self.headers = {
+            "X-ClickHouse-User": config["user"],
+            "X-ClickHouse-Key": Path(config["password_file"]).read_text().strip(),
+            "Content-Type": "application/octet-stream",
+        }
+
+    def query(self, sql, params=None, data=None):
+        query = {"database": self.database, "query": sql}
+        query.update({f"param_{key}": value for key, value in (params or {}).items()})
+        return http(self.url + "?" + urlencode(query), self.headers, "POST", data or b"", timeout=35)
+
+    def rows(self, sql, params=None):
+        raw = self.query(sql + " FORMAT JSONEachRow", params)
+        return [json.loads(line) for line in raw.splitlines() if line]
+
+
+class Proxy:
+    def __init__(self, config):
+        self.url = config.get("url", "http://127.0.0.1:8317")
+        self.client_key = Path(config["client_key_file"]).read_text().strip()
+        self.admin_key = Path(config["management_key_file"]).read_text().strip()
+
+    def get_models(self, provider, client_version="0.166.0"):
+        headers = {"Authorization": f"Bearer {self.client_key}"}
+        path = "/v1/models"
+        if provider == "codex":
+            path += "?" + urlencode({"client_version": client_version})
+        if provider == "claude":
+            headers["Anthropic-Version"] = "2023-06-01"
+            headers["X-PoolPilot-Catalog"] = "claude"
+        data = json.loads(http(self.url + path, headers))
+        return data.get("models", data.get("data", []))
+
+    def manage(self, path, method="GET", body=None, timeout=12):
+        headers = {"Authorization": f"Bearer {self.admin_key}", "Content-Type": "application/json"}
+        raw = http(self.url + MANAGEMENT + path, headers, method,
+                   json.dumps(body).encode() if body is not None else None, timeout)
+        return json.loads(raw) if raw else {}
+
+    def quota(self, provider, auth_index, account_id):
+        headers = {"Authorization": "Bearer $TOKEN$", "Accept": "application/json"}
+        if provider == "codex":
+            url = "https://chatgpt.com/backend-api/wham/usage"
+            if account_id:
+                headers["ChatGPT-Account-ID"] = account_id
+            headers["User-Agent"] = "codex_cli_rs/0.166.0"
+        elif provider == "claude":
+            url = "https://api.anthropic.com/api/oauth/usage"
+            headers["Anthropic-Beta"] = "oauth-2025-04-20"
+        else:
+            return {}
+        response = self.manage("/requests/api-call", "POST", {
+            "auth_index": auth_index, "method": "GET", "url": url, "header": headers,
+        }, timeout=16)
+        if response.get("status_code") != 200:
+            return {}
+        body = json.loads(response["body"])
+        if provider == "codex":
+            limit = body.get("rate_limit") or {}
+            fields = []
+            for fallback, key in (("Session", "primary_window"), ("Weekly", "secondary_window")):
+                window = limit.get(key)
+                if not isinstance(window, dict):
+                    continue
+                seconds = window.get("limit_window_seconds")
+                name = ("Weekly" if seconds >= 6 * 86400 else "Session") if isinstance(seconds, (int, float)) else fallback
+                fields.append((name, window))
+        else:
+            fields = ((name, body.get(key)) for name, key in
+                      (("Session", "five_hour"), ("Weekly", "seven_day"),
+                       ("Opus", "seven_day_opus"), ("Sonnet", "seven_day_sonnet")))
+        return {name: {"used": window.get("used_percent", window.get("utilization")),
+                       "reset": window.get("reset_at", window.get("resets_at"))}
+                for name, window in fields if isinstance(window, dict)}
+
+
+def account_id(row):
+    # Names and account identities stay on the Mini. Only an opaque UI handle leaves it.
+    return hashlib.sha256(row["name"].encode()).hexdigest()[:24]
+
+
+class Dashboard:
+    def __init__(self, config):
+        self.config = config
+        self.proxy = Proxy(config["proxy"])
+        self.db = ClickHouse(config["clickhouse"])
+        self.labels = config.get("accounts", {})
+        self.state = Path(config["state_dir"])
+        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.logs = Path(config["logs_dir"])
+        self.refresh = Event()
+        self.lock = Lock()
+        self.snapshot = {"accounts": [], "models": {}, "proxy_ok": False, "updated_at": None}
+        self.last_catalog_refresh = None
+        self.last_import = None
+        self.ingest_ok = False
+        self.deferred_oversize_traces = 0
+        self.db_ready = False
+        self.reauth = Reauth(self.proxy, self.resolve_account, self.refresh.set)
+
+    def resolve_account(self, identifier):
+        for record in self.proxy.manage('/credentials')['files']:
+            if record.get('name') and account_id(record) == identifier:
+                return record
+        raise ReauthError(404, 'Account not found.')
+
+    def start(self):
+        Thread(target=self.collect, daemon=True, name="proxy-inventory").start()
+        Thread(target=self.ingest, daemon=True, name="trace-ingest").start()
+        Thread(target=self.refresh_catalog, daemon=True, name="catalog-refresh").start()
+
+    def collect(self):
+        quota_cache = {}
+        while True:
+            try:
+                files = self.proxy.manage("/credentials")["files"]
+                models = {
+                    provider: [
+                        {key: model[key] for key in ("slug", "id", "display_name", "service_tiers") if key in model}
+                        for model in self.proxy.get_models(provider)
+                    ]
+                    for provider in ("codex", "claude")
+                }
+                rows = []
+                quota_jobs = []
+                now = time.monotonic()
+                for index, file in enumerate(files, 1):
+                    if not file.get("name"):
+                        continue
+                    seat = self.labels.get(file["name"], {})
+                    provider = file.get("provider") or file.get("type") or "unknown"
+                    enabled = not bool(file.get("disabled"))
+                    available = enabled and not bool(file.get("unavailable")) and not bool(file.get("requires_sign_in"))
+                    record_models = self.proxy.manage("/credentials/models?" + urlencode({"name": file["name"]})).get("models", [])
+                    identifier = account_id(file)
+                    old = quota_cache.get(identifier, (float("-inf"), {}))
+                    if (provider in ("codex", "claude") and file.get("auth_index")
+                            and available and now - old[0] >= 300):
+                        claims = file.get("id_token") or {}
+                        quota_jobs.append((identifier, provider, file["auth_index"],
+                                           claims.get("chatgpt_account_id") or seat.get("account_id")))
+                    priority = int(file.get("priority") or 0)
+                    claims = file.get('id_token') or {}
+                    plan = seat.get('plan') or claims.get('chatgpt_plan_type') or file.get('plan_type') or ''
+                    weight = seat.get('weight')
+                    if weight is None:
+                        weight = {'plus': 1, 'team': 1, 'prolite': 5, 'self_serve_business_prolite': 5, 'promax': 25}.get(plan)
+                    if provider == 'claude' and weight is None:
+                        weight = 1
+                    rows.append({"id": identifier, "label": seat.get("label", f"{provider.title()} {index}"),
+                                 'plan': plan, 'weight': weight, 'capacity_known': weight is not None,
+                                 "provider": provider, "enabled": enabled, "available": available,
+                                 "reserve": priority < 0, "priority": priority,
+                                 "status": "Sign-in required" if file.get("requires_sign_in") else file.get("status", "unknown"),
+                                 "ultrafast": bool(seat.get("ultrafast")), "models": [item["id"] for item in record_models],
+                                 "quota": old[1]})
+                for provider, catalog in models.items():
+                    registered = {model for row in rows if row["provider"] == provider for model in row["models"]}
+                    models[provider] = [model for model in catalog if (model.get("slug") or model.get("id")) in registered]
+                with self.lock:
+                    self.snapshot = {"accounts": rows, "models": models, "proxy_ok": True, "updated_at": int(time.time())}
+                if quota_jobs:
+                    def fetch(job):
+                        identifier, provider, auth_index, upstream_id = job
+                        try:
+                            return identifier, self.proxy.quota(provider, auth_index, upstream_id)
+                        except (OSError, ValueError, KeyError):
+                            return identifier, {}
+                    with ThreadPoolExecutor(max_workers=3) as pool:
+                        for identifier, quota in pool.map(fetch, quota_jobs):
+                            old = quota_cache.get(identifier, (0, {}))
+                            quota_cache[identifier] = (now, quota or old[1])
+                    with self.lock:
+                        for row in rows:
+                            row["quota"] = quota_cache.get(row["id"], (0, {}))[1]
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                with self.lock:
+                    self.snapshot = {**self.snapshot, "proxy_ok": False}
+                print(f"Inventory unavailable: {type(error).__name__}", file=sys.stderr, flush=True)
+            time.sleep(15)
+
+    def refresh_catalog(self):
+        while True:
+            self.refresh.clear()
+            try:
+                self.proxy.manage("/routing/model-definitions/refresh", "POST", {}, timeout=40)
+                self.last_catalog_refresh = int(time.time())
+            except (OSError, ValueError) as error:
+                print(f"Catalog refresh failed: {type(error).__name__}", file=sys.stderr, flush=True)
+            self.refresh.wait(max(60, int(self.config.get("catalog_refresh_seconds", 120))))
+
+    def ingest(self):
+        while True:
+            try:
+                if not self.db_ready:
+                    traces.init_schema(self.db)
+                    self.db_ready = True
+                imported, self.deferred_oversize_traces = traces.ingest_logs(self.db, self.logs, self.state)
+                if imported:
+                    self.last_import = int(time.time())
+                self.ingest_ok = True
+            except Exception as error:
+                self.ingest_ok = False
+                print(f"Trace ingestion failed: {type(error).__name__}", file=sys.stderr, flush=True)
+            time.sleep(3)
+
+    def status(self):
+        with self.lock:
+            snapshot = json.loads(json.dumps(self.snapshot))
+        return {**snapshot, "trace_storage_ok": self.ingest_ok, "last_trace_import": self.last_import,
+                'hub_name': self.config.get('name', 'PoolPilot'),
+                "deferred_oversize_traces": self.deferred_oversize_traces,
+                "last_catalog_refresh": self.last_catalog_refresh,
+                "ultrafast_models": self.config.get("ultrafast_models", []),
+                "inference_url": self.config["inference_url"]}
+
+    def codex_catalog(self, version):
+        if not re.fullmatch(r"\d{1,3}\.\d{1,4}\.\d{1,4}", version):
+            raise ValueError("invalid client version")
+        with self.lock:
+            seats = [account for account in self.snapshot["accounts"]
+                     if account["provider"] == "codex" and account["available"]]
+        eligible = {model for account in seats for model in account["models"]}
+        ultra_models = set(self.config.get("ultrafast_models", []))
+        ultra_models &= {model for account in seats if account["ultrafast"] for model in account["models"]}
+        models = []
+        for model in self.proxy.get_models("codex", version):
+            slug = model.get("slug")
+            if slug not in eligible:
+                continue
+            if slug in ultra_models:
+                tiers = [tier for tier in model.get("service_tiers", []) if tier.get("id") != "ultrafast"]
+                tiers.append({"id": "ultrafast", "name": "Ultrafast", "description": "Routed only to the entitled seat"})
+                model = {**model, "service_tiers": tiers}
+            models.append(model)
+        if not models:
+            raise OSError("Codex inventory unavailable")
+        return {"models": models}
+
+    def reserve(self, identifier, reserve):
+        if not isinstance(reserve, bool):
+            raise ValueError("reserve must be boolean")
+        files = self.proxy.manage("/credentials")["files"]
+        for file in files:
+            if file.get("name") and account_id(file) == identifier:
+                priority = RESERVE_PRIORITY if reserve else 0
+                self.proxy.manage("/credentials/fields", "PATCH", {"name": file["name"], "priority": priority})
+                return {"id": identifier, "reserve": reserve, "priority": priority}
+        raise KeyError(identifier)
+
+    def trace_list(self, query):
+        model = query.get("model", [""])[0][:120]
+        provider = query.get("provider", [""])[0][:25]
+        tier = query.get("tier", [""])[0][:25]
+        before = query.get("before", [""])[0]
+        if before and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,110}", before):
+            raise ValueError("invalid cursor")
+        return self.db.rows("""
+            SELECT trace_id, started_at, method, path, status, model, provider,
+                   requested_tier, effective_tier, response_tier, account,
+                   downstream_transport, upstream_transport, size_bytes
+            FROM traces FINAL
+            WHERE ({model:String} = '' OR model = {model:String})
+              AND ({provider:String} = '' OR provider = {provider:String})
+              AND ({tier:String} = '' OR requested_tier = {tier:String})
+              AND ({before:String} = '' OR
+                   (started_at, trace_id) < (SELECT tuple(started_at, trace_id) FROM traces FINAL
+                                             WHERE trace_id = {before:String} LIMIT 1))
+            ORDER BY started_at DESC, trace_id DESC LIMIT 50""",
+            {"model": model, "provider": provider, "tier": tier, "before": before})
+
+    def trace(self, identifier):
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,110}", identifier):
+            raise ValueError("invalid trace")
+        rows = self.db.rows("SELECT * FROM traces FINAL WHERE trace_id = {id:String} LIMIT 1", {"id": identifier})
+        return rows[0] if rows else None
+
+    def stats(self):
+        return self.db.rows("""
+            SELECT count() AS requests, countIf(status >= 400) AS errors,
+                   countIf(requested_tier = 'ultrafast') AS ultrafast,
+                   sum(size_bytes) AS bytes
+            FROM traces FINAL WHERE started_at >= now() - INTERVAL 24 HOUR""")[0]
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "PoolPilot"
+    app: Dashboard
+
+    def log_message(self, *_):
+        pass
+
+    def respond(self, status, payload, content_type="application/json; charset=utf-8"):
+        data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def allowed(self):
+        login = self.headers.get("Tailscale-User-Login", "").casefold()
+        identities = self.app.config["allowed_tailscale_users"]
+        host = self.headers.get("Host", "").casefold()
+        return (self.client_address[0] == "127.0.0.1"
+                and host == urlsplit(self.app.config["public_url"]).netloc.casefold()
+                and login in {identity.casefold() for identity in identities})
+
+    def do_GET(self):
+        path = urlsplit(self.path)
+        if path.path == "/health" and self.client_address[0] == "127.0.0.1":
+            self.respond(200, {"ok": True})
+            return
+        if path.path == "/codex/models":
+            auth = self.headers.get("Authorization", "")
+            expected = f"Bearer {self.app.proxy.client_key}"
+            if not hmac.compare_digest(auth.encode(), expected.encode()):
+                self.respond(401, {"error": "Invalid client key."})
+                return
+            try:
+                version = parse_qs(path.query).get("client_version", ["0.166.0"])[0]
+                self.respond(200, self.app.codex_catalog(version))
+            except ValueError:
+                self.respond(400, {"error": "Invalid client version."})
+            except (OSError, KeyError):
+                self.respond(503, {"error": "Model catalog is temporarily unavailable."})
+            return
+        if not self.allowed():
+            self.respond(403, {"error": "Open PoolPilot from an authorized Tailscale device."})
+            return
+        try:
+            assets = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+                      "/style.css": ("style.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
+            if path.path in assets:
+                name, content_type = assets[path.path]
+                self.respond(200, (WEB / name).read_bytes(), content_type + "; charset=utf-8")
+            elif path.path == "/api/status":
+                self.respond(200, self.app.status())
+            elif path.path == "/api/stats":
+                self.respond(200, self.app.stats())
+            elif re.fullmatch(r'/api/reauth/[A-Za-z0-9_-]{43}', path.path):
+                self.respond(200, self.app.reauth.status(path.path.rsplit('/', 1)[1], self.headers.get('Tailscale-User-Login', '').casefold()))
+            elif path.path == "/api/traces":
+                self.respond(200, self.app.trace_list(parse_qs(path.query)))
+            elif path.path.startswith("/api/traces/"):
+                trace = self.app.trace(path.path.removeprefix("/api/traces/"))
+                self.respond(200 if trace else 404, trace or {"error": "Trace not found."})
+            else:
+                self.respond(404, {"error": "Not found."})
+        except ReauthError as error:
+            self.respond(error.status, {'error': str(error)})
+        except ValueError:
+            self.respond(400, {"error": "Invalid request."})
+        except (OSError, KeyError, IndexError):
+            self.respond(503, {"error": "Data is temporarily unavailable."})
+
+    def do_POST(self):
+        if not self.allowed() or self.headers.get("Origin") != self.app.config["public_url"]:
+            self.respond(403, {"error": "Action rejected."})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= length <= 16384 or self.headers.get_content_type() != "application/json":
+                self.respond(415, {"error": "Expected a small JSON request."})
+                return
+            body = json.loads(self.rfile.read(length))
+            if self.path == "/api/refresh":
+                self.app.refresh.set()
+                self.respond(202, {"queued": True})
+                return
+            match = re.fullmatch(r"/api/accounts/([0-9a-f]{24})/reserve", self.path)
+            if match:
+                self.respond(200, self.app.reserve(match[1], body.get("reserve")))
+                return
+            owner = self.headers.get('Tailscale-User-Login', '').casefold()
+            match = re.fullmatch(r'/api/accounts/([0-9a-f]{24})/reauth', self.path)
+            if match:
+                self.respond(200, self.app.reauth.start(match[1], owner))
+                return
+            match = re.fullmatch(r'/api/reauth/([A-Za-z0-9_-]{43})/(callback|cancel)', self.path)
+            if match:
+                result = (self.app.reauth.callback(match[1], owner, body.get('redirect_url'))
+                          if match[2] == 'callback' else self.app.reauth.cancel(match[1], owner))
+                self.respond(200, result)
+                return
+            self.respond(404, {"error": "Not found."})
+        except ReauthError as error:
+            self.respond(error.status, {'error': str(error)})
+        except (ValueError, AttributeError):
+            self.respond(400, {"error": "Invalid action."})
+        except KeyError:
+            self.respond(404, {"error": "Account not found."})
+        except OSError:
+            self.respond(503, {"error": "The proxy could not apply this action."})
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("config", type=Path)
+    config = json.loads(parser.parse_args().config.read_text())
+    app = Dashboard(config)
+    Handler.app = app
+    with ThreadingHTTPServer(("127.0.0.1", int(config.get("port", 8319))), Handler) as server:
+        app.start()
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

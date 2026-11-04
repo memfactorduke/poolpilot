@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Install the native menu and configure clients for an existing private hub."""
+import argparse
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parent
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--hub', required=True, help='Private HTTPS dashboard URL, including its port')
+    parser.add_argument('--key-file', type=Path, help='Existing inference client key file, required for CLI configuration')
+    parser.add_argument('--menu-only', action='store_true')
+    args = parser.parse_args()
+    hub = args.hub.rstrip('/')
+    parsed = urlsplit(hub)
+    if parsed.scheme != 'https' or not parsed.hostname or parsed.path or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        parser.error('--hub must be an HTTPS origin without credentials or a path')
+    if sys.platform != 'darwin':
+        parser.error('The native client installer requires macOS')
+    if shutil.which('swiftc') is None:
+        parser.error('Install the Apple Command Line Tools with xcode-select --install first')
+    with urlopen(hub + '/api/status', timeout=15) as response:
+        status = json.load(response)
+    inference = status['inference_url'].rstrip('/')
+    endpoint = urlsplit(inference)
+    if endpoint.scheme != 'https' or endpoint.hostname != parsed.hostname or endpoint.username or endpoint.password:
+        parser.error('The hub returned an invalid inference URL')
+    if not args.menu_only and args.key_file is None:
+        parser.error('--key-file is required unless --menu-only is selected')
+    if args.key_file is not None and not args.key_file.is_file():
+        parser.error('The inference key file does not exist')
+    home = Path.home()
+    destination = home / 'Applications' / 'PoolPilot.app'
+    destination.parent.mkdir(exist_ok=True)
+    # Build beside the final app so replacing it stays on the same filesystem.
+    staging = Path(tempfile.mkdtemp(prefix='.poolpilot-', dir=destination.parent))
+    try:
+        candidate = staging / 'PoolPilot.app'
+        subprocess.run([str(ROOT / 'menu/build.sh'), str(candidate), hub], check=True,
+                       env={**os.environ, 'POOLPILOT_PYTHON': sys.executable})
+        subprocess.run(['launchctl', 'bootout', f'gui/{os.getuid()}/local.poolpilot.menu'], capture_output=True)
+        subprocess.run(['pkill', '-TERM', '-f', str(destination / 'Contents/MacOS/PoolPilot')], capture_output=True)
+        previous = staging / 'previous.app'
+        if destination.exists():
+            destination.rename(previous)
+        try:
+            candidate.rename(destination)
+        except OSError:
+            if previous.exists():
+                previous.rename(destination)
+            raise
+        if not args.menu_only:
+            subprocess.run([sys.executable, str(ROOT / 'install-clients.py'), str(args.key_file.resolve()),
+                            '--defaults', '--catalog', hub + '/codex/models', '--inference', inference], check=True)
+        agents = home / 'Library/LaunchAgents'
+        agents.mkdir(parents=True, exist_ok=True)
+        agent = agents / 'local.poolpilot.menu.plist'
+        agent.write_bytes(plistlib.dumps({'Label': 'local.poolpilot.menu',
+            'ProgramArguments': ['/usr/bin/open', str(destination)], 'RunAtLoad': True}))
+        subprocess.run(['launchctl', 'bootstrap', f'gui/{os.getuid()}', str(agent)], check=True)
+        subprocess.run(['/usr/bin/open', str(destination)], check=True)
+        print('PoolPilot installed and configured to start at login.')
+    finally:
+        shutil.rmtree(staging)
+
+
+if __name__ == '__main__':
+    main()
