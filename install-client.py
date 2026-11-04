@@ -75,6 +75,20 @@ def main():
         agent.write_bytes(plistlib.dumps({'Label': 'local.poolpilot.menu',
             'ProgramArguments': ['/usr/bin/open', str(destination)], 'RunAtLoad': True}))
         subprocess.run(['launchctl', 'bootstrap', f'gui/{os.getuid()}', str(agent)], check=True)
+        # Launch Services can refuse the first open of a freshly replaced bundle; retry once.
+        executable = str(destination / 'Contents/MacOS/PoolPilot')
+        for attempt in range(2):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if subprocess.run(['pgrep', '-f', executable], capture_output=True).returncode == 0:
+                    break
+                time.sleep(0.25)
+            else:
+                if attempt == 0:
+                    subprocess.run(['/usr/bin/open', str(destination)], capture_output=True)
+                    continue
+                raise RuntimeError(f'PoolPilot was installed but did not start. Open {destination} to start it.')
+            break
         print('PoolPilot installed and configured to start at login.')
     finally:
         shutil.rmtree(staging)
