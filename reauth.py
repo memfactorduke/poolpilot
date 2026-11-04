@@ -28,6 +28,8 @@ class Session:
     url: str
     expires_at: float
     status: str = 'wait'
+    finished_at: float = 0
+
     callback_received: bool = False
     label: str = ''
     source: str = 'web'
@@ -70,9 +72,7 @@ class Reauth:
         session = self.sessions.get(identifier)
         if session is None or session.owner != owner:
             raise ReauthError(404, 'Sign-in session not found.')
-        if time.time() >= session.expires_at and session.status == 'wait':
-            self._cancel(session)
-            self._transition(session, 'expired')
+        self._expire(session, time.time())
         return session
 
     def _cancel(self, session):
@@ -100,10 +100,8 @@ class Reauth:
         with self.lock:
             now = time.time()
             for identifier, session in list(self.sessions.items()):
-                if now >= session.expires_at:
-                    if session.status == 'wait':
-                        self._cancel(session)
-                        self._transition(session, 'expired')
+                self._expire(session, now)
+                if session.status != 'wait' and now > max(session.expires_at, session.finished_at) + 60:
                     del self.sessions[identifier]
                 elif (session.account == account and session.status == 'wait'
                       and (account is not None or session.provider == provider)):
@@ -148,30 +146,45 @@ class Reauth:
             self.sessions[identifier] = session
             return {**self._view(identifier, session), 'url': url}
 
+    def _expire(self, session, now):
+        if session.status != 'wait' or now < session.expires_at:
+            return
+        cancelled = self._cancel(session)
+        if not session.callback_received or (cancelled and cancelled.get('cancelled') is True):
+            self._transition(session, 'expired')
+            return
+        # The proxy refuses cancellation once the credential commit has begun.
+        self._poll(session)
+        if session.status == 'wait' and now > session.expires_at + 60:
+            self._transition(session, 'error')
+
+    def _poll(self, session):
+        result = self.proxy.manage('/oauth/status?' + urlencode({'state': session.state}))
+        state = result.get('status')
+        if state == 'ok':
+            if result.get('saved') is not True or result.get('adopted') is not True:
+                outcome = 'error'
+            elif session.name:
+                target = self.resolve(session.account)
+                outcome = ('ok' if result.get('auth_id') == session.auth_id
+                                  and target['name'] == session.name
+                                  and not target.get('requires_sign_in') else 'error')
+            elif isinstance(result.get('auth_id'), str) and result['auth_id'] and self.adopt:
+                session.account = self.adopt(result['auth_id'], session.provider, session.label)
+                outcome = 'ok'
+            else:
+                outcome = 'error'
+            self._transition(session, outcome)
+            if session.status == 'ok':
+                self.changed()
+        elif state == 'error':
+            self._transition(session, 'error')
+
     def status(self, identifier, owner):
         with self.lock:
             session = self._session(identifier, owner)
-            if session.status == 'wait':
-                result = self.proxy.manage('/oauth/status?' + urlencode({'state': session.state}))
-                state = result.get('status')
-                if state == 'ok':
-                    if result.get('saved') is not True or result.get('adopted') is not True:
-                        outcome = 'error'
-                    elif session.name:
-                        target = self.resolve(session.account)
-                        outcome = ('ok' if result.get('auth_id') == session.auth_id
-                                          and target['name'] == session.name
-                                          and not target.get('requires_sign_in') else 'error')
-                    elif isinstance(result.get('auth_id'), str) and result['auth_id'] and self.adopt:
-                        session.account = self.adopt(result['auth_id'], session.provider, session.label)
-                        outcome = 'ok'
-                    else:
-                        outcome = 'error'
-                    self._transition(session, outcome)
-                    if session.status == 'ok':
-                        self.changed()
-                elif state == 'error':
-                    self._transition(session, 'error')
+            if session.status == 'wait' and time.time() < session.expires_at:
+                self._poll(session)
             return self._view(identifier, session)
 
     def callback(self, identifier, owner, redirect):
@@ -204,12 +217,14 @@ class Reauth:
             return
         self._record(session, {'ok': 'completed', 'error': 'failed'}.get(status, status))
         session.status = status
+        session.finished_at = time.time()
+
 
     def attach(self, identifier, owner):
         with self.lock:
             session = self._session(identifier, owner)
-            if session.status != 'wait':
-                raise ReauthError(409, 'This sign-in has finished. Start a new sign-in.')
+            if session.status != 'wait' or time.time() >= session.expires_at:
+                raise ReauthError(409, 'This sign-in is no longer accepting new connections.')
             session.source = 'native'
             self._record(session, 'native_opened')
             session.native_attached = True
@@ -219,7 +234,7 @@ class Reauth:
         while True:
             with self.lock:
                 for identifier, session in list(self.sessions.items()):
-                    if session.status != 'wait' and session.expires_at + 60 < time.time():
+                    if session.status != 'wait' and max(session.expires_at, session.finished_at) + 60 < time.time():
                         del self.sessions[identifier]
                 pending = [(identifier, session.owner) for identifier, session in self.sessions.items()
                            if session.status == 'wait']

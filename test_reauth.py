@@ -95,7 +95,7 @@ class ReauthTest(unittest.TestCase):
                 self.broker.create(provider, label, 'owner')
 
     def test_native_callback_reaches_original_host(self):
-        for mode in ['menu', 'add', 'attached']:
+        for mode in ['menu', 'add', 'attached', 'committing']:
             with self.subTest(mode=mode):
                 self.native_callback(mode)
 
@@ -112,7 +112,7 @@ class ReauthTest(unittest.TestCase):
         progress = []
         calls = []
         session = {'id': 'session', 'url': 'https://auth.openai.com/oauth/authorize?state=native-state',
-                   'expires_at': time.time() + 10, 'provider': 'codex', 'action': 'add' if mode == 'add' else 'reauth',
+                   'expires_at': time.time() + (0.4 if mode == 'committing' else 10), 'provider': 'codex', 'action': 'add' if mode == 'add' else 'reauth',
                    'label': 'Test account'}
         def request(path, body=None):
             calls.append((path, body))
@@ -121,7 +121,7 @@ class ReauthTest(unittest.TestCase):
             if path.endswith('/callback'):
                 callbacks.append(body['redirect_url'])
                 return {'status': 'wait'}
-            return {'status': 'ok' if callbacks else 'wait'}
+            return {'status': 'ok' if callbacks and (mode != 'committing' or time.time() >= session['expires_at']) else 'wait'}
         def browser(_):
             def callback():
                 try:

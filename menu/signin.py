@@ -45,6 +45,7 @@ class NativeSignIn:
         server = None
         result = 'Sign-in cancelled.'
         completed = False
+        callback_received = Event()
         request = self.request
         progress = self.progress
         port, path = CALLBACKS[account['provider']]
@@ -69,6 +70,7 @@ class NativeSignIn:
                     request(f"api/reauth/{session['id']}/callback", {
                         'redirect_url': f'http://localhost:{port}' + self.path,
                     })
+                    callback_received.set()
                     progress('Finishing sign-in on the proxy host…')
                     body = ("<!doctype html><html><meta name='viewport' content='width=device-width'>"
                             "<meta name='color-scheme' content='light dark'><title>PoolPilot sign-in</title>"
@@ -100,7 +102,7 @@ class NativeSignIn:
             self.progress('Finish sign-in in your browser…')
             self.open_url(session['url'])
             next_poll = 0
-            while not cancel.is_set() and time.time() < session['expires_at']:
+            while not cancel.is_set() and time.time() < session['expires_at'] + (60 if callback_received.is_set() else 0):
                 server.handle_request()
                 if time.monotonic() < next_poll:
                     continue

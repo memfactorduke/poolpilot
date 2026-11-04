@@ -4,6 +4,7 @@ import stat
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from auth_history import AuthHistory
 from reauth import Reauth
@@ -86,7 +87,6 @@ class AuthHistoryTest(unittest.TestCase):
         self.assertEqual(restarted.events('b' * 24), [])
 
     def test_expiry_and_failed_signin_are_recorded_once(self):
-        from unittest.mock import patch
         proxy = FakeProxy()
         broker = Reauth(proxy, lambda _: {'name': 'existing.json', 'provider': 'codex'},
                         lambda: None, record=self.history.record)
@@ -100,6 +100,49 @@ class AuthHistoryTest(unittest.TestCase):
         broker.status(another['id'], 'owner')
         broker.status(another['id'], 'owner')
         self.assertEqual(sum(event['event'] == 'failed' for event in self.history.events()), 1)
+
+    def test_replaced_token_is_not_recorded_as_expired(self):
+        self.history.observe([self.account], now=1995)
+        self.account.update(access_token_expires_at=4000, last_refresh=1999)
+        self.history.observe([self.account], now=2005)
+        self.assertNotIn('access_token_expired', [event['event'] for event in self.history.events()])
+
+    def test_callback_committing_at_expiry_records_actual_outcome(self):
+        class CommittingProxy(FakeProxy):
+            def manage(self, path, method='GET', body=None):
+                if path.startswith('/oauth/session?'):
+                    return {'cancelled': False}
+                return super().manage(path, method, body)
+
+        proxy = CommittingProxy()
+        broker = Reauth(proxy, lambda _: {'name': 'existing.json', 'provider': 'codex'},
+                        lambda: None, record=self.history.record)
+        session = broker.start(self.account['id'], 'owner')
+        callback = 'http://localhost:1455/auth/callback?state=test-oauth-state&code=one-time-code'
+        broker.callback(session['id'], 'owner', callback)
+        with patch('reauth.time.time', return_value=session['expires_at'] + 1):
+            self.assertEqual(broker.status(session['id'], 'owner')['status'], 'wait')
+            self.assertEqual(broker.start(self.account['id'], 'owner')['id'], session['id'])
+            proxy.result = 'ok'
+            self.assertEqual(broker.status(session['id'], 'owner')['status'], 'ok')
+        self.assertEqual([event['event'] for event in self.history.events()],
+                         ['completed', 'callback_received', 'started'])
+
+    def test_add_to_previously_observed_account_counts_as_reauth(self):
+        self.history.observe([self.account], now=1000)
+        self.history.record('known', 'started', None, 'codex', 'Work', 'add', 'web')
+        self.history.record('known', 'completed', self.account['id'], 'codex', 'Work', 'add', 'web')
+        events = self.history.events(self.account['id'])
+        self.assertEqual([(event['event'], event['action']) for event in events[:2]],
+                         [('completed', 'reauth'), ('started', 'reauth')])
+        self.assertEqual(self.history.summary()[0][self.account['id']]['reauth_count_30d'], 1)
+
+        new_account = {**self.account, 'id': 'b' * 24}
+        self.history.record('new', 'started', None, 'codex', 'Work', 'add', 'web')
+        self.history.observe([new_account], now=1000)
+        self.history.record('new', 'completed', new_account['id'], 'codex', 'Work', 'add', 'web')
+        self.assertEqual(self.history.events(new_account['id'])[0]['action'], 'add')
+        self.assertEqual(self.history.summary()[0][new_account['id']]['reauth_count_30d'], 0)
 
     def test_failed_observation_rolls_back(self):
         with self.assertRaises(KeyError):

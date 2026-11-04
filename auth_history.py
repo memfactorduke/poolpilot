@@ -72,10 +72,16 @@ class AuthHistory:
 
     def record(self, attempt, event, account, provider, label, action, source, expires=None):
         with self.connect() as db:
+            if account and event == 'completed' and action == 'add' and db.execute(
+                '''SELECT 1 FROM events seen JOIN events started ON started.event_key = ?
+                   WHERE seen.account_id = ? AND seen.event = 'observed' AND seen.id < started.id
+                   LIMIT 1''', (f'attempt:{attempt}:started', account)
+            ).fetchone():
+                action = 'reauth'
             self.insert(db, f'attempt:{attempt}:{event}', time.time(), account, provider, label,
                         event, action, source, attempt, expires)
             if account and event == 'completed':
-                db.execute('UPDATE events SET account_id = ? WHERE attempt = ?', (account, attempt))
+                db.execute('UPDATE events SET account_id = ?, action = ? WHERE attempt = ?', (account, action, attempt))
 
     def observe(self, accounts, now=None):
         now = time.time() if now is None else now
@@ -99,9 +105,8 @@ class AuthHistory:
                     events.append(('observed', now, 'initial', expiry))
                 if expiry and expiry != old.get('access_token_expires_at'):
                     events.append(('token_expiry_updated', now, str(expiry), expiry))
-                for candidate in {old.get('access_token_expires_at'), expiry}:
-                    if candidate and candidate <= now:
-                        events.append(('access_token_expired', candidate, str(candidate), candidate))
+                if expiry and expiry <= now:
+                    events.append(('access_token_expired', expiry, str(expiry), expiry))
                 if refreshed and refreshed != old.get('last_refresh'):
                     events.append(('token_refreshed', refreshed, str(refreshed), expiry))
                 if required and (not old.get('requires_sign_in') or since != old.get('sign_in_required_since')):

@@ -346,6 +346,11 @@ class Dashboard:
         before = query.get("before", [""])[0]
         if before and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,110}", before):
             raise ValueError("invalid cursor")
+        cursor = """
+              AND (started_at, trace_id) < (
+                  SELECT tuple(started_at, trace_id) FROM traces
+                  WHERE trace_id = {before:String} LIMIT 1)
+        """ if before else ""
         rows = self.db.rows("""
             SELECT trace_id, started_at, method, path, status, model, provider,
                    requested_tier, effective_tier, response_tier, account,
@@ -354,10 +359,9 @@ class Dashboard:
             WHERE ({model:String} = '' OR model = {model:String})
               AND ({provider:String} = '' OR provider = {provider:String})
               AND ({tier:String} = '' OR requested_tier = {tier:String})
-              AND ({before:String} = '' OR
-                   (started_at, trace_id) < (SELECT tuple(started_at, trace_id) FROM traces FINAL
-                                             WHERE trace_id = {before:String} LIMIT 1))
-            ORDER BY started_at DESC, trace_id DESC LIMIT 50""",
+            """ + cursor + """
+            ORDER BY started_at DESC, trace_id DESC LIMIT 50
+            SETTINGS max_threads = 1, max_final_threads = 1, max_block_size = 512""",
             {"model": model, "provider": provider, "tier": tier, "before": before})
         for row in rows:
             row['account_label'] = self.labels.get(row['account'], {}).get('label', row['account'])
