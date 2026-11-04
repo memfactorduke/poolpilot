@@ -27,11 +27,16 @@ function node(tag, value, className) {
 }
 
 async function request(path, body) {
-  const response = await fetch(path, body === undefined ? {} : {
+  const options = body === undefined ? {} : {
     method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
-  });
+  };
+  const response = await fetch(path, {...options, signal: AbortSignal.timeout(15000)});
   const payload = await response.json();
-  if (!response.ok) throw new Error(payload.error ?? `Request failed (${response.status}).`);
+  if (!response.ok) {
+    const error = new Error(payload.error ?? `Request failed (${response.status}).`);
+    error.status = response.status;
+    throw error;
+  }
   return payload;
 }
 
@@ -406,7 +411,21 @@ async function pollSignIn() {
     element(state.status === "ok" ? "signin-close" : "signin-retry").focus({preventScroll:true});
     refresh();
   } catch (error) {
-    if (signInSession === session) element("signin-state").textContent = `${error.message} Retrying…`;
+    if (signInSession !== session) return;
+    if ([403, 404, 410].includes(error.status)) {
+      clearInterval(signInPoll);
+      signInSession = null;
+      element("signin-native").hidden = true;
+      element("signin-browser").hidden = true;
+      element("signin-manual").hidden = true;
+      element("signin-expiry").textContent = "";
+      element("signin-retry").hidden = false;
+      element("signin-close").textContent = "Close";
+      signInStage("error", "This sign-in session is no longer available. Try again to open a fresh sign-in.");
+      element("signin-retry").focus({preventScroll:true});
+    } else {
+      element("signin-state").textContent = `${error.message} Retrying…`;
+    }
   } finally { session.polling = false; }
 }
 

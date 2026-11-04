@@ -24,7 +24,7 @@ const context = vm.createContext({
   setInterval: () => 1, clearInterval: () => {},
   request: (route) => {
     calls.push(route);
-    return new Promise((resolve) => requests.push(resolve));
+    return new Promise((resolve, reject) => requests.push(value => value instanceof Error ? reject(value) : resolve(value)));
   },
 });
 vm.runInContext(`let signInSession = null; let signInPoll; let signInGeneration = 0;
@@ -82,7 +82,17 @@ async function close() {
   await finish;
   assert.equal(element("signin").dataset.stage, "complete");
   assert.equal(vm.runInContext("signInSession", context), null);
-  console.log("Browser sign-in passed preparation cancellation, serialized retries, stale poll isolation, shared native progress, and completion");
+  const restart = context.openSignIn({id:"account",label:"Work"});
+  await settle();
+  requests.shift()(session("lost-after-restart"));
+  await restart;
+  const missing = context.pollSignIn();
+  requests.shift()(Object.assign(new Error("Session not found"), {status:404}));
+  await missing;
+  assert.equal(vm.runInContext("signInSession", context), null);
+  assert.equal(element("signin").dataset.stage, "error");
+  assert.equal(element("signin-retry").hidden, false);
+  console.log("Browser sign-in passed cancellation, retries, stale polls, native progress, completion, and lost-session recovery");
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
