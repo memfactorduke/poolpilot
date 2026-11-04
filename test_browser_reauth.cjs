@@ -11,6 +11,7 @@ const element = (id) => {
     removeAttribute(key) { delete this[key]; },
     setAttribute(key, value) { this[key] = value; },
     showModal() { this.open = true; },
+    focus() {},
     querySelector() { this.stepNumber ??= {}; return this.stepNumber; },
   });
   return elements.get(id);

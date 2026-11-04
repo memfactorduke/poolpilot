@@ -339,6 +339,7 @@ async function openSignIn(account) {
       signInStage("ready", "Continue in PoolPilot. Sign in in your usual browser, and this window will confirm when the account is ready.");
       updateSignInExpiry();
       signInPoll = setInterval(pollSignIn, 1500);
+      element("signin-native").focus({preventScroll:true});
     });
   } catch (error) {
     if (generation !== signInGeneration) return;
@@ -402,6 +403,7 @@ async function pollSignIn() {
       element("signin-retry").hidden = false;
     }
     signInSession = null;
+    element(state.status === "ok" ? "signin-close" : "signin-retry").focus({preventScroll:true});
     refresh();
   } catch (error) {
     if (signInSession === session) element("signin-state").textContent = `${error.message} Retrying…`;
@@ -446,6 +448,7 @@ element("signin").addEventListener("close", async () => {
 element("add-account").addEventListener("click", () => {
   element("add-label").value = "";
   element("add").showModal();
+  element("add-label").focus();
 });
 element("close-add").addEventListener("click", () => element("add").close());
 element("add-form").addEventListener("submit", event => {
