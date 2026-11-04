@@ -326,6 +326,10 @@ class Dashboard:
                 tiers.append({"id": "ultrafast", "name": "Ultrafast", "description": "Routed only to the entitled seat"})
                 model = {**model, "service_tiers": tiers}
             models.append(model)
+        capability_order = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
+        rank = {slug: i for i, slug in enumerate(capability_order)}
+        models.sort(key=lambda model: (rank.get(model.get('slug'), len(rank)), model.get('priority', 100)))
+        models = [{**model, 'priority': i} for i, model in enumerate(models)]
         return {"models": models}
 
     def reserve(self, identifier, reserve):

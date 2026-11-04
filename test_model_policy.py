@@ -45,10 +45,12 @@ class ModelPolicyTest(unittest.TestCase):
         self.assertTrue(excluded('gpt-6-sol', rules['codex']))
         self.assertTrue(excluded('claude-fable-5', rules['claude']))
         self.assertFalse(excluded('gpt-6.1-sol', rules['codex']))
+        self.assertFalse(excluded('gpt-6-luna', rules['codex']))
         self.policy.initialize()
         self.assertEqual(self.proxy.writes, 1)
 
     def test_toggle_concurrent_devices_and_restart(self):
+        self.proxy.config['oauth']['excluded-models']['codex'].append('gpt-6-luna')
         self.policy.initialize()
         _, revision = self.policy.read()
         self.policy.update('codex', 'gpt-6-sol', True, revision, self.inventory)
@@ -90,6 +92,27 @@ class ModelPolicyTest(unittest.TestCase):
         for model in ['gpt-6-sol', 'gpt-6.1-sol']:
             self.policy.update('codex', model, False, self.proxy.revision, self.inventory)
         self.assertEqual(app.codex_catalog('0.166.0')['models'], [])
+
+    def test_catalog_capability_order_and_speed_metadata(self):
+        from threading import Lock
+        order = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
+        upstream = [{'slug': slug, 'priority': 99 - i,
+                     'service_tiers': [{'id': 'priority'}], 'context_window': 12345}
+                    for i, slug in enumerate(reversed(order))]
+        app = Dashboard.__new__(Dashboard)
+        app.lock = Lock()
+        app.config = {'ultrafast_models': order[:2]}
+        app.proxy = self.proxy
+        app.proxy.get_models = lambda provider, version: upstream
+        app.policy = self.policy
+        app.snapshot = {'accounts': [{'provider': 'codex', 'available': True,
+                                     'ultrafast': True, 'models': order}]}
+        self.policy.initialize()
+        models = app.codex_catalog('0.166.0')['models']
+        self.assertEqual([m['slug'] for m in models], order)
+        self.assertEqual([m['slug'] for m in sorted(models, key=lambda m: m['priority'])], order)
+        self.assertEqual([t['id'] for t in models[0]['service_tiers']], ['priority', 'ultrafast'])
+        self.assertTrue(all(m['context_window'] == 12345 for m in models))
 
 
 if __name__ == '__main__':

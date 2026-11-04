@@ -28,7 +28,7 @@ def backup(path):
         atomic_private(path.with_name(path.name + ".before-poolpilot-" + timestamp), path.read_text())
 
 
-def provider(key_path, catalog, inference=INFERENCE):
+def provider(client_key, catalog, inference=INFERENCE):
     return f'''
 [model_providers.poolpilot]
 name = "PoolPilot"
@@ -36,16 +36,13 @@ base_url = "{inference}/v1"
 model_catalog_url = "{catalog}"
 wire_api = "responses"
 supports_websockets = true
-
-[model_providers.poolpilot.auth]
-command = "/bin/cat"
-args = [{json.dumps(str(key_path))}]
-timeout_ms = 5000
-refresh_interval_ms = 300000
+# Preserve the desktop's native speed controls while authenticating gateway traffic separately.
+requires_openai_auth = true
+experimental_bearer_token = {json.dumps(client_key)}
 '''
 
 
-def codex_config(raw, key_path, catalog, inference=INFERENCE):
+def codex_config(raw, client_key, catalog, inference=INFERENCE):
     begin = "# BEGIN POOLPILOT MANAGED PROVIDER"
     end = "# END POOLPILOT MANAGED PROVIDER"
     original = tomllib.loads(raw)
@@ -58,7 +55,7 @@ def codex_config(raw, key_path, catalog, inference=INFERENCE):
     raw, count = re.subn(r"(?m)^model_provider\s*=.*$", 'model_provider = "poolpilot"', raw, count=1)
     if not count:
         raw = 'model_provider = "poolpilot"\n' + raw
-    updated = raw.rstrip() + "\n\n" + begin + "\n" + provider(key_path, catalog, inference).lstrip() + end + "\n"
+    updated = raw.rstrip() + "\n\n" + begin + "\n" + provider(client_key, catalog, inference).lstrip() + end + "\n"
     tomllib.loads(updated)
     return updated
 
@@ -80,11 +77,11 @@ def main():
     global_config = codex / "config.toml"
     profile = codex / "poolpilot.config.toml"
     claude_config = home / ".claude" / "settings.json"
-    profile_text = 'model_provider = "poolpilot"\n' + provider(local_key, args.catalog, args.inference)
+    profile_text = 'model_provider = "poolpilot"\n' + provider(key, args.catalog, args.inference)
     updated_codex = updated_claude = None
     if args.defaults:
         updated_codex = codex_config(global_config.read_text() if global_config.exists() else "",
-                                     local_key, args.catalog, args.inference)
+                                     key, args.catalog, args.inference)
         settings = json.loads(claude_config.read_text()) if claude_config.exists() else {}
         env = settings.setdefault("env", {})
         header = env.get("ANTHROPIC_CUSTOM_HEADERS", "")

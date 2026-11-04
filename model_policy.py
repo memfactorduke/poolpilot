@@ -5,7 +5,7 @@ from threading import Lock
 from reauth import ReauthError
 
 DEFAULT_EXCLUSIONS = {
-    'codex': ['gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-*'],
+    'codex': ['gpt-6-sol', 'gpt-5.6-*'],
     'claude': ['claude-fable-*'],
 }
 
