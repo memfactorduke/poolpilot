@@ -85,7 +85,8 @@ function accountCard(account) {
   if (["codex", "claude"].includes(account.provider)) {
     details.append(node("span", `${auth.reauth_count_30d || 0} reauthentications recorded · 30 days`));
   }
-  details.append(node("span", `${account.models.length} available models${account.ultrafast ? " · Ultrafast seat" : ""}`));
+  const ultrafastNote = {catalog: "Ultrafast detected from the account catalog", plan: "Ultrafast included in plan", operator: "Ultrafast set by operator"}[account.ultrafast_source];
+  details.append(node("span", `${account.models.length} available models${account.ultrafast && ultrafastNote ? ` · ${ultrafastNote}` : ""}`));
   card.append(details);
   const actions = node("div", undefined, "account-actions");
   if (["codex", "claude"].includes(account.provider)) {
@@ -142,7 +143,7 @@ function showModels() {
       if (!id) continue;
       const accounts = snapshot.accounts.filter(account => account.provider === provider && account.available && account.models.includes(id));
       if (![id, provider, ...accounts.map(a => a.label)].join(" ").toLowerCase().includes(term)) continue;
-      const ultrafast = accounts.some(a => a.ultrafast) && snapshot.ultrafast_models.includes(id);
+      const ultrafast = snapshot.accounts.some(a => a.provider === provider && a.enabled && (a.ultrafast_models ?? []).includes(id));
       const fast = (model.service_tiers ?? []).some(tier => tier.id === "priority");
       const speed = ultrafast ? "Ultrafast" : fast ? "Fast" : "Standard";
       const row = node("tr", undefined, model.enabled ? "" : "model-disabled");
@@ -332,7 +333,7 @@ async function openSignIn(account) {
         await request(`/api/reauth/${session.id}/cancel`, {});
         return;
       }
-      signInSession = session;
+      signInSession = {...session, deadline: Date.now() / 1000 + (session.expires_in ?? session.expires_at - Date.now() / 1000)};
       const action = account.id ? "reauth" : "add";
       const parameters = {hub: location.origin, session: session.id, provider: session.provider, label: account.label};
       if (account.id) parameters.account = account.id;
@@ -341,7 +342,7 @@ async function openSignIn(account) {
       element("signin-browser").hidden = false;
       element("signin-link").href = session.url;
       element("signin-callback").value = "";
-      signInStage("ready", "Continue in PoolPilot. Sign in in your usual browser, and this window will confirm when the account is ready.");
+      signInStage("ready", "Continue in PoolPilot to sign in with your usual browser. This window confirms when the account is ready.");
       updateSignInExpiry();
       signInPoll = setInterval(pollSignIn, 1500);
       element("signin-native").focus({preventScroll:true});
@@ -369,16 +370,30 @@ function signInStage(stage, message) {
 
 function updateSignInExpiry() {
   if (!signInSession) return;
-  const seconds = Math.max(0, Math.ceil(signInSession.expires_at - Date.now() / 1000));
+  const seconds = Math.max(0, Math.ceil((signInSession.deadline ?? signInSession.expires_at) - Date.now() / 1000));
   element("signin-expiry").textContent = `Sign-in window · ${Math.floor(seconds / 60)}m ${seconds % 60}s left`;
 }
 
-function startBrowserSignIn() {
+function startBrowserSignIn(reason) {
   if (!signInSession) return;
+  signInSession.nativeOpenedAt = null;
   element("signin-manual").hidden = false;
   element("signin-browser").hidden = true;
-  signInStage("waiting", "Open provider sign-in below. After signing in, paste the final localhost URL here. Your browser may say it cannot connect to that address.");
+  const prefix = typeof reason === "string" ? `${reason} ` : "";
+  signInStage("waiting", `${prefix}Open provider sign-in below. After signing in, copy the final localhost address from your browser and paste it here. The page itself may fail to load; that is expected.`);
+  element("signin-link").focus({preventScroll:true});
 }
+
+const nativeFailures = {
+  port_busy: "PoolPilot could not receive the sign-in because its callback port is in use, often by another sign-in such as codex login.",
+  helper_busy: "PoolPilot is already handling another sign-in.",
+};
+const signInFailures = {
+  wrong_account: "The provider signed in a different account or workspace. Sign out of the provider in your browser or use a private window, then try again.",
+  provider_declined: "The provider sign-in was declined or cancelled.",
+  not_saved: "The proxy received the sign-in but could not save the account. Try again.",
+  proxy_rejected: "The proxy rejected this sign-in. Try again.",
+};
 
 async function pollSignIn() {
   const session = signInSession;
@@ -388,9 +403,18 @@ async function pollSignIn() {
   try {
     const state = await request(`/api/reauth/${session.id}`);
     if (signInSession !== session) return;
+    if (state.expires_in !== undefined) session.deadline = Date.now() / 1000 + state.expires_in;
+    session.callbackReceived = state.callback_received;
     if (state.status === "wait") {
       if (state.callback_received) signInStage("verifying", "Sign-in received. Verifying the saved account on the proxy host…");
-      else if (state.native_attached) signInStage("waiting", "PoolPilot is open. Finish sign-in in your browser. This window will update automatically.");
+      else if (state.native_attached) {
+        session.nativeOpenedAt = null;
+        signInStage("waiting", "PoolPilot is open. Finish sign-in in your browser. This window will update automatically.");
+      } else if (state.native_error && session.nativeOpenedAt) {
+        startBrowserSignIn(nativeFailures[state.native_error] || "PoolPilot could not take this sign-in.");
+      } else if (session.nativeOpenedAt && Date.now() - session.nativeOpenedAt > 6000) {
+        startBrowserSignIn("PoolPilot did not open on this device.");
+      }
       return;
     }
     clearInterval(signInPoll);
@@ -399,11 +423,13 @@ async function pollSignIn() {
     element("signin-manual").hidden = true;
     element("signin-expiry").textContent = "";
     element("signin-close").textContent = "Done";
-    if (state.status === "ok") {
+    if (state.status === "ok" && state.duplicate) {
+      signInStage("complete", `This account is already in the pool as ${state.label}. Its sign-in was refreshed, and no new account was added.`);
+    } else if (state.status === "ok") {
       signInStage("complete", `${state.label || signInAccount.label} is ready on all your connected devices.`);
     } else {
       const message = {expired: "This sign-in window expired. Try again to open a fresh link.",
-        cancelled: "Sign-in was cancelled.", error: "The proxy could not confirm this sign-in. Check the account and workspace, then try again."};
+        cancelled: "Sign-in was cancelled.", error: signInFailures[state.reason] || "The proxy could not confirm this sign-in. Try again."};
       signInStage("error", message[state.status] || "Sign-in could not finish. Try again.");
       element("signin-retry").hidden = false;
     }
@@ -430,9 +456,10 @@ async function pollSignIn() {
 }
 
 element("signin-native").addEventListener("click", () => {
-  signInStage("waiting", "Opening PoolPilot… Finish sign-in in your browser. If the app does not open, launch PoolPilot from Applications and try again.");
+  if (signInSession) signInSession.nativeOpenedAt = Date.now();
+  signInStage("waiting", "Opening PoolPilot… Finish sign-in in your browser.");
 });
-element("signin-browser").addEventListener("click", startBrowserSignIn);
+element("signin-browser").addEventListener("click", () => startBrowserSignIn());
 element("signin-retry").addEventListener("click", () => openSignIn(signInAccount));
 element("signin-submit").addEventListener("click", async () => {
   const session = signInSession;
@@ -458,7 +485,10 @@ element("signin").addEventListener("close", async () => {
   element("signin-callback").value = "";
   const session = signInSession;
   signInSession = null;
-  if (session) {
+  if (session?.callbackReceived) {
+    // The provider already answered; the proxy finishes saving without this window.
+    notice("Sign-in is finishing on the proxy host. The account list will update when it is ready.");
+  } else if (session) {
     try { await queueSignIn(() => request(`/api/reauth/${session.id}/cancel`, {})); }
     catch (error) { notice(error.message); }
   }

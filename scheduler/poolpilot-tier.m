@@ -97,8 +97,20 @@ static NSString *normalizeTier(id value) {
 
 static NSArray<NSString *> *allowedIDs(NSString *tier, NSDictionary *currentPolicy) {
     if ([tier isEqualToString:@"ultrafast"]) {
-        NSString *id = string(currentPolicy[@"ultrafast_auth_id"]);
-        return id.length > 0 ? @[id] : @[];
+        // The dashboard publishes every entitlement-detected credential, preferred first.
+        // The single-ID key remains for hand-written policies.
+        NSMutableArray<NSString *> *ids = [NSMutableArray array];
+        for (id value in array(currentPolicy[@"ultrafast_auth_ids"])) {
+            NSString *id = string(value);
+            if (id.length > 0 && ![ids containsObject:id]) {
+                [ids addObject:id];
+            }
+        }
+        NSString *legacy = string(currentPolicy[@"ultrafast_auth_id"]);
+        if (legacy.length > 0 && ![ids containsObject:legacy]) {
+            [ids addObject:legacy];
+        }
+        return ids;
     }
     if ([tier isEqualToString:@"priority"] && currentPolicy[@"fast_auth_ids"] != nil) {
         NSMutableArray<NSString *> *ids = [NSMutableArray array];

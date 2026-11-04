@@ -28,6 +28,58 @@ def backup(path):
         atomic_private(path.with_name(path.name + ".before-poolpilot-" + timestamp), path.read_text())
 
 
+DISCOVERY_FEATURE = "api_key_model_discovery"
+DISCOVERY_COMMENT = "  # PoolPilot: keep the remote model catalog when the desktop disables this rollout"
+
+
+def pin_catalog_discovery(raw):
+    """Pin the feature that lets a bearer-key provider load its remote model catalog.
+
+    Codex counts `experimental_bearer_token` as API-key auth. Codex desktop then sends its
+    statsig rollout for API-key model discovery as a runtime feature. When that rollout is off,
+    the picker receives no models from a `model_catalog_url` provider. An explicit `[features]`
+    entry in config.toml is protected from runtime overrides.
+    """
+    parsed = tomllib.loads(raw)
+    features = parsed.get("features", {})
+    if not isinstance(features, dict):
+        raise ValueError("config.toml defines features in an unsupported form.")
+    if features.get(DISCOVERY_FEATURE) is True:
+        return raw
+    line = f"{DISCOVERY_FEATURE} = true{DISCOVERY_COMMENT}"
+    lines = raw.splitlines(keepends=True)
+    header = re.compile(r"^\s*\[\s*features\s*\]\s*(#.*)?$")
+    any_header = re.compile(r"^\s*\[")
+    key = re.compile(r"^\s*" + DISCOVERY_FEATURE + r"\s*=")
+    start = next((index for index, text in enumerate(lines) if header.match(text)), None)
+    if start is not None:
+        end = next((index for index in range(start + 1, len(lines)) if any_header.match(lines[index])), len(lines))
+        existing = next((index for index in range(start + 1, end) if key.match(lines[index])), None)
+        if existing is not None:
+            lines[existing] = line + "\n"
+        else:
+            lines.insert(start + 1, line + "\n")
+        updated = "".join(lines)
+    elif "features" in parsed:
+        # Root dotted keys such as `features.x = true` appear before the first table header.
+        root_end = next((index for index, text in enumerate(lines) if any_header.match(text)), len(lines))
+        dotted = re.compile(r"^\s*features\s*\.\s*" + DISCOVERY_FEATURE + r"\s*=")
+        existing = next((index for index in range(root_end) if dotted.match(lines[index])), None)
+        if existing is None and not any(re.match(r"^\s*features\s*\.", text) for text in lines[:root_end]):
+            raise ValueError("config.toml defines features in an unsupported form.")
+        if existing is not None:
+            lines[existing] = "features." + line + "\n"
+        else:
+            lines.insert(root_end, "features." + line + "\n")
+        updated = "".join(lines)
+    else:
+        updated = raw.rstrip() + ("\n\n" if raw.strip() else "") + "[features]\n" + line + "\n"
+    result = tomllib.loads(updated)
+    if result.get("features", {}).get(DISCOVERY_FEATURE) is not True:
+        raise ValueError("Could not enable remote model catalog discovery in config.toml.")
+    return updated
+
+
 def provider(client_key, catalog, inference=INFERENCE):
     return f'''
 [model_providers.poolpilot]
@@ -55,6 +107,7 @@ def codex_config(raw, client_key, catalog, inference=INFERENCE):
     raw, count = re.subn(r"(?m)^model_provider\s*=.*$", 'model_provider = "poolpilot"', raw, count=1)
     if not count:
         raw = 'model_provider = "poolpilot"\n' + raw
+    raw = pin_catalog_discovery(raw)
     updated = raw.rstrip() + "\n\n" + begin + "\n" + provider(client_key, catalog, inference).lstrip() + end + "\n"
     tomllib.loads(updated)
     return updated
@@ -77,7 +130,7 @@ def main():
     global_config = codex / "config.toml"
     profile = codex / "poolpilot.config.toml"
     claude_config = home / ".claude" / "settings.json"
-    profile_text = 'model_provider = "poolpilot"\n' + provider(key, args.catalog, args.inference)
+    profile_text = pin_catalog_discovery('model_provider = "poolpilot"\n' + provider(key, args.catalog, args.inference))
     updated_codex = updated_claude = None
     if args.defaults:
         updated_codex = codex_config(global_config.read_text() if global_config.exists() else "",
