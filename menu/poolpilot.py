@@ -220,6 +220,33 @@ def pool_line(model):
 mb.pool_line = pool_line
 
 
+def seat_right_text(seat, now):
+    """Both resets on one line: '5h resets in 2h 31m · week in 1d 8h', or 'Back in 41m · week resets in 5d 9h'."""
+    def upcoming(window):
+        return window.reset_at if window is not None and window.reset_at and window.reset_at > now else None
+
+    def span(at):
+        return mb.fmt_span((at - now).total_seconds())
+
+    week, short = upcoming(seat.week), upcoming(seat.short)
+    hours = f'{int(seat.short.minutes or 300) // 60}h' if seat.short is not None else '5h'
+    if seat.state in mb.OUT_STATES + ('parked',):
+        back = seat.until if seat.until and seat.until > now else week
+        if back is None:
+            return 'Back soon'
+        # The weekly reset is worth showing only when the account returns before it.
+        later = f' · week resets in {span(week)}' if week and (week - back).total_seconds() > 60 else ''
+        return f'Back in {span(back)}{later}'
+    if short and week:
+        return f'{hours} resets in {span(short)} · week in {span(week)}'
+    if short:
+        return f'{hours} resets in {span(short)}'
+    return f'Resets in {span(week)}' if week else ''
+
+
+mb.seat_right_text = seat_right_text
+
+
 class PoolLayout(mb.PopoverLayout):
     def compact_hero(self, y):
         self.text(mb.total_text(self.m), mb.PAD, y, mb.font(11), mb.C.secondary(), width=mb.INNER)

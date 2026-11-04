@@ -31,9 +31,14 @@ ULTRAFAST_TIER = {"id": "ultrafast", "name": "Ultrafast",
                   "description": "The fastest available responses for latency-sensitive work"}
 NATIVE_CATALOG_SECONDS = 1800
 CLAUDE_PLAN_SECONDS = 6 * 3600
-# Relative account sizes within one provider; the menu weights the pool percentage by them.
-PLAN_WEIGHTS = {'plus': 1, 'team': 1, 'prolite': 5, 'self_serve_business_prolite': 5, 'promax': 25}
-CLAUDE_WEIGHTS = {'pro': 1, 'max_5x': 5, 'max_20x': 20}
+# Weekly allowance relative to the smallest plan, which the menu's weekly pool percentage weighs.
+# Codex (as reported, OpenAI publishes no multiples): Plus and standard Business 1x, Pro $100 5x,
+# Pro $200 10x (20x before 2026-10-30), Pro $500 about 25x, a premium Business seat 5x.
+PLAN_WEIGHTS = {'plus': 1, 'team': 1, 'business': 1, 'prolite': 5, 'self_serve_business_prolite': 5,
+                'pro': 10, 'promax': 25}
+# Claude (claude.com/pricing since 2026-10-30): Pro 1x, Max 5x, Ultra 10x a week. Ultra's old
+# "Max 20x" name described its five-hour window, which verified Ultra accounts no longer have.
+CLAUDE_WEIGHTS = {'pro': 1, 'max': 5, 'ultra': 10}
 CAPABILITY_ORDER = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
 
 
@@ -200,12 +205,15 @@ class Proxy:
 
 
 def claude_plan(organization):
-    """Name a Claude plan the way Claude Code does: organization type, then the Max usage tier."""
+    """Name a Claude plan from its organization type and usage tier, as Claude Code reads them.
+
+    Claude Code still reports the tiers by their old names: "max_5x" is Max and "max_20x" is Ultra.
+    """
     kind = {"claude_pro": "pro", "claude_max": "max", "claude_team": "team",
             "claude_enterprise": "enterprise"}.get(organization.get("organization_type"), "")
     if kind == "max":
-        kind = {"default_claude_max_5x": "max_5x", "default_claude_max_20x": "max_20x"}.get(
-            organization.get("rate_limit_tier"), "max")
+        kind = {"default_claude_max_5x": "max", "default_claude_max_20x": "ultra"}.get(
+            organization.get("rate_limit_tier"), "")
     return kind
 
 

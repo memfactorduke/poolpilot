@@ -47,6 +47,24 @@ class MenuStatusTest(unittest.TestCase):
                                              poolpilot.seat_record(row('unknown'))])
         self.assertEqual([seat['weight'] for seat in seats], [20, 1, 20])
 
+    def reset_text(self, **fields):
+        seat = poolpilot.mb.parse_seat(poolpilot.seat_record(row('a', **fields)), 'claude')
+        now = poolpilot.mb.parse_time('2026-11-04T21:00:00+00:00')
+        return poolpilot.seat_right_text(seat, now)
+
+    def test_row_shows_both_resets(self):
+        self.assertEqual(self.reset_text(), '5h resets in 2h · week in 5d 5h')
+        self.assertEqual(self.reset_text(quota={'Weekly': {'used': 20.0, 'reset': '2026-11-10T02:00:00+00:00'}}),
+                         'Resets in 5d 5h')
+
+    def test_out_account_shows_return_and_weekly_reset(self):
+        self.assertEqual(self.reset_text(available=False, status='Cooling down', quota={
+            'Session': {'used': 100.0, 'reset': '2026-11-04T21:41:00+00:00'},
+            'Weekly': {'used': 14.0, 'reset': '2026-11-10T02:00:00+00:00'}}), 'Back in 41m · week resets in 5d 5h')
+        self.assertEqual(self.reset_text(quota={
+            'Session': {'used': 30.0, 'reset': '2026-11-04T22:00:00+00:00'},
+            'Weekly': {'used': 100.0, 'reset': '2026-11-06T06:00:00+00:00'}}), 'Back in 1d 9h')
+
 
 if __name__ == '__main__':
     unittest.main()

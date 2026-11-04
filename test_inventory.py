@@ -109,7 +109,7 @@ class InventoryTest(unittest.TestCase):
             {'max.json': {'label': 'Max'}, 'five.json': {'label': 'Five'}, 'pro.json': {'label': 'Pro'},
              'down.json': {'label': 'Down'}})
         self.assertEqual({label: (row['plan'], row['weight'], row['capacity_known']) for label, row in rows.items()}, {
-            'Max': ('max_20x', 20, True), 'Five': ('max_5x', 5, True), 'Pro': ('pro', 1, True),
+            'Max': ('ultra', 10, True), 'Five': ('max', 5, True), 'Pro': ('pro', 1, True),
             'Down': ('', None, False)})
 
     def test_operator_plan_and_weight_win(self):
@@ -119,7 +119,8 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual((rows['Max']['plan'], rows['Max']['weight']), ('team', 3))
 
     def test_claude_plan_names(self):
-        self.assertEqual(claude_plan({'organization_type': 'claude_max', 'rate_limit_tier': 'other'}), 'max')
+        # An unknown Max tier stays unsized rather than guessing between Max and Ultra.
+        self.assertEqual(claude_plan({'organization_type': 'claude_max', 'rate_limit_tier': 'other'}), '')
         self.assertEqual(claude_plan({'organization_type': 'claude_team'}), 'team')
         self.assertEqual(claude_plan({}), '')
 
