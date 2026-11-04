@@ -96,7 +96,7 @@
     <div id="signin-manual" hidden>
       <p><a class="button" id="signin-link" target="_blank" rel="noreferrer">Open provider sign-in ↗</a></p>
       <label for="signin-callback">Final localhost callback URL</label>
-      <input id="signin-callback" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the final URL from your browser">
+      <input id="signin-callback" type="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="http://localhost:…/callback?code=…">
       <button class="button" id="signin-submit">Complete sign-in</button>
     </div>
     <footer class="signin-footer"><small id="signin-expiry"></small><div><button class="button" id="signin-retry" hidden>Try again</button><button class="button quiet" id="signin-close">Cancel sign-in</button></div></footer>

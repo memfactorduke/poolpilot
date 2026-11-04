@@ -218,16 +218,28 @@ class Dashboard:
                 self.catalogs = {}
         self.ultrafast_auth_ids = []
         self.auth_history = AuthHistory(self.state)
-        self.reauth = Reauth(self.proxy, self.resolve_account, self.refresh.set, self.adopt_account, self.auth_history.record)
+        self.inventory_changed = Event()
+        self.reauth = Reauth(self.proxy, self.resolve_account, self.signed_in, self.adopt_account,
+                             self.auth_history.record, self.known_accounts)
 
-    def adopt_account(self, auth_id, provider, label):
+    def signed_in(self):
+        # Refresh the model catalog and the account roster right away after a sign-in.
+        self.refresh.set()
+        self.inventory_changed.set()
+
+    def known_accounts(self, provider):
+        with self.lock:
+            return frozenset(account['id'] for account in self.snapshot['accounts']
+                             if account['provider'] == provider)
+
+    def adopt_account(self, auth_id, provider, label, known=frozenset()):
         records = self.proxy.manage('/credentials')['files']
         target = next((row for row in records if row.get('id', row.get('name')) == auth_id
                        and (row.get('provider') or row.get('type')) == provider), None)
         if target is None or target.get('requires_sign_in'):
             raise ReauthError(502, 'The new credential is not active on the proxy host.')
         with self.label_lock:
-            if target['name'] not in self.labels:
+            if target['name'] not in self.labels and account_id(target) not in known:
                 labels = {**self.labels, target['name']: {'label': label}}
                 temporary = self.labels_file.with_suffix('.tmp')
                 with open(temporary, 'w', opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
@@ -387,7 +399,8 @@ class Dashboard:
                 with self.lock:
                     self.snapshot = {**self.snapshot, "proxy_ok": False}
                 print(f"Inventory unavailable: {type(error).__name__}", file=sys.stderr, flush=True)
-            time.sleep(15)
+            self.inventory_changed.wait(15)
+            self.inventory_changed.clear()
 
     def refresh_catalog(self):
         while True:
@@ -643,7 +656,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             body = json.loads(self.rfile.read(length))
             if self.path == "/api/refresh":
-                self.app.refresh.set()
+                self.app.signed_in()
                 self.respond(202, {"queued": True})
                 return
             if self.path == '/api/models':
@@ -668,12 +681,14 @@ class Handler(BaseHTTPRequestHandler):
             if match:
                 self.respond(200, self.app.reauth.start(match[1], owner, source=body.get('source', 'web')))
                 return
-            match = re.fullmatch(r'/api/reauth/([A-Za-z0-9_-]{43})/(callback|cancel|attach)', self.path)
+            match = re.fullmatch(r'/api/reauth/([A-Za-z0-9_-]{43})/(callback|cancel|attach|detach)', self.path)
             if match:
                 if match[2] == 'callback':
                     result = self.app.reauth.callback(match[1], owner, body.get('redirect_url'))
                 elif match[2] == 'attach':
                     result = self.app.reauth.attach(match[1], owner)
+                elif match[2] == 'detach':
+                    result = self.app.reauth.detach(match[1], owner, body.get('reason'))
                 else:
                     result = self.app.reauth.cancel(match[1], owner)
                 self.respond(200, result)

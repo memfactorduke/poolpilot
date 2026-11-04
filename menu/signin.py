@@ -5,6 +5,20 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 CALLBACKS = {'codex': (1455, '/auth/callback'), 'claude': (54545, '/callback')}
+FAILURES = {
+    'wrong_account': 'The provider signed in a different account or workspace. Sign out of the provider '
+                     'in your browser or use a private window, then try again.',
+    'provider_declined': 'The provider sign-in was declined or cancelled.',
+    'not_saved': 'The proxy received the sign-in but could not save the account. Try again.',
+    'proxy_rejected': 'The proxy rejected this sign-in. Try again.',
+}
+
+
+def finished_message(account, session):
+    if session.get('duplicate'):
+        return f"This account is already in the pool as {session.get('label') or 'another account'}. Its sign-in was refreshed."
+    verb = 'reauthenticated' if account.get('id') else 'added'
+    return f"{account['label']} {verb} on the proxy host."
 
 
 class CallbackServer(HTTPServer):
@@ -29,11 +43,20 @@ class NativeSignIn:
             return
         with self.lock:
             if self.active is not None:
+                if session_id:
+                    # Tell the waiting web dialog so it can offer the browser path at once.
+                    Thread(target=self._report, args=(session_id, 'helper_busy'), daemon=True).start()
                 self.finished('A sign-in is already open. Finish or cancel it first.')
                 return
             cancel = Event()
             self.active = (account.get('id') or account['provider'], cancel)
         Thread(target=self._run, args=(account, cancel, session_id), daemon=True).start()
+
+    def _report(self, session_id, reason):
+        try:
+            self.request(f'api/reauth/{session_id}/detach', {'reason': reason})
+        except (OSError, ValueError):
+            pass
 
     def cancel(self):
         with self.lock:
@@ -88,9 +111,8 @@ class NativeSignIn:
                 except OSError:
                     self.send_error(502, 'The proxy host could not receive the sign-in. Return to PoolPilot.')
 
+        detached = False
         try:
-            server = CallbackServer(('127.0.0.1', port), Callback)
-            server.timeout = 0.5
             if session_id:
                 session = request(f'api/reauth/{session_id}/attach', {})
                 if session.get('provider') != account['provider'] or session.get('action') not in {'add', 'reauth'}:
@@ -99,35 +121,56 @@ class NativeSignIn:
             else:
                 session = (request(f"api/accounts/{account['id']}/reauth", {'source': 'menu'}) if account.get('id') else
                            request('api/accounts/add', {'provider': account['provider'], 'label': account['label'], 'source': 'menu'}))
+            try:
+                server = CallbackServer(('127.0.0.1', port), Callback)
+            except OSError:
+                result = (f'Port {port} is in use, often by another sign-in such as `codex login`. '
+                          'Finish or quit it, or use the browser option in PoolPilot on the web.')
+                if session_id:
+                    # The web dialog keeps its session and switches to the browser path.
+                    self._report(session_id, 'port_busy')
+                    detached = True
+                return
+            server.timeout = 0.5
             self.progress('Finish sign-in in your browser…')
             self.open_url(session['url'])
+            # Count down locally from the hub's remaining time, independent of clock drift.
+            deadline = time.monotonic() + float(session.get('expires_in', session['expires_at'] - time.time()))
             next_poll = 0
-            while not cancel.is_set() and time.time() < session['expires_at'] + (60 if callback_received.is_set() else 0):
+            failures = 0
+            while not cancel.is_set() and time.monotonic() < deadline + (60 if callback_received.is_set() else 0):
                 server.handle_request()
                 if time.monotonic() < next_poll:
                     continue
                 next_poll = time.monotonic() + 2
-                status = request(f"api/reauth/{session['id']}")['status']
+                try:
+                    state = request(f"api/reauth/{session['id']}")
+                    failures = 0
+                except OSError:
+                    # A network or hub hiccup must not discard a sign-in the user is finishing.
+                    failures += 1
+                    if failures == 3:
+                        progress('Waiting for the proxy host to respond…')
+                    continue
+                status = state['status']
                 if status == 'ok':
-                    verb = 'reauthenticated' if account.get('id') else 'added'
-                    result = f"{account['label']} {verb} on the proxy host."
+                    result = finished_message(account, state)
                     completed = True
                     return
                 if status != 'wait':
                     result = {'expired': 'Sign-in expired. Try again.', 'cancelled': 'Sign-in cancelled.'}.get(
-                        status, 'Sign-in failed. Use the original account and workspace, then try again.')
+                        status, FAILURES.get(state.get('reason'), 'Sign-in could not finish. Try again.'))
                     return
             if not cancel.is_set():
                 result = 'Sign-in expired. Try again.'
         except OSError as error:
-            result = ('The sign-in callback port is busy. Finish the other sign-in, then retry.'
-                      if server is None else f'Sign-in could not finish ({type(error).__name__}).')
+            result = f'Sign-in could not reach the proxy host ({type(error).__name__}).'
         except (KeyError, ValueError):
             result = 'The proxy returned an invalid sign-in session.'
         finally:
             if server is not None:
                 server.server_close()
-            if session is not None and not completed:
+            if session is not None and not completed and not detached:
                 try:
                     request(f"api/reauth/{session['id']}/cancel", {})
                 except OSError:
