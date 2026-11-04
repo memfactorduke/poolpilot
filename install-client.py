@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
@@ -50,6 +51,11 @@ def main():
                        env={**os.environ, 'POOLPILOT_PYTHON': sys.executable})
         subprocess.run(['launchctl', 'bootout', f'gui/{os.getuid()}/local.poolpilot.menu'], capture_output=True)
         subprocess.run(['pkill', '-TERM', '-f', str(destination / 'Contents/MacOS/PoolPilot')], capture_output=True)
+        deadline = time.monotonic() + 5
+        while subprocess.run(['pgrep', '-f', str(destination / 'Contents/MacOS/PoolPilot')], capture_output=True).returncode == 0:
+            if time.monotonic() >= deadline:
+                raise RuntimeError('PoolPilot is still closing. Retry the installer after it exits.')
+            time.sleep(0.1)
         previous = staging / 'previous.app'
         if destination.exists():
             destination.rename(previous)
@@ -68,7 +74,6 @@ def main():
         agent.write_bytes(plistlib.dumps({'Label': 'local.poolpilot.menu',
             'ProgramArguments': ['/usr/bin/open', str(destination)], 'RunAtLoad': True}))
         subprocess.run(['launchctl', 'bootstrap', f'gui/{os.getuid()}', str(agent)], check=True)
-        subprocess.run(['/usr/bin/open', str(destination)], check=True)
         print('PoolPilot installed and configured to start at login.')
     finally:
         shutil.rmtree(staging)

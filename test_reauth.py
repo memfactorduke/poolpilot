@@ -92,8 +92,9 @@ class ReauthTest(unittest.TestCase):
             return {'status': 'ok' if callbacks else 'wait'}
         def browser(_):
             def callback():
-                with self.assertRaises(HTTPError):
+                with self.assertRaises(HTTPError) as rejected:
                     urlopen(f'http://localhost:{port}/auth/callback?state=wrong&code=x', timeout=3)
+                rejected.exception.close()
                 with urlopen(f'http://localhost:{port}/auth/callback?state=native-state&code=x', timeout=3) as response:
                     self.assertEqual(response.status, 200)
             threading.Thread(target=callback, daemon=True).start()

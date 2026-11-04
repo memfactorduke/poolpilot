@@ -7,6 +7,13 @@ from urllib.parse import parse_qs, urlsplit
 CALLBACKS = {'codex': (1455, '/auth/callback'), 'claude': (54545, '/callback')}
 
 
+class CallbackServer(HTTPServer):
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(3)
+        return connection, address
+
+
 class NativeSignIn:
     def __init__(self, request, open_url, finished):
         self.request = request
@@ -70,7 +77,7 @@ class NativeSignIn:
                     self.send_error(502, 'The proxy host could not receive the sign-in. Return to PoolPilot.')
 
         try:
-            server = HTTPServer(('127.0.0.1', port), Callback)
+            server = CallbackServer(('127.0.0.1', port), Callback)
             server.timeout = 0.5
             session = request(f"api/accounts/{account['id']}/reauth", {})
             self.open_url(session['url'])
