@@ -93,6 +93,10 @@ class Hub:
                 raise ValueError('Invalid hub status')
             for provider in ('codex', 'claude'):
                 seats = [seat_record(row) for row in snapshot['accounts'] if row['provider'] == provider]
+                if provider == 'claude' and len(seats) == 1:
+                    # A single account's percentage needs no cross-plan capacity comparison.
+                    seats[0]['capacity_known'] = True
+                    seats[0]['weight'] = 1
                 seats.sort(key=lambda seat: -seat['priority'])
                 regular = [seat for seat in seats if not seat['reserve']]
                 ready = lambda seat: seat['state'] == 'ready'

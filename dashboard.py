@@ -179,8 +179,6 @@ class Dashboard:
                     weight = seat.get('weight')
                     if weight is None:
                         weight = {'plus': 1, 'team': 1, 'prolite': 5, 'self_serve_business_prolite': 5, 'promax': 25}.get(plan)
-                    if provider == 'claude' and weight is None:
-                        weight = 1
                     rows.append({"id": identifier, "label": seat.get("label", f"{provider.title()} {index}"),
                                  'plan': plan, 'weight': weight, 'capacity_known': weight is not None,
                                  "provider": provider, "enabled": enabled, "available": available,
