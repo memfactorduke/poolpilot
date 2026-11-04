@@ -83,7 +83,7 @@ class ModelPolicyTest(unittest.TestCase):
         app.config = {}
         app.proxy = self.proxy
         app.policy = self.policy
-        app.snapshot = {'accounts': [{'provider': 'codex', 'available': True,
+        app.snapshot = {'updated_at': 1, 'accounts': [{'provider': 'codex', 'enabled': True, 'available': True,
                                      'ultrafast': False, 'models': ['gpt-6.1-sol', 'gpt-6-sol']}]}
         self.policy.initialize()
         self.assertEqual([model['slug'] for model in app.codex_catalog('0.166.0')['models']], ['gpt-6.1-sol'])
@@ -92,6 +92,34 @@ class ModelPolicyTest(unittest.TestCase):
         for model in ['gpt-6-sol', 'gpt-6.1-sol']:
             self.policy.update('codex', model, False, self.proxy.revision, self.inventory)
         self.assertEqual(app.codex_catalog('0.166.0')['models'], [])
+
+    def test_catalog_does_not_publish_empty_inventory_during_startup(self):
+        from threading import Lock
+        app = Dashboard.__new__(Dashboard)
+        app.lock = Lock()
+        app.config = {}
+        app.proxy = self.proxy
+        app.policy = self.policy
+        app.snapshot = {"accounts": [], "updated_at": None}
+        with self.assertRaises(OSError):
+            app.codex_catalog('0.166.0')
+
+    def test_temporarily_unavailable_seat_keeps_model_and_speed_options(self):
+        from threading import Lock
+        app = Dashboard.__new__(Dashboard)
+        app.lock = Lock()
+        app.config = {'ultrafast_models': ['gpt-6.1-sol']}
+        app.proxy = self.proxy
+        app.policy = self.policy
+        app.snapshot = {'updated_at': 1, 'accounts': [
+            {'provider': 'codex', 'enabled': True, 'available': False,
+             'ultrafast': True, 'models': ['gpt-6.1-sol']},
+            {'provider': 'codex', 'enabled': False, 'available': False,
+             'ultrafast': False, 'models': ['gpt-6-sol']},
+        ]}
+        models = app.codex_catalog('0.166.0')['models']
+        self.assertEqual([model['slug'] for model in models], ['gpt-6.1-sol'])
+        self.assertIn('ultrafast', [tier['id'] for tier in models[0]['service_tiers']])
 
     def test_catalog_capability_order_and_speed_metadata(self):
         from threading import Lock
@@ -105,7 +133,7 @@ class ModelPolicyTest(unittest.TestCase):
         app.proxy = self.proxy
         app.proxy.get_models = lambda provider, version: upstream
         app.policy = self.policy
-        app.snapshot = {'accounts': [{'provider': 'codex', 'available': True,
+        app.snapshot = {'updated_at': 1, 'accounts': [{'provider': 'codex', 'enabled': True, 'available': True,
                                      'ultrafast': True, 'models': order}]}
         self.policy.initialize()
         models = app.codex_catalog('0.166.0')['models']

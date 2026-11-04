@@ -310,8 +310,10 @@ class Dashboard:
         if not re.fullmatch(r"\d{1,3}\.\d{1,4}\.\d{1,4}", version):
             raise ValueError("invalid client version")
         with self.lock:
+            if self.snapshot["updated_at"] is None:
+                raise OSError("Account inventory is still loading")
             seats = [account for account in self.snapshot["accounts"]
-                     if account["provider"] == "codex" and account["available"]]
+                     if account["provider"] == "codex" and account["enabled"]]
         eligible = {model for account in seats for model in account["models"]}
         ultra_models = set(self.config.get("ultrafast_models", []))
         ultra_models &= {model for account in seats if account["ultrafast"] for model in account["models"]}
