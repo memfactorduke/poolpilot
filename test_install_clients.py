@@ -1,5 +1,7 @@
 import importlib.util
+import os
 from pathlib import Path
+import tempfile
 import unittest
 
 try:
@@ -63,6 +65,32 @@ class CodexConfigTest(unittest.TestCase):
             'model_provider = "poolpilot"\n' + install_clients.provider(KEY, CATALOG))
         self.assertIs(discovery(profile), True)
         self.assertIn('poolpilot', tomllib.loads(profile)['model_providers'])
+
+    def test_profile_provider_is_left_alone_and_default_is_set(self):
+        updated = self.configure('model = "x"\n\n[profiles.work]\nmodel_provider = "openai"\n')
+        self.assertEqual(tomllib.loads(updated)['profiles']['work']['model_provider'], 'openai')
+
+    def test_multiline_string_text_is_not_edited(self):
+        raw = 'instructions = """\nmodel_provider = keep me\n"""\nmodel_provider = "openai"\n'
+        updated = self.configure(raw)
+        self.assertEqual(tomllib.loads(updated)['instructions'], 'model_provider = keep me\n')
+
+
+class FileWriteTest(unittest.TestCase):
+    def test_symlinked_config_is_written_through_and_backup_is_exact(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / 'dotfiles' / 'config.toml'
+            target.parent.mkdir()
+            target.write_bytes(b'model = "x"\r\n')
+            link = Path(root) / 'config.toml'
+            link.symlink_to(target)
+            install_clients.backup(link)
+            install_clients.atomic_private(link, 'model = "y"\n')
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_text(), 'model = "y"\n')
+            backups = list(Path(root).glob('config.toml.before-poolpilot-*'))
+            self.assertEqual([path.read_bytes() for path in backups], [b'model = "x"\r\n'])
+            self.assertEqual(os.stat(backups[0]).st_mode & 0o777, 0o600)
 
 
 if __name__ == '__main__':

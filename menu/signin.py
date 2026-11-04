@@ -36,6 +36,7 @@ class NativeSignIn:
         self.progress = progress or (lambda message: None)
         self.lock = Lock()
         self.active = None
+        self.active_session = None  # The hub session the running sign-in is serving, once known.
 
     def start(self, account, session_id=None):
         if account['provider'] not in CALLBACKS:
@@ -43,6 +44,11 @@ class NativeSignIn:
             return
         with self.lock:
             if self.active is not None:
+                current = self.active_session
+                if session_id and current is not None and current.get('id') == session_id:
+                    # A repeated "Continue in PoolPilot" for the running sign-in reopens its page.
+                    Thread(target=self.open_url, args=(current['url'],), daemon=True).start()
+                    return
                 if session_id:
                     # Tell the waiting web dialog so it can offer the browser path at once.
                     Thread(target=self._report, args=(session_id, 'helper_busy'), daemon=True).start()
@@ -121,6 +127,13 @@ class NativeSignIn:
             else:
                 session = (request(f"api/accounts/{account['id']}/reauth", {'source': 'menu'}) if account.get('id') else
                            request('api/accounts/add', {'provider': account['provider'], 'label': account['label'], 'source': 'menu'}))
+                if session.get('reused'):
+                    # The hub handed back a sign-in already open on the web; join it like
+                    # "Continue in PoolPilot" so a busy port does not cancel the web dialog.
+                    session_id, session = session['id'], None  # Never cancel it if joining fails.
+                    session = request(f'api/reauth/{session_id}/attach', {})
+            with self.lock:
+                self.active_session = session
             try:
                 server = CallbackServer(('127.0.0.1', port), Callback)
             except OSError:
@@ -177,4 +190,5 @@ class NativeSignIn:
                     pass
             with self.lock:
                 self.active = None
+                self.active_session = None
             self.finished(result)

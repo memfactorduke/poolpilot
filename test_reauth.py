@@ -166,6 +166,88 @@ class ReauthTest(unittest.TestCase):
         self.assertEqual([path for path, _ in calls], ['api/reauth/shared/attach', 'api/reauth/shared/detach'])
         self.assertEqual(calls[1][1], {'reason': 'port_busy'})
 
+    def test_expired_commit_that_keeps_failing_ends_and_does_not_block_others(self):
+        def broken_adopt(*_):
+            raise ReauthError(502, 'The new credential is not active on the proxy host.')
+        self.broker.adopt = broken_adopt
+        session = self.broker.create('codex', 'Work', 'owner')
+        self.broker.callback(session['id'], 'owner', self.callback)
+        self.proxy.result = 'ok'
+        cancel = self.proxy.manage
+        self.proxy.manage = lambda path, method='GET', body=None: (
+            {'cancelled': False} if path.startswith('/oauth/session?') else cancel(path, method, body))
+        with patch('reauth.time.time', return_value=session['expires_at'] + 30):
+            with self.assertRaises(ReauthError):
+                self.broker.status(session['id'], 'owner')
+            self.assertEqual(self.broker.start('c' * 24, 'other-owner')['status'], 'wait')
+        with patch('reauth.time.time', return_value=session['expires_at'] + 61):
+            result = self.broker.status(session['id'], 'owner')
+        self.assertEqual((result['status'], result['reason']), ('error', 'not_saved'))
+
+    def test_history_failure_does_not_leave_session_waiting(self):
+        def record(*args):
+            if args[1] == 'cancelled':
+                raise OSError('disk full')
+        self.broker.record = record
+        session = self.broker.start('d' * 24, 'owner')
+        self.assertEqual(self.broker.cancel(session['id'], 'owner')['status'], 'cancelled')
+
+    def test_reused_session_is_marked(self):
+        self.assertNotIn('reused', self.session)
+        self.assertTrue(self.broker.start('a' * 24, 'owner')['reused'])
+
+    def test_repeated_continue_reopens_the_running_sign_in(self):
+        import socket
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        session = {'id': 'shared', 'url': 'https://auth.openai.com/oauth/authorize?state=s', 'expires_in': 200,
+                   'expires_at': time.time() + 200, 'provider': 'codex', 'action': 'reauth', 'label': 'Work'}
+        calls, opened, results = [], [], []
+        both_opened = threading.Event()
+        def request(path, body=None):
+            calls.append(path)
+            return session if path.endswith('/attach') else {'status': 'wait'}
+        def open_url(url):
+            opened.append(url)
+            if len(opened) == 2:
+                both_opened.set()
+        with patch('signin.CALLBACKS', {'codex': (port, '/auth/callback')}):
+            native = NativeSignIn(request, open_url, results.append)
+            native.start({'provider': 'codex', 'id': 'a' * 24, 'label': 'Work'}, 'shared')
+            for _ in range(50):
+                if opened:
+                    break
+                time.sleep(0.05)
+            native.start({'provider': 'codex', 'id': 'a' * 24, 'label': 'Work'}, 'shared')
+            self.assertTrue(both_opened.wait(5))
+            native.cancel()
+            for _ in range(50):
+                if native.active is None:
+                    break
+                time.sleep(0.05)
+        self.assertNotIn('api/reauth/shared/detach', calls)
+        self.assertEqual(results, ['Sign-in cancelled.'])
+
+    def test_menu_reauth_joining_a_web_sign_in_keeps_it_when_port_is_busy(self):
+        import socket
+        busy = socket.socket()
+        busy.bind(('127.0.0.1', 0))
+        busy.listen()
+        self.addCleanup(busy.close)
+        session = {'id': 'web-session', 'url': 'https://auth.openai.com/oauth/authorize?state=s', 'expires_in': 200,
+                   'expires_at': time.time() + 200, 'provider': 'codex', 'action': 'reauth', 'label': 'Work'}
+        calls, done = [], threading.Event()
+        def request(path, body=None):
+            calls.append(path)
+            return {**session, 'reused': True} if path.endswith('/reauth') else session
+        with patch('signin.CALLBACKS', {'codex': (busy.getsockname()[1], '/auth/callback')}):
+            NativeSignIn(request, lambda _: None, lambda _: done.set()).start(
+                {'provider': 'codex', 'id': 'a' * 24, 'label': 'Work'})
+            self.assertTrue(done.wait(5))
+        self.assertEqual(calls, ['api/accounts/' + 'a' * 24 + '/reauth', 'api/reauth/web-session/attach',
+                                 'api/reauth/web-session/detach'])
+
     def test_native_callback_reaches_original_host(self):
         for mode in ['menu', 'add', 'attached', 'committing']:
             with self.subTest(mode=mode):

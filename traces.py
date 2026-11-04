@@ -348,6 +348,9 @@ def ingest_logs(db, logs_dir, state_dir):
                     continue
                 row = _row(path.name, raw, meta.st_mtime_ns)
                 if row is None:
+                    # Other logs in the directory are remembered so they are not reread every pass.
+                    connection.execute(
+                        "INSERT OR REPLACE INTO acknowledged VALUES (?, ?, ?, ?, ?, ?)", (key, *identity, ""))
                     continue
                 payload = b"\t".join(_tsv(row[column]) for column in COLUMNS) + b"\n"
                 db.query(_INSERT, data=payload)

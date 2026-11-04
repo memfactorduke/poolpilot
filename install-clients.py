@@ -14,9 +14,11 @@ CATALOG = "https://openclaws-mac-mini.tailc90c8f.ts.net:8319/codex/models"
 
 
 def atomic_private(path, value):
+    # Write through a symlink (for example into a dotfiles repo) instead of replacing the link.
+    path = Path(os.path.realpath(path))
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
-        temp.write(value.encode())
+        temp.write(value if isinstance(value, bytes) else value.encode())
         temp.flush()
         os.fsync(temp.fileno())
     os.replace(temp.name, path)
@@ -25,7 +27,7 @@ def atomic_private(path, value):
 def backup(path):
     if path.exists():
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        atomic_private(path.with_name(path.name + ".before-poolpilot-" + timestamp), path.read_text())
+        atomic_private(path.with_name(path.name + ".before-poolpilot-" + timestamp), path.read_bytes())
 
 
 DISCOVERY_FEATURE = "api_key_model_discovery"
@@ -94,6 +96,25 @@ experimental_bearer_token = {json.dumps(client_key)}
 '''
 
 
+def select_default_provider(raw):
+    """Set the top-level `model_provider` without touching profiles or multi-line strings."""
+    expected = {**tomllib.loads(raw), "model_provider": "poolpilot"}
+    line = 'model_provider = "poolpilot"\n'
+    lines = raw.splitlines(keepends=True)
+    for index, text in enumerate(lines):
+        if re.match(r"^\s*model_provider\s*=", text):
+            candidate = "".join(lines[:index] + [line] + lines[index + 1:])
+            try:
+                if tomllib.loads(candidate) == expected:
+                    return candidate
+            except tomllib.TOMLDecodeError:
+                pass
+    candidate = line + raw
+    if tomllib.loads(candidate) != expected:
+        raise ValueError("Could not select PoolPilot as the default Codex provider.")
+    return candidate
+
+
 def codex_config(raw, client_key, catalog, inference=INFERENCE):
     begin = "# BEGIN POOLPILOT MANAGED PROVIDER"
     end = "# END POOLPILOT MANAGED PROVIDER"
@@ -104,9 +125,7 @@ def codex_config(raw, client_key, catalog, inference=INFERENCE):
         raw = re.sub(re.escape(begin) + r"[\s\S]*?" + re.escape(end) + r"\n?", "", raw, count=1)
     elif "poolpilot" in original.get("model_providers", {}):
         raise ValueError("A different PoolPilot provider already exists.")
-    raw, count = re.subn(r"(?m)^model_provider\s*=.*$", 'model_provider = "poolpilot"', raw, count=1)
-    if not count:
-        raw = 'model_provider = "poolpilot"\n' + raw
+    raw = select_default_provider(raw)
     raw = pin_catalog_discovery(raw)
     updated = raw.rstrip() + "\n\n" + begin + "\n" + provider(client_key, catalog, inference).lstrip() + end + "\n"
     tomllib.loads(updated)

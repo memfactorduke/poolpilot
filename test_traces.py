@@ -1,5 +1,7 @@
+import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from traces import COLUMNS, _row, ingest_logs, init_schema
@@ -152,6 +154,28 @@ class TracesTest(unittest.TestCase):
             self.assertEqual(len(db.calls[1][2].split(b"\t")), len(COLUMNS))
             self.assertIn(b"\xff\\0\n", db.calls[1][2])
             self.assertEqual((state / "trace-ingest.sqlite3").stat().st_mode & 0o777, 0o600)
+
+    def test_non_trace_logs_are_read_once_until_they_change(self):
+        with tempfile.TemporaryDirectory() as root:
+            logs = Path(root) / "logs"
+            logs.mkdir()
+            legacy = logs / "main.log"
+            legacy.write_bytes(b"proxy started\n")
+            db = RecordingDB()
+            opened = []
+            real_open = os.open
+
+            def counting_open(path, *args, **kwargs):
+                if str(path).endswith(".log"):
+                    opened.append(Path(path).name)
+                return real_open(path, *args, **kwargs)
+
+            with patch("traces.os.open", counting_open):
+                for _ in range(3):
+                    self.assertEqual(ingest_logs(db, logs, Path(root) / "state"), (0, 0))
+                self.assertEqual(opened, ["main.log"])
+                legacy.write_bytes(SSE)
+                self.assertEqual(ingest_logs(db, logs, Path(root) / "state"), (1, 0))
 
 
 if __name__ == "__main__":

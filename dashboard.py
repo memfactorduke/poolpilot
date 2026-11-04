@@ -216,7 +216,8 @@ class Dashboard:
                 self.catalogs = json.loads(self.catalog_file.read_text())
             except ValueError:
                 self.catalogs = {}
-        self.ultrafast_auth_ids = []
+        # None forces the first inventory pass to reconcile a policy file left by an earlier run.
+        self.ultrafast_auth_ids = None
         self.auth_history = AuthHistory(self.state)
         self.inventory_changed = Event()
         self.reauth = Reauth(self.proxy, self.resolve_account, self.signed_in, self.adopt_account,
@@ -280,7 +281,7 @@ class Dashboard:
             identifier, auth_index, upstream_id = job
             try:
                 return identifier, self.proxy.native_catalog(auth_index, upstream_id)
-            except (OSError, ValueError, KeyError, TypeError):
+            except Exception:  # One malformed upstream reply must not stop the inventory thread.
                 return identifier, None
 
         if jobs:
@@ -386,7 +387,7 @@ class Dashboard:
                         identifier, provider, auth_index, upstream_id = job
                         try:
                             return identifier, self.proxy.quota(provider, auth_index, upstream_id)
-                        except (OSError, ValueError, KeyError):
+                        except Exception:
                             return identifier, {}
                     with ThreadPoolExecutor(max_workers=3) as pool:
                         for identifier, quota in pool.map(fetch, quota_jobs):
@@ -395,7 +396,7 @@ class Dashboard:
                     with self.lock:
                         for row in rows:
                             row["quota"] = quota_cache.get(row["id"], (0, {}))[1]
-            except (OSError, ValueError, KeyError, TypeError, ReauthError) as error:
+            except Exception as error:  # The thread must survive any bad pass and retry.
                 with self.lock:
                     self.snapshot = {**self.snapshot, "proxy_ok": False}
                 print(f"Inventory unavailable: {type(error).__name__}", file=sys.stderr, flush=True)
@@ -508,6 +509,12 @@ class Dashboard:
         rank = {slug: i for i, slug in enumerate(CAPABILITY_ORDER)}
         models.sort(key=lambda model: (rank.get(model.get('slug'), len(rank)), model.get('priority', 100)))
         models = [{**model, 'priority': i} for i, model in enumerate(models)]
+        allowed = [slug for slug in eligible if not excluded(slug, rules.get('codex', []))]
+        if not models and (allowed or not eligible):
+            # Only an operator turning every model off makes an empty picker intentional. No usable
+            # seat, or seat models missing from the proxy catalog, is an outage: the caller then
+            # serves the last good catalog instead of caching an empty one.
+            raise OSError("No Codex models are available right now")
         return {"models": models}
 
     def reserve(self, identifier, reserve):

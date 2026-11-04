@@ -140,7 +140,10 @@ class Reauth:
         with self.lock:
             now = time.time()
             for identifier, session in list(self.sessions.items()):
-                self._expire(session, now)
+                try:
+                    self._expire(session, now)
+                except (OSError, ValueError, KeyError, TypeError, ReauthError):
+                    pass  # Another sign-in's proxy trouble must not block this one.
                 if session.status != 'wait' and now > max(session.expires_at, session.finished_at) + 60:
                     del self.sessions[identifier]
                     continue
@@ -155,7 +158,8 @@ class Reauth:
                     continue
                 # Reuse a matching sign-in only when the user still has time to finish it.
                 if session.expires_at - now >= MIN_REUSE_SECONDS or session.callback_received:
-                    return {**self._view(identifier, session), 'url': session.url}
+                    # Tell the caller it joined a sign-in that someone else may be driving.
+                    return {**self._view(identifier, session), 'url': session.url, 'reused': True}
                 result = self._cancel(session)
                 if result is not None and result.get('cancelled') is True:
                     self._transition(session, 'cancelled')
@@ -208,8 +212,14 @@ class Reauth:
             self._transition(session, 'expired')
             return
         # The proxy refuses cancellation once the credential commit has begun.
-        self._poll(session)
+        try:
+            self._poll(session)
+        except (OSError, ValueError, KeyError, TypeError, ReauthError):
+            if now <= session.expires_at + 60:
+                raise
         if session.status == 'wait' and now > session.expires_at + 60:
+            # Give up after the grace period even if the proxy or adoption keeps failing.
+            session.reason = session.reason or 'not_saved'
             self._transition(session, 'error')
 
     def _poll(self, session):
@@ -281,9 +291,13 @@ class Reauth:
     def _transition(self, session, status):
         if session.status == status:
             return
-        self._record(session, {'ok': 'completed', 'error': 'failed'}.get(status, status))
         session.status = status
         session.finished_at = time.time()
+        try:
+            self._record(session, {'ok': 'completed', 'error': 'failed'}.get(status, status))
+        except OSError as error:
+            # History is advisory; a write failure must not leave the session stuck waiting.
+            print(f'Sign-in history unavailable: {type(error).__name__}', file=sys.stderr, flush=True)
 
 
     def attach(self, identifier, owner):
