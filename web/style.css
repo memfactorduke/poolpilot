@@ -78,3 +78,51 @@ input[role="switch"]:disabled{cursor:wait}
 .account-form label{display:grid;gap:5px}
 .account-form input,.account-form select{padding:9px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
 .account-form p{color:var(--muted);font-size:13px}
+.account{display:flex;flex-direction:column}
+.account.needs-signin{border-color:var(--warn)}
+.account-auth{display:grid;gap:3px;margin-top:auto;padding-top:8px;color:var(--muted);font-size:11px}
+.account-auth .attention{color:var(--warn);font-size:12px}
+.account-actions{display:flex;align-items:center;gap:6px;border-top:1px solid var(--line);padding-top:10px;flex-wrap:wrap}
+.account-actions .reserve-toggle{margin-left:auto}
+.button.primary{background:var(--green);color:var(--bg);border-color:var(--green);text-decoration:none;display:inline-flex;justify-content:center}
+.button.quiet{background:transparent;color:var(--muted)}
+.button[aria-pressed="true"]{background:var(--warn-bg);color:var(--warn)}
+.button:focus-visible,a.button:focus-visible,input:focus-visible{outline:2px solid var(--green);outline-offset:3px}
+.signin-steps{list-style:none;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding:0;margin:24px 0 18px;}
+.signin-steps li{color:var(--muted);font-size:12px;border-top:2px solid var(--line);padding-top:10px}
+.signin-steps li>span{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;border:1px solid var(--line);margin-right:6px;font-size:11px}
+.signin-steps li[data-state="current"],.signin-steps li[data-state="done"]{color:var(--green);border-color:var(--green)}
+.signin-steps li[data-state="done"]>span{background:var(--soft);border-color:transparent}
+.signin-launch{display:flex;flex-wrap:wrap;gap:8px;margin-top:22px}
+#signin-state{min-height:50px;line-height:1.6}
+#signin[data-stage="error"] #signin-state{color:var(--warn)}
+#signin[data-stage="complete"] #signin-state{color:var(--green);font-weight:650}
+#signin-manual{display:grid;gap:10px;margin-top:16px}
+#signin-manual p{margin:0}
+#signin-manual label{font-size:12px;color:var(--muted)}
+#signin-callback{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:9px;background:var(--bg)}
+#signin-submit{justify-self:start}
+.signin-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid var(--line);padding-top:16px;margin-top:24px}
+.signin-footer small{color:var(--muted);font-size:11px}
+.signin-footer>div{display:flex;gap:8px}
+.auth-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+#auth-tracking{max-width:800px;font-size:13px;line-height:1.6;margin-top:18px}
+.account-form{gap:10px}
+.account-form .button{margin-top:8px}
+@media(hover:hover) and (pointer:fine){.button:active{transform:scale(.97)}.button{transition:transform 140ms cubic-bezier(.23,1,.32,1),border-color 140ms ease}}
+@media(prefers-reduced-motion:reduce){.button{transition:none!important;transform:none!important}}
+@media(max-width:620px){.top{grid-template-columns:auto 1fr auto}.top nav{justify-self:center;gap:0}nav button{padding:7px 6px;font-size:12px}#health{font-size:10px;padding:3px 6px}.brand img{width:28px;height:28px}.signin-steps li{font-size:11px}.signin-steps li>span{display:block;margin-bottom:6px}.signin-launch{flex-direction:column}.signin-footer{align-items:start;flex-direction:column}.signin-footer>div{align-self:end}}
+
+@media(max-width:620px){
+  .hero{flex-direction:column;gap:12px}
+  .hero .button{margin-top:0}
+  #signins thead{position:absolute;clip-path:inset(50%);height:1px;width:1px;overflow:hidden}
+  #history-rows tr{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 10px;padding:13px;border-bottom:1px solid var(--line)}
+  #history-rows tr:last-child{border-bottom:0}
+  #history-rows td{padding:0;border:0;overflow-wrap:anywhere}
+  #history-rows td:nth-child(1){grid-row:1;grid-column:2;font-size:11px;color:var(--muted);white-space:nowrap}
+  #history-rows td:nth-child(2){grid-row:1;grid-column:1;font-weight:680}
+  #history-rows td:nth-child(3){grid-row:2;grid-column:1/-1}
+  #history-rows td:nth-child(4){grid-row:3;grid-column:1/-1;font-size:11px;color:var(--muted)}
+  #history-rows td[colspan]{grid-column:1/-1;white-space:normal}
+}

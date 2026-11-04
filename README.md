@@ -24,6 +24,14 @@ Click an account in the menu and choose **Reauthenticate…**. PoolPilot opens p
 
 The account pool also has **Reauthenticate…**. **Open PoolPilot** uses the installed native helper. **Sign in in browser** works without the helper. Complete provider sign-in, then paste the final localhost callback URL into the dialog. The local callback page may fail to load when the helper is absent. Close the dialog to cancel. Sessions expire after about five minutes. Success requires the proxy to report both persistence and adoption under the original credential ID.
 
+## Sign-in history
+
+The **Sign-ins** page records account sign-in attempts, successful reauthentications, cancellations, expired sign-in windows, and sessions interrupted by a dashboard restart. The hub checks active sessions even when the browser closes. Account cards show the last successful sign-in and a rolling 30-day reauthentication count.
+
+The hub also observes access-token expiry, token refresh timestamps, and transitions into or out of a sign-in-required state. A token expiring can be followed by automatic renewal. The history distinguishes that event from a proxy request for human reauthentication. Provider-reported timestamps are shown alongside their observation time when they differ. Tracking starts when this version is deployed and cannot reconstruct earlier events.
+
+Events persist in `auth-history.sqlite3` inside the private dashboard state directory. The log contains opaque account handles, account labels, event types, and times. OAuth URLs, state values, callback codes, and provider tokens are excluded. The sign-in dialog and native helper attach to the same owner-scoped session, which lets the web UI show progress and confirm readiness automatically. The native helper captures the localhost callback in the usual browser. The browser-only fallback accepts the final localhost URL when the helper is unavailable.
+
 ## Add accounts and choose models
 
 Choose **Add account** in the account pool, select Codex or Claude, and enter a recognizable name. Sign in through the native helper or browser callback flow. The credential is stored and adopted on the hub. An existing account keeps its operator settings and name. New names persist in the dashboard state directory.

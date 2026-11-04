@@ -39,7 +39,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <key>CFBundleIdentifier</key><string>com.memfactor.poolpilot</string>
 <key>CFBundleName</key><string>PoolPilot</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.3</string>
+<key>CFBundleShortVersionString</key><string>1.4</string>
 <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>PoolPilot account sign-in</string><key>CFBundleURLSchemes</key><array><string>poolpilot</string></array></dict></array>
 <key>LSUIElement</key><true/>
 <key>PoolPilotURL</key><string>$url</string>

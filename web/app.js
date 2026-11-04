@@ -8,6 +8,16 @@ let fetchGeneration = 0;
 let noticeTimer;
 let signInSession = null;
 let signInPoll;
+let signInGeneration = 0;
+let signInQueue = Promise.resolve();
+let signInAccount = null;
+let refreshGeneration = 0;
+let detailGeneration = 0;
+let historyGeneration = 0;
+let historyCursor = 0;
+let historyQuery = "";
+let historyAccountsKey = "";
+let historyPaged = false;
 
 function node(tag, value, className) {
   const item = document.createElement(tag);
@@ -40,15 +50,14 @@ function stamp(value) {
 }
 
 function accountCard(account) {
-  const card = node("article", undefined, "account");
+  const card = node("article", undefined, `account${account.requires_sign_in ? " needs-signin" : ""}`);
   const top = node("div", undefined, "account-top");
   const title = node("div");
   title.append(node("h3", account.label), node("small", account.provider));
   const state = account.available ? (account.reserve ? "Reserve" : "Ready") : account.status;
   top.append(title, node("span", state, `badge ${account.available && !account.reserve ? "good" : "warn"}`));
   card.append(top);
-  const windows = Object.entries(account.quota ?? {}).filter(([, q]) => q.used !== null && q.used !== undefined);
-  if (!windows.length) card.append(node("div", "Quota unavailable", "quota-reset"));
+  const windows = Object.entries(account.quota ?? {}).filter(([, quota]) => quota.used !== null && quota.used !== undefined);
   for (const [name, quota] of windows) {
     const row = node("div", undefined, "quota");
     const line = node("div", undefined, "quota-title");
@@ -62,39 +71,64 @@ function accountCard(account) {
     if (quota.reset) row.append(node("span", `Resets ${stamp(quota.reset)}`, "quota-reset"));
     card.append(row);
   }
-  const bottom = node("div", undefined, "account-bottom");
-  bottom.append(node("small", `${account.models.length} models${account.ultrafast ? " · Ultrafast" : ""}`));
-  const button = node("button", account.reserve ? "Make regular" : "Move to reserve", "button");
-  button.addEventListener("click", async () => {
-    button.disabled = true;
+  if (!windows.length) card.append(node("div", "Quota unavailable", "quota-reset"));
+  const auth = account.auth ?? {};
+  const details = node("div", undefined, "account-auth");
+  if (account.requires_sign_in) details.append(node("span", "Sign in to return this account to the pool.", "attention"));
+  else if (auth.access_token_expires_at) details.append(node("span", `Access token expires ${stamp(auth.access_token_expires_at)}`));
+  if (auth.last_sign_in_at) details.append(node("span", `Last sign-in ${stamp(auth.last_sign_in_at)}`));
+  if (["codex", "claude"].includes(account.provider)) {
+    details.append(node("span", `${auth.reauth_count_30d || 0} reauthentications recorded · 30 days`));
+  }
+  details.append(node("span", `${account.models.length} available models${account.ultrafast ? " · Ultrafast seat" : ""}`));
+  card.append(details);
+  const actions = node("div", undefined, "account-actions");
+  if (["codex", "claude"].includes(account.provider)) {
+    const login = node("button", "Reauthenticate", `button${account.requires_sign_in ? " primary" : ""}`);
+    login.id = `account-${account.id}-signin`;
+    login.addEventListener("click", () => openSignIn(account));
+    actions.append(login);
+    const history = node("button", "History", "button quiet");
+    history.id = `account-${account.id}-history`;
+    history.setAttribute("aria-label", `Sign-in history for ${account.label}`);
+    history.addEventListener("click", () => {
+      element("history-account").value = account.id;
+      location.hash = "signins";
+    });
+    actions.append(history);
+  }
+  const reserve = node("button", account.reserve ? "In reserve" : "Reserve", "button quiet reserve-toggle");
+  reserve.id = `account-${account.id}-reserve`;
+  reserve.setAttribute("aria-pressed", String(account.reserve));
+  reserve.title = account.reserve ? "Move to the regular pool" : "Move to the reserve pool";
+  reserve.addEventListener("click", async () => {
+    reserve.disabled = true;
     try {
       await request(`/api/accounts/${account.id}/reserve`, {reserve: !account.reserve});
       notice(`${account.label} moved to ${account.reserve ? "the regular pool" : "reserve"}.`);
       setTimeout(refresh, 1200);
     } catch (error) { notice(error.message); }
-    finally { button.disabled = false; }
+    finally { reserve.disabled = false; }
   });
-  bottom.append(button);
-  if (["codex", "claude"].includes(account.provider)) {
-    const login = node("button", "Reauthenticate…", "button");
-    login.addEventListener("click", () => openSignIn(account));
-    bottom.append(login);
-  }
-  card.append(bottom);
+  actions.append(reserve);
+  card.append(actions);
   return card;
 }
 
 function showPool(data) {
   element("active-count").textContent = data.accounts.filter(a => a.available).length;
   element("reserve-count").textContent = data.accounts.filter(a => a.reserve).length;
-  const order = [...data.accounts].sort((a,b) => Number(a.reserve) - Number(b.reserve) || a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label));
+  const focusId = document.activeElement?.id;
+  const order = [...data.accounts].sort((a,b) => Number(Boolean(b.requires_sign_in)) - Number(Boolean(a.requires_sign_in)) || Number(a.reserve) - Number(b.reserve) || a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label));
   element("accounts").replaceChildren(...order.map(accountCard));
+  if (focusId?.startsWith("account-")) element(focusId)?.focus({preventScroll:true});
   element("pool-updated").textContent = `Inventory refreshed ${stamp(data.updated_at)}`;
   element("storage-state").textContent = data.trace_storage_ok ? `ClickHouse ready · Last trace ${stamp(data.last_trace_import)}` : "Trace storage unavailable";
 }
 
 function showModels() {
   if (!snapshot) return;
+  const focusId = document.activeElement?.id;
   const term = element("model-filter").value.toLowerCase().trim();
   const rows = [];
   for (const [provider, models] of Object.entries(snapshot.models)) {
@@ -110,6 +144,7 @@ function showModels() {
       const availability = node("td");
       const toggle = node("input");
       toggle.type = "checkbox";
+      toggle.id = `model-${provider}-${id}`;
       toggle.checked = model.enabled;
       toggle.setAttribute("role", "switch");
       toggle.setAttribute("aria-label", `Enable ${model.display_name || id} on all devices`);
@@ -134,29 +169,44 @@ function showModels() {
     }
   }
   element("model-rows").replaceChildren(...rows);
+  if (focusId?.startsWith("model-")) element(focusId)?.focus({preventScroll:true});
   const all = Object.values(snapshot.models).flat();
   element("model-count").textContent = `${all.filter(model => model.enabled).length} of ${all.length} enabled`;
   element("catalog-time").textContent = `Last upstream catalog refresh ${stamp(snapshot.last_catalog_refresh)}`;
 }
 
 async function refresh() {
+  const generation = ++refreshGeneration;
   try {
     const data = await request("/api/status");
+    if (generation !== refreshGeneration) return;
     snapshot = data;
     const health = element("health");
     health.className = `badge ${data.proxy_ok ? "good" : "warn"}`;
     health.replaceChildren(node("span", undefined, "dot"), document.createTextNode(data.proxy_ok ? "Mini online" : "Proxy unavailable"));
     showPool(data);
     showModels();
+    showHistoryAccounts(data);
+    if (location.hash === "#signins" && !historyPaged) loadHistory(false);
     if (data.trace_storage_ok) {
       const stats = await request("/api/stats");
+      if (generation !== refreshGeneration) return;
       element("request-count").textContent = stats.requests;
       element("error-count").textContent = stats.errors;
+    } else {
+      element("request-count").textContent = "—";
+      element("error-count").textContent = "—";
     }
-  } catch (error) { notice(error.message); }
+  } catch (error) {
+    if (generation !== refreshGeneration) return;
+    element("health").className = "badge warn";
+    element("health").textContent = "Connection lost";
+    notice(error.message);
+  }
 }
 
 async function showDetail(row) {
+  const generation = ++detailGeneration;
   const modal = element("detail");
   element("detail-title").textContent = row.model || row.path;
   element("detail-meta").textContent = `${stamp(row.started_at)} · HTTP ${row.status} · ${row.downstream_transport || "HTTP"}`;
@@ -164,8 +214,10 @@ async function showDetail(row) {
   modal.showModal();
   try {
     const trace = await request(`/api/traces/${encodeURIComponent(row.trace_id)}`);
-    element("trace-body").textContent = trace.trace;
-  } catch (error) { element("trace-body").textContent = error.message; }
+    if (modal.open && generation === detailGeneration) element("trace-body").textContent = trace.trace;
+  } catch (error) {
+    if (modal.open && generation === detailGeneration) element("trace-body").textContent = error.message;
+  }
 }
 
 async function loadTraces(append) {
@@ -188,7 +240,7 @@ async function loadTraces(append) {
       link.addEventListener("click", () => showDetail(trace));
       const model = node("td");
       model.append(link);
-      row.append(node("td", stamp(trace.started_at)), model, node("td", trace.account || "—"),
+      row.append(node("td", stamp(trace.started_at)), model, node("td", trace.account_label || trace.account || "—"),
         node("td", trace.status || "—", trace.status >= 400 ? "failed" : undefined),
         node("td", `${trace.requested_tier || "—"} → ${trace.response_tier || trace.effective_tier || "—"}`),
         node("td", trace.downstream_transport || "—"));
@@ -210,6 +262,7 @@ async function loadTraces(append) {
 const pages = {
   pool: ["Account pool", "Check seats, quota windows, and which accounts are in reserve."],
   models: ["Model catalog", "Choose which models your connected apps can use."],
+  signins: ["Sign-in history", "Track reauthentication, automatic token renewal, and accounts that need attention."],
   traces: ["Request traces", "Inspect the request path, account, speed tier, and full captured payloads."],
 };
 
@@ -221,7 +274,9 @@ function selectPage(page) {
     else button.removeAttribute("aria-current");
   }
   [element("page-title").textContent, element("page-subtitle").textContent] = pages[page];
+  element("refresh").hidden = page !== "models";
   if (page === "traces") loadTraces(false);
+  if (page === "signins") loadHistory(false);
 }
 for (const button of document.querySelectorAll("nav button")) button.addEventListener("click", () => {
   location.hash = button.dataset.page;
@@ -242,58 +297,122 @@ refresh();
 setInterval(refresh, 15000);
 selectPage(location.hash.slice(1));
 
-function openSignIn(account) {
-  const adding = !account.id;
-  element("signin-title").textContent = `${adding ? "Add" : "Reauthenticate"} ${account.label}`;
-  const action = adding ? "add" : "reauth";
-  const parameters = adding ? {provider: account.provider, label: account.label} : {account: account.id};
-  element("signin-native").href = `poolpilot://${action}?${new URLSearchParams({hub: location.origin, ...parameters})}`;
-  element("signin-native").hidden = false;
-  element("signin-browser").hidden = false;
-  element("signin-browser").onclick = () => startBrowserSignIn(account);
-  element("signin-manual").hidden = true;
-  element("signin-state").textContent = "Open PoolPilot for automatic sign-in on this computer. Your proxy host saves the account credential.";
-  element("signin").showModal();
+function queueSignIn(operation) {
+  const pending = signInQueue.catch(() => {}).then(operation);
+  signInQueue = pending.catch(() => {});
+  return pending;
 }
 
-async function startBrowserSignIn(account) {
-  element("signin-browser").disabled = true;
-  element("close-signin").disabled = true;
+async function openSignIn(account) {
+  const generation = ++signInGeneration;
+  signInAccount = account;
+  signInSession = null;
+  clearInterval(signInPoll);
+  const dialog = element("signin");
+  element("signin-title").textContent = `${account.id ? "Reconnect" : "Add"} ${account.label}`;
+  element("signin-native").hidden = true;
+  element("signin-browser").hidden = true;
+  element("signin-manual").hidden = true;
+  element("signin-retry").hidden = true;
+  element("signin-close").textContent = "Cancel sign-in";
+  element("signin-expiry").textContent = "";
+  signInStage("preparing", "Preparing a secure sign-in…");
+  if (!dialog.open) dialog.showModal();
   try {
-    signInSession = account.id ? await request(`/api/accounts/${account.id}/reauth`, {}) :
-      await request("/api/accounts/add", {provider: account.provider, label: account.label});
-    element("signin-native").hidden = true;
-    element("signin-browser").hidden = true;
-    element("signin-link").href = signInSession.url;
-    element("signin-manual").hidden = false;
-    element("signin-callback").value = "";
-    element("signin-state").textContent = `${account.id ? "Sign in with the original account and workspace." : "Sign in to the account you want to add."} Paste the final localhost callback URL below, including when the browser says it cannot connect.`;
-    signInPoll = setInterval(pollSignIn, 2000);
-  } catch (error) { element("signin-state").textContent = error.message; }
-  finally {
-    element("signin-browser").disabled = false;
-    element("close-signin").disabled = false;
+    await queueSignIn(async () => {
+      if (generation !== signInGeneration || !dialog.open) return;
+      const session = account.id ? await request(`/api/accounts/${account.id}/reauth`, {}) :
+        await request("/api/accounts/add", {provider: account.provider, label: account.label});
+      if (generation !== signInGeneration || !dialog.open) {
+        await request(`/api/reauth/${session.id}/cancel`, {});
+        return;
+      }
+      signInSession = session;
+      const action = account.id ? "reauth" : "add";
+      const parameters = {hub: location.origin, session: session.id, provider: session.provider, label: account.label};
+      if (account.id) parameters.account = account.id;
+      element("signin-native").href = `poolpilot://${action}?${new URLSearchParams(parameters)}`;
+      element("signin-native").hidden = false;
+      element("signin-browser").hidden = false;
+      element("signin-link").href = session.url;
+      element("signin-callback").value = "";
+      signInStage("ready", "Continue in PoolPilot. Sign in in your usual browser, and this window will confirm when the account is ready.");
+      updateSignInExpiry();
+      signInPoll = setInterval(pollSignIn, 1500);
+    });
+  } catch (error) {
+    if (generation !== signInGeneration) return;
+    signInStage("error", error.message);
+    element("signin-retry").hidden = false;
+    element("signin-close").textContent = "Close";
   }
+}
+
+function signInStage(stage, message) {
+  element("signin").dataset.stage = stage;
+  element("signin-state").textContent = message;
+  const current = stage === "verifying" ? 2 : stage === "waiting" ? 1 : stage === "complete" ? 3 : 0;
+  ["signin-step-open", "signin-step-provider", "signin-step-verify"].forEach((id, index) => {
+    const step = element(id);
+    step.dataset.state = index < current ? "done" : index === current ? "current" : "upcoming";
+    step.querySelector("span").textContent = index < current ? "✓" : String(index + 1);
+    if (index === current) step.setAttribute("aria-current", "step");
+    else step.removeAttribute("aria-current");
+  });
+}
+
+function updateSignInExpiry() {
+  if (!signInSession) return;
+  const seconds = Math.max(0, Math.ceil(signInSession.expires_at - Date.now() / 1000));
+  element("signin-expiry").textContent = `Sign-in window · ${Math.floor(seconds / 60)}m ${seconds % 60}s left`;
+}
+
+function startBrowserSignIn() {
+  if (!signInSession) return;
+  element("signin-manual").hidden = false;
+  element("signin-browser").hidden = true;
+  signInStage("waiting", "Open provider sign-in below. After signing in, paste the final localhost URL here. Your browser may say it cannot connect to that address.");
 }
 
 async function pollSignIn() {
   const session = signInSession;
-  if (!session) return;
+  if (!session || session.polling) return;
+  session.polling = true;
+  updateSignInExpiry();
   try {
     const state = await request(`/api/reauth/${session.id}`);
-    if (signInSession !== session || state.status === "wait") return;
+    if (signInSession !== session) return;
+    if (state.status === "wait") {
+      if (state.callback_received) signInStage("verifying", "Sign-in received. Verifying the saved account on the proxy host…");
+      else if (state.native_attached) signInStage("waiting", "PoolPilot is open. Finish sign-in in your browser. This window will update automatically.");
+      return;
+    }
     clearInterval(signInPoll);
+    element("signin-native").hidden = true;
+    element("signin-browser").hidden = true;
     element("signin-manual").hidden = true;
-    element("signin-state").textContent = state.status === "ok" ? "Account saved and active on the proxy host." :
-      state.status === "expired" ? "Sign-in expired. Close this window and try again." :
-      "Sign-in could not be verified. Close this window and try again.";
+    element("signin-expiry").textContent = "";
+    element("signin-close").textContent = "Done";
+    if (state.status === "ok") {
+      signInStage("complete", `${state.label || signInAccount.label} is ready on all your connected devices.`);
+    } else {
+      const message = {expired: "This sign-in window expired. Try again to open a fresh link.",
+        cancelled: "Sign-in was cancelled.", error: "The proxy could not confirm this sign-in. Check the account and workspace, then try again."};
+      signInStage("error", message[state.status] || "Sign-in could not finish. Try again.");
+      element("signin-retry").hidden = false;
+    }
     signInSession = null;
     refresh();
   } catch (error) {
-    if (signInSession === session) element("signin-state").textContent = error.message;
-  }
+    if (signInSession === session) element("signin-state").textContent = `${error.message} Retrying…`;
+  } finally { session.polling = false; }
 }
 
+element("signin-native").addEventListener("click", () => {
+  signInStage("waiting", "Opening PoolPilot… Finish sign-in in your browser. If the app does not open, launch PoolPilot from Applications and try again.");
+});
+element("signin-browser").addEventListener("click", startBrowserSignIn);
+element("signin-retry").addEventListener("click", () => openSignIn(signInAccount));
 element("signin-submit").addEventListener("click", async () => {
   const session = signInSession;
   if (!session) return;
@@ -303,30 +422,31 @@ element("signin-submit").addEventListener("click", async () => {
     await request(`/api/reauth/${session.id}/callback`, {redirect_url: element("signin-callback").value.trim()});
     if (signInSession !== session) return;
     element("signin-callback").value = "";
-    element("signin-state").textContent = "Completing sign-in on the proxy host…";
+    signInStage("verifying", "Verifying your account on the proxy host…");
     await pollSignIn();
   } catch (error) {
     if (signInSession === session) element("signin-state").textContent = error.message;
   } finally { button.disabled = false; }
 });
-
-element("close-signin").addEventListener("click", () => element("signin").close());
-element("signin").addEventListener("cancel", (event) => {
-  if (element("signin-browser").disabled) event.preventDefault();
-});
+element("signin-close").addEventListener("click", () => element("signin").close());
 element("signin").addEventListener("close", async () => {
+  ++signInGeneration;
   clearInterval(signInPoll);
+  element("signin-native").removeAttribute("href");
   element("signin-link").removeAttribute("href");
   element("signin-callback").value = "";
-  if (signInSession) {
-    const id = signInSession.id;
-    signInSession = null;
-    try { await request(`/api/reauth/${id}/cancel`, {}); }
+  const session = signInSession;
+  signInSession = null;
+  if (session) {
+    try { await queueSignIn(() => request(`/api/reauth/${session.id}/cancel`, {})); }
     catch (error) { notice(error.message); }
   }
+  refresh();
 });
-
-element("add-account").addEventListener("click", () => element("add").showModal());
+element("add-account").addEventListener("click", () => {
+  element("add-label").value = "";
+  element("add").showModal();
+});
 element("close-add").addEventListener("click", () => element("add").close());
 element("add-form").addEventListener("submit", event => {
   event.preventDefault();
@@ -335,3 +455,76 @@ element("add-form").addEventListener("submit", event => {
   element("add").close();
   openSignIn({provider: element("add-provider").value, label});
 });
+
+function showHistoryAccounts(data) {
+  const accounts = data.accounts.filter(account => ["codex", "claude"].includes(account.provider));
+  const key = JSON.stringify(accounts.map(account => [account.id, account.label]));
+  if (key !== historyAccountsKey) {
+    const select = element("history-account");
+    const selected = select.value;
+    select.replaceChildren(new Option("All accounts", ""), ...accounts.map(account => new Option(account.label, account.id)));
+    select.value = accounts.some(account => account.id === selected) ? selected : "";
+    historyAccountsKey = key;
+  }
+  element("auth-tracking").textContent = `Tracking began ${stamp(data.auth_tracking_started_at)}. Access tokens can renew automatically. “Reauthentication needed” means the proxy requires your sign-in.`;
+  element("reauth-count").textContent = accounts.reduce((total, account) => total + (account.auth?.reauth_count_30d || 0), 0);
+  element("signin-needed-count").textContent = accounts.filter(account => account.requires_sign_in).length;
+}
+
+function historyEvent(event) {
+  const labels = {started: event.action === "add" ? "Account sign-in started" : "Reauthentication started",
+    completed: event.action === "add" ? "Account added" : "Reauthenticated",
+    native_opened: "Opened in PoolPilot", callback_received: "Provider sign-in received",
+    cancelled: "Cancelled", expired: "Sign-in window expired", failed: "Sign-in failed",
+    interrupted: "Interrupted by a restart", observed: "Account first observed",
+    token_expiry_updated: "Token expiry reported", access_token_expired: "Access token expired",
+    token_refreshed: "Token refresh reported", sign_in_required: "Reauthentication needed",
+    sign_in_restored: "Account ready again"};
+  return labels[event.event] || event.event;
+}
+
+async function loadHistory(append) {
+  historyPaged = Boolean(append);
+  const generation = ++historyGeneration;
+  if (!append) {
+    historyCursor = 0;
+    historyQuery = element("history-account").value;
+  }
+  const button = element("history-more");
+  button.disabled = true;
+  try {
+    const events = await request(`/api/auth/history?${new URLSearchParams({account: historyQuery, before: historyCursor})}`);
+    if (generation !== historyGeneration) return;
+    const target = element("history-rows");
+    if (!append) target.replaceChildren();
+    for (const event of events) {
+      const row = node("tr");
+      const source = {native:"Mac app", menu:"Mac menu", web:"Web UI", proxy:"Proxy"}[event.source] || "Proxy";
+      const description = node("td");
+      description.append(node("strong", historyEvent(event)));
+      if (event.expires_at && !["access_token_expired", "interrupted"].includes(event.event)) {
+        const kind = event.action === "observation" ? "Access token expiry" : "Sign-in window expiry";
+        description.append(node("small", `${kind} ${stamp(event.expires_at)}`, "model-id"));
+      }
+      if (Math.abs(event.observed_at - event.occurred_at) > 30) {
+        description.append(node("small", `Observed ${stamp(event.observed_at)}`, "model-id"));
+      }
+      row.append(node("td", stamp(event.occurred_at)), node("td", event.label), description, node("td", source));
+      target.append(row);
+    }
+    if (events.length) historyCursor = events.at(-1).id;
+    if (!append && !events.length) {
+      const row = node("tr");
+      const cell = node("td", "No sign-in events recorded yet.");
+      cell.colSpan = 4;
+      row.append(cell);
+      target.append(row);
+    }
+    button.hidden = events.length < 50;
+  } catch (error) { notice(error.message); }
+  finally { if (generation === historyGeneration) button.disabled = false; }
+}
+
+element("history-account").addEventListener("change", () => loadHistory(false));
+element("history-refresh").addEventListener("click", () => loadHistory(false));
+element("history-more").addEventListener("click", () => loadHistory(true));

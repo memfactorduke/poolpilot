@@ -1,7 +1,8 @@
 """Account-scoped OAuth sessions held on the proxy host."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import secrets
 from threading import Lock
+import sys
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -29,6 +30,9 @@ class Session:
     status: str = 'wait'
     callback_received: bool = False
     label: str = ''
+    source: str = 'web'
+    native_attached: bool = False
+    attempt: str = field(default_factory=lambda: secrets.token_hex(16))
 
 
 def callback_url(value, provider, state):
@@ -53,11 +57,12 @@ def callback_url(value, provider, state):
 
 
 class Reauth:
-    def __init__(self, proxy, resolve, changed, adopt=None):
+    def __init__(self, proxy, resolve, changed, adopt=None, record=None):
         self.proxy = proxy
         self.resolve = resolve
         self.changed = changed
         self.adopt = adopt
+        self.record = record
         self.sessions = {}
         self.lock = Lock()
 
@@ -67,7 +72,7 @@ class Reauth:
             raise ReauthError(404, 'Sign-in session not found.')
         if time.time() >= session.expires_at and session.status == 'wait':
             self._cancel(session)
-            session.status = 'expired'
+            self._transition(session, 'expired')
         return session
 
     def _cancel(self, session):
@@ -79,22 +84,26 @@ class Reauth:
     def _view(self, identifier, session):
         return {'id': identifier, 'status': session.status, 'provider': session.provider,
                 'expires_at': session.expires_at, 'account_id': session.account,
-                'action': 'reauth' if session.name else 'add'}
+                'action': 'reauth' if session.name else 'add', 'label': session.label,
+                'callback_received': session.callback_received, 'native_attached': session.native_attached}
 
-    def create(self, provider, label, owner):
+    def create(self, provider, label, owner, source='web'):
         if not isinstance(provider, str) or provider not in CALLBACKS or not isinstance(label, str) or not 1 <= len(label.strip()) <= 80:
             raise ReauthError(400, 'Choose Codex or Claude and an account name of 1–80 characters.')
         if any(ord(character) < 32 for character in label):
             raise ReauthError(400, 'Account names must use printable characters.')
-        return self.start(None, owner, provider, label.strip())
+        return self.start(None, owner, provider, label.strip(), source)
 
-    def start(self, account, owner, provider=None, label=''):
+    def start(self, account, owner, provider=None, label='', source='web'):
+        if not isinstance(source, str) or source not in {'web', 'menu'}:
+            raise ReauthError(400, 'Invalid sign-in source.')
         with self.lock:
             now = time.time()
             for identifier, session in list(self.sessions.items()):
                 if now >= session.expires_at:
                     if session.status == 'wait':
                         self._cancel(session)
+                        self._transition(session, 'expired')
                     del self.sessions[identifier]
                 elif (session.account == account and session.status == 'wait'
                       and (account is not None or session.provider == provider)):
@@ -129,7 +138,13 @@ class Reauth:
                 raise ReauthError(502, 'The proxy returned an invalid sign-in session.')
             identifier = secrets.token_urlsafe(32)
             session = Session(owner, account, target.get('name', ''), target.get('id', target.get('name', '')),
-                              provider, state, url, now + 290, label=label)
+                              provider, state, url, now + 290,
+                              label=label or target.get('label') or provider.title() + ' account', source=source)
+            try:
+                self._record(session, 'started')
+            except OSError:
+                self._cancel(session)
+                raise
             self.sessions[identifier] = session
             return {**self._view(identifier, session), 'url': url}
 
@@ -141,21 +156,22 @@ class Reauth:
                 state = result.get('status')
                 if state == 'ok':
                     if result.get('saved') is not True or result.get('adopted') is not True:
-                        session.status = 'error'
+                        outcome = 'error'
                     elif session.name:
                         target = self.resolve(session.account)
-                        session.status = ('ok' if result.get('auth_id') == session.auth_id
+                        outcome = ('ok' if result.get('auth_id') == session.auth_id
                                           and target['name'] == session.name
                                           and not target.get('requires_sign_in') else 'error')
                     elif isinstance(result.get('auth_id'), str) and result['auth_id'] and self.adopt:
                         session.account = self.adopt(result['auth_id'], session.provider, session.label)
-                        session.status = 'ok'
+                        outcome = 'ok'
                     else:
-                        session.status = 'error'
+                        outcome = 'error'
+                    self._transition(session, outcome)
                     if session.status == 'ok':
                         self.changed()
                 elif state == 'error':
-                    session.status = 'error'
+                    self._transition(session, 'error')
             return self._view(identifier, session)
 
     def callback(self, identifier, owner, redirect):
@@ -165,6 +181,7 @@ class Reauth:
                 return self._view(identifier, session)
             redirect = callback_url(redirect, session.provider, session.state)
             self.proxy.manage('/oauth/callback', 'POST', {'provider': session.provider, 'redirect_url': redirect})
+            self._record(session, 'callback_received')
             session.callback_received = True
             return self._view(identifier, session)
 
@@ -174,5 +191,41 @@ class Reauth:
             if session.status == 'wait':
                 result = self._cancel(session)
                 if result is not None and result.get('cancelled') is True:
-                    session.status = 'cancelled'
+                    self._transition(session, 'cancelled')
             return self._view(identifier, session)
+
+    def _record(self, session, event):
+        if self.record:
+            self.record(session.attempt, event, session.account, session.provider, session.label,
+                        'reauth' if session.name else 'add', session.source, session.expires_at)
+
+    def _transition(self, session, status):
+        if session.status == status:
+            return
+        self._record(session, {'ok': 'completed', 'error': 'failed'}.get(status, status))
+        session.status = status
+
+    def attach(self, identifier, owner):
+        with self.lock:
+            session = self._session(identifier, owner)
+            if session.status != 'wait':
+                raise ReauthError(409, 'This sign-in has finished. Start a new sign-in.')
+            session.source = 'native'
+            self._record(session, 'native_opened')
+            session.native_attached = True
+            return {**self._view(identifier, session), 'url': session.url}
+
+    def watch(self):
+        while True:
+            with self.lock:
+                for identifier, session in list(self.sessions.items()):
+                    if session.status != 'wait' and session.expires_at + 60 < time.time():
+                        del self.sessions[identifier]
+                pending = [(identifier, session.owner) for identifier, session in self.sessions.items()
+                           if session.status == 'wait']
+            for identifier, owner in pending:
+                try:
+                    self.status(identifier, owner)
+                except (OSError, ValueError, KeyError, ReauthError) as error:
+                    print(f'Sign-in observation unavailable: {type(error).__name__}', file=sys.stderr, flush=True)
+            time.sleep(2)

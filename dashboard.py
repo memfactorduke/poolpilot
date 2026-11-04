@@ -19,6 +19,7 @@ from urllib.error import HTTPError
 import traces
 from reauth import Reauth, ReauthError
 from model_policy import ModelPolicy, excluded
+from auth_history import AuthHistory
 
 WEB = Path(__file__).resolve().parent / "web"
 MANAGEMENT = "/v8/management"
@@ -162,7 +163,8 @@ class Dashboard:
         if self.labels_file.exists():
             self.labels = {**json.loads(self.labels_file.read_text()), **self.labels}
         self.policy = ModelPolicy(self.proxy, self.state)
-        self.reauth = Reauth(self.proxy, self.resolve_account, self.refresh.set, self.adopt_account)
+        self.auth_history = AuthHistory(self.state)
+        self.reauth = Reauth(self.proxy, self.resolve_account, self.refresh.set, self.adopt_account, self.auth_history.record)
 
     def adopt_account(self, auth_id, provider, label):
         records = self.proxy.manage('/credentials')['files']
@@ -185,13 +187,14 @@ class Dashboard:
     def resolve_account(self, identifier):
         for record in self.proxy.manage('/credentials')['files']:
             if record.get('name') and account_id(record) == identifier:
-                return record
+                return {**record, 'label': self.labels.get(record['name'], {}).get('label', 'Account')}
         raise ReauthError(404, 'Account not found.')
 
     def start(self):
         Thread(target=self.collect, daemon=True, name="proxy-inventory").start()
         Thread(target=self.ingest, daemon=True, name="trace-ingest").start()
         Thread(target=self.refresh_catalog, daemon=True, name="catalog-refresh").start()
+        Thread(target=self.reauth.watch, daemon=True, name="sign-in-observer").start()
 
     def collect(self):
         quota_cache = {}
@@ -233,7 +236,12 @@ class Dashboard:
                                  "reserve": priority < 0, "priority": priority,
                                  "status": "Sign-in required" if file.get("requires_sign_in") else file.get("status", "unknown"),
                                  "ultrafast": bool(seat.get("ultrafast")), "models": [item["id"] for item in record_models],
-                                 "quota": old[1]})
+                                 "quota": old[1],
+                                 'requires_sign_in': bool(file.get('requires_sign_in')),
+                                 'access_token_expires_at': file.get('access_token_expires_at'),
+                                 'last_refresh': file.get('last_refresh'),
+                                 'sign_in_required_at': (file.get('renewal_event') or {}).get('occurred_at')})
+                self.auth_history.observe(rows)
                 with self.lock:
                     self.snapshot = {"accounts": rows, "models": models, "proxy_ok": True, "updated_at": int(time.time())}
                 if quota_jobs:
@@ -285,10 +293,13 @@ class Dashboard:
         with self.lock:
             snapshot = json.loads(json.dumps(self.snapshot))
         rules, revision = self.policy.read()
+        summaries, started = self.auth_history.summary()
+        for account in snapshot['accounts']:
+            account['auth'] = summaries.get(account['id'], {})
         for provider, catalog in snapshot['models'].items():
             for model in catalog:
                 model['enabled'] = not excluded(model.get('slug') or model.get('id'), rules.get(provider, []))
-        return {**snapshot, 'model_revision': revision, "trace_storage_ok": self.ingest_ok, "last_trace_import": self.last_import,
+        return {**snapshot, 'auth_tracking_started_at': started, 'model_revision': revision, "trace_storage_ok": self.ingest_ok, "last_trace_import": self.last_import,
                 'hub_name': self.config.get('name', 'PoolPilot'),
                 "deferred_oversize_traces": self.deferred_oversize_traces,
                 "last_catalog_refresh": self.last_catalog_refresh,
@@ -335,7 +346,7 @@ class Dashboard:
         before = query.get("before", [""])[0]
         if before and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,110}", before):
             raise ValueError("invalid cursor")
-        return self.db.rows("""
+        rows = self.db.rows("""
             SELECT trace_id, started_at, method, path, status, model, provider,
                    requested_tier, effective_tier, response_tier, account,
                    downstream_transport, upstream_transport, size_bytes
@@ -348,6 +359,9 @@ class Dashboard:
                                              WHERE trace_id = {before:String} LIMIT 1))
             ORDER BY started_at DESC, trace_id DESC LIMIT 50""",
             {"model": model, "provider": provider, "tier": tier, "before": before})
+        for row in rows:
+            row['account_label'] = self.labels.get(row['account'], {}).get('label', row['account'])
+        return rows
 
     def trace(self, identifier):
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,110}", identifier):
@@ -420,6 +434,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, (WEB / name).read_bytes(), content_type + "; charset=utf-8")
             elif path.path == "/api/status":
                 self.respond(200, self.app.status())
+            elif path.path == '/api/auth/history':
+                query = parse_qs(path.query)
+                account = query.get('account', [''])[0]
+                before = query.get('before', ['0'])[0]
+                if (account and not re.fullmatch(r'[0-9a-f]{24}', account)) or not re.fullmatch(r'\d{1,18}', before):
+                    raise ValueError('Invalid history filter')
+                self.respond(200, self.app.auth_history.events(account, int(before)))
             elif path.path == "/api/stats":
                 self.respond(200, self.app.stats())
             elif re.fullmatch(r'/api/reauth/[A-Za-z0-9_-]{43}', path.path):
@@ -468,16 +489,20 @@ class Handler(BaseHTTPRequestHandler):
                 return
             owner = self.headers.get('Tailscale-User-Login', '').casefold()
             if self.path == '/api/accounts/add':
-                self.respond(200, self.app.reauth.create(body.get('provider'), body.get('label'), owner))
+                self.respond(200, self.app.reauth.create(body.get('provider'), body.get('label'), owner, body.get('source', 'web')))
                 return
             match = re.fullmatch(r'/api/accounts/([0-9a-f]{24})/reauth', self.path)
             if match:
-                self.respond(200, self.app.reauth.start(match[1], owner))
+                self.respond(200, self.app.reauth.start(match[1], owner, source=body.get('source', 'web')))
                 return
-            match = re.fullmatch(r'/api/reauth/([A-Za-z0-9_-]{43})/(callback|cancel)', self.path)
+            match = re.fullmatch(r'/api/reauth/([A-Za-z0-9_-]{43})/(callback|cancel|attach)', self.path)
             if match:
-                result = (self.app.reauth.callback(match[1], owner, body.get('redirect_url'))
-                          if match[2] == 'callback' else self.app.reauth.cancel(match[1], owner))
+                if match[2] == 'callback':
+                    result = self.app.reauth.callback(match[1], owner, body.get('redirect_url'))
+                elif match[2] == 'attach':
+                    result = self.app.reauth.attach(match[1], owner)
+                else:
+                    result = self.app.reauth.cancel(match[1], owner)
                 self.respond(200, result)
                 return
             self.respond(404, {"error": "Not found."})

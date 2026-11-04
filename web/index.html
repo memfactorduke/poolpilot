@@ -15,6 +15,7 @@
     <nav aria-label="Dashboard">
       <button data-page="pool" aria-current="page">Pool</button>
       <button data-page="models">Models</button>
+      <button data-page="signins">Sign-ins</button>
       <button data-page="traces">Traces</button>
     </nav>
     <span class="badge" id="health"><span class="dot"></span> Connecting</span>
@@ -42,6 +43,20 @@
       <div class="filters"><label>Search <input id="model-filter" type="search" placeholder="Model or account"></label></div>
       <div class="table-wrap"><table><thead><tr><th>Enabled</th><th>Model</th><th>Provider</th><th>Available on</th><th>Speed</th></tr></thead><tbody id="model-rows"></tbody></table></div>
     </section>
+    <section id="signins" aria-label="Sign-in history" hidden>
+      <div class="metrics auth-metrics">
+        <article><span>Reauthentications · 30 days</span><strong id="reauth-count">—</strong></article>
+        <article><span>Need sign-in now</span><strong id="signin-needed-count">—</strong></article>
+      </div>
+      <p class="subtitle" id="auth-tracking"></p>
+      <div class="section-title"><h2>Account activity</h2></div>
+      <div class="filters">
+        <label>Account <select id="history-account"><option value="">All accounts</option></select></label>
+        <button class="button" id="history-refresh">Refresh history</button>
+      </div>
+      <div class="table-wrap"><table><thead><tr><th>When</th><th>Account</th><th>Event</th><th>Source</th></tr></thead><tbody id="history-rows"></tbody></table></div>
+      <button class="button load" id="history-more" hidden>Load earlier activity</button>
+    </section>
     <section id="traces" aria-label="Traces" hidden>
       <div class="section-title"><h2>Recent requests</h2><p>Full request and response records are stored on the Mini.</p></div>
       <div class="filters">
@@ -62,21 +77,29 @@
   <dialog id="add" aria-labelledby="add-title">
     <header><h2 id="add-title">Add account</h2><button class="button" id="close-add">Close</button></header>
     <form id="add-form" class="account-form">
-      <label>Provider <select id="add-provider"><option value="codex">Codex / ChatGPT</option><option value="claude">Claude</option></select></label>
-      <label>Account name <input id="add-label" required maxlength="80" placeholder="A name you recognize" autocomplete="off"></label>
+      <label for="add-provider">Provider</label><select id="add-provider"><option value="codex">Codex / ChatGPT</option><option value="claude">Claude</option></select>
+      <label for="add-label">Account name</label><input id="add-label" required maxlength="80" placeholder="A name you recognize" autocomplete="off">
       <p>Sign in on this computer. The proxy host saves the account and shares it with your connected devices. Signing in to an existing account preserves its name and settings.</p>
       <button class="button" type="submit">Continue to sign-in</button>
     </form>
   </dialog>
-  <dialog id="signin" aria-labelledby="signin-title">
-    <header><h2 id="signin-title">Reauthenticate account</h2><button class="button" id="close-signin">Close</button></header>
-    <p id="signin-state" role="status"></p>
-    <p><a class="button" id="signin-native">Open PoolPilot</a> <button class="button" id="signin-browser">Sign in in browser</button></p>
-    <div id="signin-manual" hidden>
-      <p><a class="button" id="signin-link" target="_blank" rel="noreferrer">Open provider sign-in</a></p>
-      <label>Final callback URL <input id="signin-callback" type="password" autocomplete="off" spellcheck="false" style="width:100%"></label>
-      <p><button class="button" id="signin-submit">Complete sign-in</button></p>
+  <dialog id="signin" aria-labelledby="signin-title" aria-describedby="signin-state">
+    <header><div><p class="eyebrow">ACCOUNT SIGN-IN</p><h2 id="signin-title">Reconnect account</h2></div></header>
+    <ol class="signin-steps" aria-label="Sign-in progress">
+      <li id="signin-step-open"><span aria-hidden="true">1</span>Open sign-in</li><li id="signin-step-provider"><span aria-hidden="true">2</span>Sign in</li><li id="signin-step-verify"><span aria-hidden="true">3</span>Ready on the hub</li>
+    </ol>
+    <p id="signin-state" role="status" aria-live="polite"></p>
+    <div class="signin-launch">
+      <a class="button primary" id="signin-native" hidden>Continue in PoolPilot ↗</a>
+      <button class="button quiet" id="signin-browser" hidden>Use browser without helper</button>
     </div>
+    <div id="signin-manual" hidden>
+      <p><a class="button" id="signin-link" target="_blank" rel="noreferrer">Open provider sign-in ↗</a></p>
+      <label for="signin-callback">Final localhost callback URL</label>
+      <input id="signin-callback" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the final URL from your browser">
+      <button class="button" id="signin-submit">Complete sign-in</button>
+    </div>
+    <footer class="signin-footer"><small id="signin-expiry"></small><div><button class="button" id="signin-retry" hidden>Try again</button><button class="button quiet" id="signin-close">Cancel sign-in</button></div></footer>
   </dialog>
 </body>
 </html>

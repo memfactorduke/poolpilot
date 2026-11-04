@@ -95,17 +95,28 @@ class ReauthTest(unittest.TestCase):
                 self.broker.create(provider, label, 'owner')
 
     def test_native_callback_reaches_original_host(self):
+        for mode in ['menu', 'add', 'attached']:
+            with self.subTest(mode=mode):
+                self.native_callback(mode)
+
+    def native_callback(self, mode):
         import socket
         with socket.socket() as socket_:
             socket_.bind(('127.0.0.1', 0))
             port = socket_.getsockname()[1]
         complete = threading.Event()
+        callback_complete = threading.Event()
         callbacks = []
+        failures = []
         results = []
+        progress = []
+        calls = []
         session = {'id': 'session', 'url': 'https://auth.openai.com/oauth/authorize?state=native-state',
-                   'expires_at': time.time() + 10}
+                   'expires_at': time.time() + 10, 'provider': 'codex', 'action': 'add' if mode == 'add' else 'reauth',
+                   'label': 'Test account'}
         def request(path, body=None):
-            if path.endswith('/reauth'):
+            calls.append((path, body))
+            if path.endswith('/reauth') or path == 'api/accounts/add' or path.endswith('/attach'):
                 return session
             if path.endswith('/callback'):
                 callbacks.append(body['redirect_url'])
@@ -113,22 +124,39 @@ class ReauthTest(unittest.TestCase):
             return {'status': 'ok' if callbacks else 'wait'}
         def browser(_):
             def callback():
-                with self.assertRaises(HTTPError) as rejected:
-                    urlopen(f'http://localhost:{port}/auth/callback?state=wrong&code=x', timeout=3)
-                rejected.exception.close()
-                with urlopen(f'http://localhost:{port}/auth/callback?state=native-state&code=x', timeout=3) as response:
-                    self.assertEqual(response.status, 200)
+                try:
+                    for query in ['state=wrong&code=x', 'state=native-state', 'state=native-state&code=x&error=no']:
+                        with self.assertRaises(HTTPError) as rejected:
+                            urlopen(f'http://localhost:{port}/auth/callback?' + query, timeout=3)
+                        rejected.exception.close()
+                    with urlopen(f'http://localhost:{port}/auth/callback?state=native-state&code=x', timeout=3) as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertIn(b'Sign-in received', response.read())
+                except Exception as error:
+                    failures.append(error)
+                finally:
+                    callback_complete.set()
             threading.Thread(target=callback, daemon=True).start()
         def finish(message):
             results.append(message)
             complete.set()
+        account = {'provider': 'codex', 'label': 'Test account'}
+        if mode != 'add':
+            account['id'] = 'a' * 24
         with patch('signin.CALLBACKS', {'codex': (port, '/auth/callback')}):
-            native = NativeSignIn(request, browser, finish)
-            native.start({'id': 'a' * 24, 'provider': 'codex', 'label': 'Test account'})
+            native = NativeSignIn(request, browser, finish, progress.append)
+            native.start(account, 'shared-session' if mode == 'attached' else None)
+            self.assertTrue(callback_complete.wait(8))
             self.assertTrue(complete.wait(8))
+        self.assertEqual(failures, [])
         self.assertEqual(len(callbacks), 1)
-        self.assertIn('reauthenticated on the proxy host', results[0])
+        self.assertIn('added on the proxy host' if mode == 'add' else 'reauthenticated on the proxy host', results[0])
         self.assertIsNone(native.active)
+        self.assertEqual(len(progress), 2)
+        expected = ('api/reauth/shared-session/attach' if mode == 'attached' else
+                    'api/accounts/add' if mode == 'add' else 'api/accounts/' + 'a' * 24 + '/reauth')
+        self.assertEqual(calls[0][0], expected)
+        self.assertEqual(sum(path == expected for path, _ in calls), 1)
 
 
 if __name__ == '__main__':

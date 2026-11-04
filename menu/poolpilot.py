@@ -5,6 +5,7 @@ import datetime as dt
 import fcntl
 import importlib.util
 import json
+import re
 import os
 from pathlib import Path
 import sys
@@ -235,7 +236,8 @@ class PoolController(mb.Controller):
         self.source = mb.DataSource(STATE / 'codex-status.json', STATE / 'codex-history.jsonl')
         self.sources['codex'] = self.source
         self.signin = NativeSignIn(request, self.open_signin_url,
-                                   lambda message: mb.AppHelper.callAfter(self.finished, message))
+                                   lambda message: mb.AppHelper.callAfter(self.signin_finished, message),
+                                   lambda message: mb.AppHelper.callAfter(self.say, message))
         return self
 
     def application_openURLs_(self, app, urls):
@@ -244,7 +246,16 @@ class PoolController(mb.Controller):
             query = parse_qs(parsed.query)
             if parsed.scheme != 'poolpilot' or parsed.netloc not in {'reauth', 'add'} or query.get('hub') != [BASE]:
                 continue
-            if parsed.netloc == 'add':
+            session_id = query.get('session', [''])[0]
+            if session_id:
+                provider = query.get('provider', [''])[0]
+                if re.fullmatch(r'[A-Za-z0-9_-]{43}', session_id) and provider in {'codex', 'claude'}:
+                    account = {'provider': provider, 'label': query.get('label', ['Account'])[0]}
+                    if parsed.netloc == 'reauth':
+                        account['id'] = query.get('account', [''])[0]
+                    self.dismiss()
+                    self.signin.start(account, session_id)
+            elif parsed.netloc == 'add':
                 provider = query.get('provider', [''])[0]
                 label = query.get('label', [''])[0].strip()
                 if provider in {'codex', 'claude'} and 1 <= len(label) <= 80:
@@ -306,6 +317,13 @@ class PoolController(mb.Controller):
     def finished(self, message):
         self.say(message)
         self.refresh(force=True)
+
+    @mb.objc.python_method
+    def signin_finished(self, message):
+        self.finished(message)
+        if message != 'Sign-in cancelled.':
+            mb.activate_app()
+            self.show_popover(self.tab)
 
     @mb.objc.python_method
     def seat_menu(self, seat):

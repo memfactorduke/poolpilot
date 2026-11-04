@@ -1,54 +1,87 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const source = fs.readFileSync(process.argv[2], "utf8").split("function openSignIn(account)")[1];
+const source = fs.readFileSync(process.argv[2], "utf8").split("function queueSignIn(operation)")[1];
 assert.ok(source);
 const elements = new Map();
 const element = (id) => {
   if (!elements.has(id)) elements.set(id, {
-    handlers: {},
+    handlers: {}, dataset: {}, open: false, value: "", textContent: "",
     addEventListener(event, handler) { this.handlers[event] = handler; },
     removeAttribute(key) { delete this[key]; },
+    setAttribute(key, value) { this[key] = value; },
+    showModal() { this.open = true; },
+    querySelector() { this.stepNumber ??= {}; return this.stepNumber; },
   });
   return elements.get(id);
 };
 const calls = [];
 const requests = [];
 const context = vm.createContext({
-  element, URLSearchParams, notice: () => {}, refresh: () => {},
+  element, URLSearchParams, Date, Promise, location: {origin:"https://hub.invalid"},
+  notice: () => {}, refresh: () => {},
   setInterval: () => 1, clearInterval: () => {},
   request: (route) => {
     calls.push(route);
     return new Promise((resolve) => requests.push(resolve));
   },
 });
-vm.runInContext("let signInSession = null; let signInPoll; function openSignIn(account)" + source, context);
+vm.runInContext(`let signInSession = null; let signInPoll; let signInGeneration = 0;
+  let signInQueue = Promise.resolve(); let signInAccount = null;
+  let historyGeneration=0; let historyCursor=0; let historyQuery=""; let historyAccountsKey="";
+  let historyPaged=false; function queueSignIn(operation)` + source, context);
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const session = id => ({id, provider:"codex", label:"Work", expires_at:Date.now()/1000+290,
+  url:"https://example.invalid/signin"});
+async function close() {
+  element("signin").open = false;
+  return element("signin").handlers.close();
+}
 (async () => {
-  const starting = context.startBrowserSignIn({id: "old"});
-  assert.equal(element("close-signin").disabled, true);
-  let blocked = false;
-  element("signin").handlers.cancel({preventDefault() { blocked = true; }});
-  assert.equal(blocked, true);
-  requests.shift()({id: "old", url: "https://example.invalid/"});
+  // Closing during preparation cancels that operation before a same-account retry starts.
+  const starting = context.openSignIn({id:"account", label:"Work"});
+  await settle();
+  assert.equal(element("signin").dataset.stage, "preparing");
+  const resolveStart = requests.shift();
+  await close();
+  const reopening = context.openSignIn({id:"account", label:"Work"});
+  resolveStart(session("old"));
+  await settle();
+  assert.equal(calls.at(-1), "/api/reauth/old/cancel");
+  requests.shift()({status:"cancelled"});
   await starting;
-  assert.equal(element("close-signin").disabled, false);
+  await settle();
+  assert.equal(calls.at(-1), "/api/accounts/account/reauth");
+  requests.shift()(session("new"));
+  await reopening;
+  assert.ok(element("signin-native").href.includes("session=new"));
 
+  // Completion polling stays attached to the exact browser/native session.
   const oldPoll = context.pollSignIn();
   const resolveOldPoll = requests.shift();
-  const closing = element("signin").handlers.close();
-  assert.equal(calls.at(-1), "/api/reauth/old/cancel");
+  const closing = close();
+  await settle();
+  assert.equal(calls.at(-1), "/api/reauth/new/cancel");
   assert.equal(element("signin-link").href, undefined);
-  requests.shift()({status: "cancelled"});
+  const reopenAgain = context.openSignIn({id:"account", label:"Work"});
+  requests.shift()({status:"cancelled"});
   await closing;
-
-  const reopen = context.startBrowserSignIn({id: "new"});
-  requests.shift()({id: "new", url: "https://example.invalid/"});
-  await reopen;
-  resolveOldPoll({status: "ok"});
+  await settle();
+  requests.shift()(session("latest"));
+  await reopenAgain;
+  resolveOldPoll({status:"ok"});
   await oldPoll;
-  assert.equal(vm.runInContext("signInSession.id", context), "new");
-  assert.equal(element("signin-manual").hidden, false);
-  console.log("Browser JS passed pending-start dismissal guard, cancel cleanup, and stale poll isolation");
+  assert.equal(vm.runInContext("signInSession.id", context), "latest");
+  const poll = context.pollSignIn();
+  requests.shift()({status:"wait",native_attached:true});
+  await poll;
+  assert.equal(element("signin").dataset.stage, "waiting");
+  const finish = context.pollSignIn();
+  requests.shift()({status:"ok",label:"Work"});
+  await finish;
+  assert.equal(element("signin").dataset.stage, "complete");
+  assert.equal(vm.runInContext("signInSession", context), null);
+  console.log("Browser sign-in passed preparation cancellation, serialized retries, stale poll isolation, shared native progress, and completion");
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

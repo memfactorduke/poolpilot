@@ -15,14 +15,15 @@ class CallbackServer(HTTPServer):
 
 
 class NativeSignIn:
-    def __init__(self, request, open_url, finished):
+    def __init__(self, request, open_url, finished, progress=None):
         self.request = request
         self.open_url = open_url
         self.finished = finished
+        self.progress = progress or (lambda message: None)
         self.lock = Lock()
         self.active = None
 
-    def start(self, account):
+    def start(self, account, session_id=None):
         if account['provider'] not in CALLBACKS:
             self.finished('Browser reauthentication is unavailable for this provider.')
             return
@@ -32,19 +33,20 @@ class NativeSignIn:
                 return
             cancel = Event()
             self.active = (account.get('id') or account['provider'], cancel)
-        Thread(target=self._run, args=(account, cancel), daemon=True).start()
+        Thread(target=self._run, args=(account, cancel, session_id), daemon=True).start()
 
     def cancel(self):
         with self.lock:
             if self.active is not None:
                 self.active[1].set()
 
-    def _run(self, account, cancel):
+    def _run(self, account, cancel, session_id):
         session = None
         server = None
         result = 'Sign-in cancelled.'
         completed = False
         request = self.request
+        progress = self.progress
         port, path = CALLBACKS[account['provider']]
 
         class Callback(BaseHTTPRequestHandler):
@@ -58,7 +60,8 @@ class NativeSignIn:
                 allowed = (self.client_address[0] == '127.0.0.1' and parsed.path == path
                            and self.headers.get('Host') in {f'localhost:{port}', f'127.0.0.1:{port}'}
                            and len(self.path) < 12000 and query.get('state') == expected
-                           and all(len(value) == 1 for value in query.values()))
+                           and all(len(value) == 1 for value in query.values())
+                           and bool(query.get('code', [''])[0]) != bool(query.get('error', [''])[0]))
                 if not allowed:
                     self.send_error(400, 'This callback does not match the current sign-in.')
                     return
@@ -66,7 +69,13 @@ class NativeSignIn:
                     request(f"api/reauth/{session['id']}/callback", {
                         'redirect_url': f'http://localhost:{port}' + self.path,
                     })
-                    body = b'<html><body><h2>Sign-in received</h2><p>Return to PoolPilot to check completion.</p></body></html>'
+                    progress('Finishing sign-in on the proxy host…')
+                    body = ("<!doctype html><html><meta name='viewport' content='width=device-width'>"
+                            "<meta name='color-scheme' content='light dark'><title>PoolPilot sign-in</title>"
+                            "<style>body{font:17px/1.5 system-ui;margin:15vh auto;padding:24px;max-width:440px}"
+                            "h1{font-size:28px;letter-spacing:-.04em}p{opacity:.75}</style>"
+                            "<h1>Sign-in received</h1><p>PoolPilot is verifying your account and will show the result. "
+                            "You can close this tab.</p></html>").encode()
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/html; charset=utf-8')
                     self.send_header('Content-Length', str(len(body)))
@@ -80,8 +89,15 @@ class NativeSignIn:
         try:
             server = CallbackServer(('127.0.0.1', port), Callback)
             server.timeout = 0.5
-            session = (request(f"api/accounts/{account['id']}/reauth", {}) if account.get('id') else
-                       request('api/accounts/add', {'provider': account['provider'], 'label': account['label']}))
+            if session_id:
+                session = request(f'api/reauth/{session_id}/attach', {})
+                if session.get('provider') != account['provider'] or session.get('action') not in {'add', 'reauth'}:
+                    raise ValueError('Sign-in provider mismatch')
+                account = {**account, 'label': session['label']}
+            else:
+                session = (request(f"api/accounts/{account['id']}/reauth", {'source': 'menu'}) if account.get('id') else
+                           request('api/accounts/add', {'provider': account['provider'], 'label': account['label'], 'source': 'menu'}))
+            self.progress('Finish sign-in in your browser…')
             self.open_url(session['url'])
             next_poll = 0
             while not cancel.is_set() and time.time() < session['expires_at']:
@@ -96,8 +112,8 @@ class NativeSignIn:
                     completed = True
                     return
                 if status != 'wait':
-                    result = ('Sign-in expired. Try again.' if status == 'expired' else
-                              'Sign-in failed. Use the original account and workspace, then try again.')
+                    result = {'expired': 'Sign-in expired. Try again.', 'cancelled': 'Sign-in cancelled.'}.get(
+                        status, 'Sign-in failed. Use the original account and workspace, then try again.')
                     return
             if not cancel.is_set():
                 result = 'Sign-in expired. Try again.'
