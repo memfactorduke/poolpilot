@@ -85,6 +85,22 @@ class AuthHistoryTest(unittest.TestCase):
         self.assertTrue(all(event['id'] < latest for event in restarted.events(before=latest)))
         self.assertEqual(restarted.events('b' * 24), [])
 
+    def test_expiry_and_failed_signin_are_recorded_once(self):
+        from unittest.mock import patch
+        proxy = FakeProxy()
+        broker = Reauth(proxy, lambda _: {'name': 'existing.json', 'provider': 'codex'},
+                        lambda: None, record=self.history.record)
+        session = broker.start(self.account['id'], 'owner')
+        with patch('reauth.time.time', return_value=session['expires_at'] + 1):
+            self.assertEqual(broker.status(session['id'], 'owner')['status'], 'expired')
+            self.assertEqual(broker.status(session['id'], 'owner')['status'], 'expired')
+        self.assertEqual(sum(event['event'] == 'expired' for event in self.history.events()), 1)
+        another = broker.start(self.account['id'], 'owner')
+        proxy.result = 'error'
+        broker.status(another['id'], 'owner')
+        broker.status(another['id'], 'owner')
+        self.assertEqual(sum(event['event'] == 'failed' for event in self.history.events()), 1)
+
     def test_failed_observation_rolls_back(self):
         with self.assertRaises(KeyError):
             self.history.observe([self.account, {'provider': 'codex'}], now=1000)
