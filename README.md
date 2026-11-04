@@ -47,7 +47,8 @@ Session affinity binds a provider, session identity, and model to an account. Th
 ## Verification
 
 ```sh
-python3 -m unittest test_model_policy.py test_reauth.py test_traces.py
+python3 -m unittest discover
+node test_browser_reauth.cjs web/app.js
 ./scheduler/build.sh
 python3 scheduler/test_scheduler.py
 ```
