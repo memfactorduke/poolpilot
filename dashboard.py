@@ -30,6 +30,10 @@ ULTRAFAST_PLANS = {"promax"}
 ULTRAFAST_TIER = {"id": "ultrafast", "name": "Ultrafast",
                   "description": "The fastest available responses for latency-sensitive work"}
 NATIVE_CATALOG_SECONDS = 1800
+CLAUDE_PLAN_SECONDS = 6 * 3600
+# Relative account sizes within one provider; the menu weights the pool percentage by them.
+PLAN_WEIGHTS = {'plus': 1, 'team': 1, 'prolite': 5, 'self_serve_business_prolite': 5, 'promax': 25}
+CLAUDE_WEIGHTS = {'pro': 1, 'max_5x': 5, 'max_20x': 20}
 CAPABILITY_ORDER = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
 
 
@@ -145,6 +149,20 @@ class Proxy:
                 for model in json.loads(response["body"]).get("models", [])
                 if isinstance(model, dict) and isinstance(model.get("slug"), str)}
 
+    def claude_profile(self, auth_index):
+        """Read one Claude account's organization from the profile Claude Code itself uses."""
+        response = self.manage("/requests/api-call", "POST", {
+            "auth_index": auth_index, "method": "GET", "url": "https://api.anthropic.com/api/oauth/profile",
+            "header": {"Authorization": "Bearer $TOKEN$", "Accept": "application/json",
+                       "Content-Type": "application/json"},
+        }, timeout=16)
+        if response.get("status_code") != 200:
+            raise ValueError("Claude profile unavailable")
+        organization = json.loads(response["body"]).get("organization")
+        if not isinstance(organization, dict):
+            raise ValueError("Claude profile has no organization")
+        return organization
+
     def quota(self, provider, auth_index, account_id):
         headers = {"Authorization": "Bearer $TOKEN$", "Accept": "application/json"}
         if provider == "codex":
@@ -179,6 +197,16 @@ class Proxy:
         return {name: {"used": window.get("used_percent", window.get("utilization")),
                        "reset": window.get("reset_at", window.get("resets_at"))}
                 for name, window in fields if isinstance(window, dict)}
+
+
+def claude_plan(organization):
+    """Name a Claude plan the way Claude Code does: organization type, then the Max usage tier."""
+    kind = {"claude_pro": "pro", "claude_max": "max", "claude_team": "team",
+            "claude_enterprise": "enterprise"}.get(organization.get("organization_type"), "")
+    if kind == "max":
+        kind = {"default_claude_max_5x": "max_5x", "default_claude_max_20x": "max_20x"}.get(
+            organization.get("rate_limit_tier"), "max")
+    return kind
 
 
 def account_id(row):
@@ -292,6 +320,31 @@ class Dashboard:
                     cache[identifier] = (now if tiers is not None else now - NATIVE_CATALOG_SECONDS + 120,
                                          previous if tiers is None else tiers)
 
+    def probe_claude_plans(self, files, cache, now):
+        """Refresh each signed-in Claude account's plan, which sets its share of the pool."""
+        jobs = []
+        for file in files:
+            if not file.get("name") or (file.get("provider") or file.get("type")) != "claude":
+                continue
+            identifier = account_id(file)
+            if (file.get("auth_index") and not file.get("disabled") and not file.get("requires_sign_in")
+                    and now - cache.get(identifier, (float("-inf"), ""))[0] >= CLAUDE_PLAN_SECONDS):
+                jobs.append((identifier, file["auth_index"]))
+
+        def fetch(job):
+            identifier, auth_index = job
+            try:
+                return identifier, claude_plan(self.proxy.claude_profile(auth_index))
+            except Exception:  # A failed probe keeps the earlier plan.
+                return identifier, None
+
+        if jobs:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                for identifier, plan in pool.map(fetch, jobs):
+                    previous = cache.get(identifier, (float("-inf"), ""))[1]
+                    cache[identifier] = (now if plan is not None else now - CLAUDE_PLAN_SECONDS + 600,
+                                         previous if plan is None else plan)
+
     def publish_tier_policy(self, auth_ids):
         """Write the scheduler's Ultrafast credential list when the hub config names the policy file."""
         path = self.config.get("tier_policy_path")
@@ -318,6 +371,7 @@ class Dashboard:
     def collect(self):
         quota_cache = {}
         native_cache = {}
+        plan_cache = {}
         while True:
             try:
                 self.policy.initialize()
@@ -331,27 +385,34 @@ class Dashboard:
                 ultrafast_ids = []
                 now = time.monotonic()
                 self.probe_native_catalogs(files, native_cache, now)
+                self.probe_claude_plans(files, plan_cache, now)
                 for index, file in enumerate(files, 1):
                     if not file.get("name"):
                         continue
                     seat = self.labels.get(file["name"], {})
                     provider = file.get("provider") or file.get("type") or "unknown"
                     enabled = not bool(file.get("disabled"))
-                    available = enabled and not bool(file.get("unavailable")) and not bool(file.get("requires_sign_in"))
+                    requires_sign_in = bool(file.get("requires_sign_in"))
+                    available = enabled and not bool(file.get("unavailable")) and not requires_sign_in
+                    # The proxy marks a rate-limited or backing-off credential unavailable with status
+                    # "error"; only requires_sign_in means the account needs a new sign-in.
+                    cooling = enabled and not requires_sign_in and bool(file.get("unavailable"))
                     record_models = self.proxy.manage("/credentials/models?" + urlencode({"name": file["name"]})).get("models", [])
                     identifier = account_id(file)
                     old = quota_cache.get(identifier, (float("-inf"), {}))
+                    # Cooling accounts keep refreshing usage so their reset time stays accurate.
                     if (provider in ("codex", "claude") and file.get("auth_index")
-                            and available and now - old[0] >= 300):
+                            and enabled and not requires_sign_in and now - old[0] >= 300):
                         claims = file.get("id_token") or {}
                         quota_jobs.append((identifier, provider, file["auth_index"],
                                            claims.get("chatgpt_account_id") or seat.get("account_id")))
                     priority = int(file.get("priority") or 0)
                     claims = file.get('id_token') or {}
-                    plan = seat.get('plan') or claims.get('chatgpt_plan_type') or file.get('plan_type') or ''
+                    detected = plan_cache.get(identifier, (0, ''))[1] if provider == 'claude' else ''
+                    plan = seat.get('plan') or claims.get('chatgpt_plan_type') or detected or file.get('plan_type') or ''
                     weight = seat.get('weight')
                     if weight is None:
-                        weight = {'plus': 1, 'team': 1, 'prolite': 5, 'self_serve_business_prolite': 5, 'promax': 25}.get(plan)
+                        weight = (CLAUDE_WEIGHTS if provider == 'claude' else PLAN_WEIGHTS).get(plan)
                     model_ids = [item["id"] for item in record_models]
                     ultra_models, ultra_source = ([], None)
                     if provider == "codex":
@@ -364,14 +425,16 @@ class Dashboard:
                                  'plan': plan, 'weight': weight, 'capacity_known': weight is not None,
                                  "provider": provider, "enabled": enabled, "available": available,
                                  "reserve": priority < 0, "priority": priority,
-                                 "status": "Sign-in required" if file.get("requires_sign_in") else file.get("status", "unknown"),
+                                 "status": ("Sign-in required" if requires_sign_in else "Cooling down" if cooling
+                                            else file.get("status", "unknown")),
+                                 "cooldown_until": file.get("next_retry_after") if cooling else None,
                                  "ultrafast": bool(ultra_models), "ultrafast_models": ultra_models,
                                  "ultrafast_source": ultra_source,
                                  "ultrafast_tiers": {slug: tier for slug, tiers in native_cache.get(identifier, (0, {}))[1].items()
                                                      for tier in tiers if tier.get('id') == 'ultrafast'},
                                  "models": model_ids,
                                  "quota": old[1],
-                                 'requires_sign_in': bool(file.get('requires_sign_in')),
+                                 'requires_sign_in': requires_sign_in,
                                  'access_token_expires_at': file.get('access_token_expires_at'),
                                  'last_refresh': file.get('last_refresh'),
                                  'sign_in_required_at': (file.get('renewal_event') or {}).get('occurred_at')})

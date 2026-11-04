@@ -54,7 +54,9 @@ Codex treats a provider bearer token as API-key authentication. For API-key prov
 
 The dashboard runs `python3 dashboard.py /absolute/private/path/dashboard.json` on loopback. Start from `config.example.json`, fill in private file paths and authorized Tailscale users, and keep the real configuration outside this checkout. Publish only the private dashboard and inference ports through Tailscale Serve. ClickHouse and the management API stay local. Dashboard-only updates can replace application files and restart the dashboard. This version also requires the rebuilt proxy for new Claude account sign-in outcome reporting. Restart inference after replacing that binary.
 
-The dashboard account metadata accepts `label`, `plan`, and `weight` per canonical credential filename. The native menu reads those values from the hub, so every client uses the same account roster and quota weights. Unknown capacity remains uncounted until configured.
+The dashboard account metadata accepts `label`, `plan`, and `weight` per canonical credential filename. The native menu reads those values from the hub, so every client uses the same account roster and quota weights. Without configured values, Codex plans come from the account's sign-in, and the hub reads each Claude account's plan every six hours from the same profile Claude Code uses: Pro counts 1×, Max 5× 5× and Max 20× 20×. The menu gives an account of still-unknown size the typical size of the others, so the pool percentage always shows.
+
+An account the proxy has rate-limited or put on backoff shows as cooling down, with the time it returns, and keeps refreshing its usage. Only an account whose sign-in ended asks for a re-login.
 
 ## Routing
 
