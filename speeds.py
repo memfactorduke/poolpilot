@@ -1,4 +1,5 @@
-"""Per-turn generation speed: tokens per second by model, the speed asked for, and the speed the provider served.
+"""Per-turn generation speed and token use: tokens per second by model and the speed asked for, plus each turn's
+input, cached input and output tokens.
 
 Each completed upstream turn becomes one `turn_speeds` row. WebSocket traces timestamp every event, so a turn gets
 its time to first output and its generation time (first output to completion). HTTP traces only record when the
@@ -15,7 +16,8 @@ import re
 SPEED_TABLE = "turn_speeds"
 SPEED_COLUMNS = (
     "trace_id", "turn", "started_at", "provider", "account", "model", "transport", "requested_speed",
-    "served_speed", "output_tokens", "reasoning_tokens", "ttft_ms", "generation_ms", "total_ms",
+    "served_speed", "output_tokens", "reasoning_tokens", "ttft_ms", "generation_ms", "total_ms", "input_tokens",
+    "cached_input_tokens",
 )
 _CREATE = f"""
 CREATE TABLE IF NOT EXISTS {SPEED_TABLE} (
@@ -33,7 +35,9 @@ CREATE TABLE IF NOT EXISTS {SPEED_TABLE} (
     reasoning_tokens UInt32,
     ttft_ms UInt32,
     generation_ms UInt32,
-    total_ms UInt32
+    total_ms UInt32,
+    input_tokens UInt32 DEFAULT 0,
+    cached_input_tokens UInt32 DEFAULT 0
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(started_at)
 ORDER BY (started_at, trace_id, turn)
@@ -53,8 +57,18 @@ _SPEEDS = {"": "standard", "default": "standard", "standard": "standard", "auto"
            "flex": "flex", "fast": "fast", "priority": "fast", "ultrafast": "ultrafast"}
 
 
+# Columns added after the table first shipped. Rows recorded before then read 0 until `backfill` rewrites them.
+_ADDED = (("input_tokens", "UInt32 DEFAULT 0"), ("cached_input_tokens", "UInt32 DEFAULT 0"))
+
+
 def init_schema(db):
     db.query(_CREATE)
+    present = {row["name"] for row in db.rows(
+        "SELECT name FROM system.columns WHERE database = currentDatabase() AND table = {table:String}",
+        {"table": SPEED_TABLE})}
+    for name, kind in _ADDED:
+        if name not in present:
+            db.query(f"ALTER TABLE {SPEED_TABLE} ADD COLUMN IF NOT EXISTS {name} {kind}")
 
 
 def speed_name(value, served=False):
@@ -98,8 +112,24 @@ def _sections(raw):
             for i, m in enumerate(markers)]
 
 
+def _int(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _input(usage):
+    """(input tokens, cached input tokens) from a usage object of either API. Anthropic reports cache reads and
+    writes apart from `input_tokens`; OpenAI includes cached tokens in `input_tokens`."""
+    if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage:
+        cached = _int(usage.get("cache_read_input_tokens"))
+        return _int(usage.get("input_tokens")) + cached + _int(usage.get("cache_creation_input_tokens")), cached
+    details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details") or {}
+    cached = _int(details.get("cached_tokens")) if isinstance(details, dict) else 0
+    return _int(usage.get("input_tokens", usage.get("prompt_tokens"))), cached
+
+
 def _usage(event):
-    """(output tokens, reasoning tokens, served speed, model) from a completion event of either API."""
+    """(output tokens, reasoning tokens, served speed, model, input tokens, cached input tokens) from a completion
+    event of either API."""
     nested = event.get("response") or event.get("message")
     response = nested if isinstance(nested, dict) else event
     usage = response.get("usage") if isinstance(response.get("usage"), dict) else event.get("usage")
@@ -109,8 +139,8 @@ def _usage(event):
     reasoning = details.get("reasoning_tokens", details.get("thinking_tokens", 0)) if isinstance(details, dict) else 0
     served = response.get("service_tier") or usage.get("speed") or usage.get("service_tier")
     model = response.get("model")
-    return (output if isinstance(output, int) else 0, reasoning if isinstance(reasoning, int) else 0,
-            speed_name(served, served=True), model if isinstance(model, str) else "")
+    return (_int(output), _int(reasoning), speed_name(served, served=True), model if isinstance(model, str) else "",
+            *_input(usage))
 
 
 def _attempts(raw):
@@ -162,10 +192,10 @@ def _websocket_turns(timeline):
         elif turn["first"] is None and _OUTPUT.match(kind):
             turn["first"] = stamp
         elif kind in _DONE:
-            output, reasoning, served, model = _usage(_json(line))
+            output, reasoning, served, model, used, cached = _usage(_json(line))
             if output and not turn.get("prewarm"):
                 turns.append({**turn, "done": stamp, "output": output, "reasoning": reasoning, "served": served,
-                              "model": turn["model"] or model})
+                              "model": turn["model"] or model, "input": used, "cached": cached})
             turn = None
         elif kind in _FAILED:
             turn = None
@@ -176,7 +206,7 @@ def _http_turn(raw, sections, modified_ns):
     """The single turn of an HTTP trace, timed from the upstream request to the trace file's last write."""
     body = next((_json(section) for label, section in sections if label == b"REQUEST BODY"), {})
     requested = speed_name(body.get("service_tier") or body.get("speed"))
-    output = reasoning = 0
+    output = reasoning = used = cached = 0
     served = upstream_model = ""
     for label, section in sections:
         if label != b"RESPONSE" and not label.startswith(b"API RESPONSE"):
@@ -187,9 +217,11 @@ def _http_turn(raw, sections, modified_ns):
                 line = line[5:].lstrip()
             if line.startswith(b"{") and b'"usage"' in line:
                 # Anthropic reports the speed when the message starts and the final token counts when it ends.
-                tokens, thought, speed, model = _usage(_json(line))
+                tokens, thought, speed, model, prompt, hit = _usage(_json(line))
                 if tokens:
                     output, reasoning = tokens, thought
+                if prompt:  # Anthropic counts input at message_start; later events may repeat it or report 0
+                    used, cached = prompt, hit
                 served, upstream_model = speed or served, model or upstream_model
     if not output or not modified_ns:
         return []
@@ -199,7 +231,7 @@ def _http_turn(raw, sections, modified_ns):
     done = datetime.fromtimestamp(modified_ns / 1e9, timezone.utc)
     model = body.get("model") if isinstance(body.get("model"), str) else ""
     return [{"asked": asked, "first": None, "done": done, "model": model or upstream_model, "requested": requested,
-             "output": output, "reasoning": reasoning, "served": served}]
+             "output": output, "reasoning": reasoning, "served": served, "input": used, "cached": cached}]
 
 
 def turn_rows(trace, raw, modified_ns):
@@ -221,7 +253,8 @@ def turn_rows(trace, raw, modified_ns):
             "transport": trace["downstream_transport"], "requested_speed": turn["requested"],
             "served_speed": turn["served"], "output_tokens": turn["output"], "reasoning_tokens": turn["reasoning"],
             "ttft_ms": _ms(turn["asked"], turn["first"]), "generation_ms": _ms(turn["first"], turn["done"]),
-            "total_ms": _ms(turn["asked"], turn["done"]),
+            "total_ms": _ms(turn["asked"], turn["done"]), "input_tokens": turn["input"],
+            "cached_input_tokens": turn["cached"],
         })
     return rows
 
@@ -235,26 +268,37 @@ _BACKFILL_BATCH_BYTES = 8 * 1024 * 1024  # trace bytes per read; ClickHouse is c
 
 
 def backfill(db, trace_row):
-    """Save turn speeds for WebSocket traces stored before they were measured. Returns the number of turns saved.
+    """Save turns for WebSocket traces stored before turns were recorded, and add input token counts to turns
+    recorded before those were. Returns the number of turns saved.
 
-    Only WebSocket traces have per-event times; an HTTP trace's finish time was its file's, which is gone."""
-    done = {row["trace_id"] for row in db.rows(f"SELECT DISTINCT trace_id FROM {SPEED_TABLE}")}
-    pending = [row for row in db.rows(
+    A new turn needs per-event times, so only WebSocket traces can be added. A recorded HTTP turn is rewritten with
+    the finish time it was first saved with (its trace file's, which is gone)."""
+    known = {row["trace_id"]: row for row in db.rows(
+        f"SELECT trace_id, max(input_tokens) AS input_tokens, "
+        f"max(toUnixTimestamp64Milli(started_at) + total_ms) AS done_ms FROM {SPEED_TABLE} FINAL GROUP BY trace_id")}
+    pending = [(row["trace_id"], int(row["size_bytes"]), 0) for row in db.rows(
         "SELECT trace_id, any(size_bytes) AS size_bytes FROM traces "
         "WHERE downstream_transport = 'websocket' AND status = 101 GROUP BY trace_id")
-        if row["trace_id"] not in done]
-    saved, batch, size = 0, [], 0
-    for index, row in enumerate(pending):
-        batch.append(row["trace_id"])
-        size += int(row["size_bytes"])
+        if row["trace_id"] not in known]
+    missing_input = {trace_id: int(row["done_ms"]) for trace_id, row in known.items() if not int(row["input_tokens"])}
+    if missing_input:
+        pending += [(row["trace_id"], int(row["size_bytes"]), missing_input[row["trace_id"]] * 1_000_000)
+                    for row in db.rows("SELECT trace_id, any(size_bytes) AS size_bytes FROM traces "
+                                       "WHERE status IN (101, 200) GROUP BY trace_id")
+                    if row["trace_id"] in missing_input]
+    saved, batch, size = 0, {}, 0
+    for index, (trace_id, bytes_, finished_ns) in enumerate(pending):
+        batch[trace_id] = finished_ns
+        size += bytes_
         if size >= _BACKFILL_BATCH_BYTES or index == len(pending) - 1:
             saved += _backfill_batch(db, trace_row, batch)
-            batch, size = [], 0
+            batch, size = {}, 0
     return saved
 
 
-def _backfill_batch(db, trace_row, ids):
-    params = {"ids": "[" + ",".join("'" + re.sub(r"[^0-9a-f]", "", trace_id) + "'" for trace_id in ids) + "]"}
+def _backfill_batch(db, trace_row, finished):
+    """`finished` maps trace IDs to the finish time (Unix ns) to time an HTTP turn with, or 0."""
+    params = {"ids": "[" + ",".join("'" + re.sub(r"[^0-9a-f]", "", trace_id) + "'" for trace_id in finished) + "]"}
     raw = db.query("SELECT trace_id, base64Encode(trace) FROM traces WHERE trace_id IN {ids:Array(String)} "
                    "LIMIT 1 BY trace_id SETTINGS max_threads = 1, max_block_size = 8, "
                    "output_format_parallel_formatting = 0 FORMAT TSV", params) or b""
@@ -264,6 +308,7 @@ def _backfill_batch(db, trace_row, ids):
         body = base64.b64decode(encoded) if encoded else b""
         trace = trace_row(body) if body else None
         if trace:
-            rows += turn_rows({**trace, "trace_id": trace_id.decode()}, body, 0)
+            trace_id = trace_id.decode()
+            rows += turn_rows({**trace, "trace_id": trace_id}, body, finished.get(trace_id, 0))
     insert(db, rows)
     return len(rows)

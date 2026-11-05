@@ -117,7 +117,7 @@ def run_tool(name, arguments):
         return "\n".join(["Open issues:", *issues, *(["Recent events:", *recent] if recent else []),
                           *(["Served as requested:", *served] if served else []),
                           *(["Measured speed by model and requested speed:", *speeds] if speeds else []),
-                          *(["Token burn (output tokens a day):", *burn] if burn else [])]), result
+                          *(["Token burn (tokens a day):", *burn] if burn else [])]), result
     raise KeyError(name)
 
 

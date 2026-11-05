@@ -14,8 +14,9 @@ def event(at, kind, body):
     return f"Timestamp: 2026-11-04T21:44:{at}-05:00\nEvent: websocket.{kind}\n{json.dumps(body, separators=(',', ':'))}\n\n"
 
 
-def completed(tokens, reasoning, tier):
+def completed(tokens, reasoning, tier, used=0, cached=0):
     return {"type": "response.completed", "response": {"model": "gpt-6.1-sol", "service_tier": tier, "usage": {
+        "input_tokens": used, "input_tokens_details": {"cached_tokens": cached},
         "output_tokens": tokens, "output_tokens_details": {"reasoning_tokens": reasoning}}}}
 
 
@@ -35,7 +36,7 @@ def websocket_trace():
         event("24.0", "response", {"type": "response.created", "response": {"id": "resp_1"}}),
         event("26.000", "response", {"type": "response.output_item.added"}),
         event("26.5", "response", {"type": "response.output_text.delta", "delta": "Hi"}),
-        event("36.000", "response", completed(300, 200, "default")),
+        event("36.000", "response", completed(300, 200, "default", 50000, 48000)),
         event("37.000", "request", create),
         event("38.000", "response", {"type": "response.output_item.added"}),
         event("40.000", "response", completed(100, 0, "ultrafast")),
@@ -54,12 +55,15 @@ class SpeedTest(unittest.TestCase):
                          [(0, "codex-fd", "ultrafast", "standard"), (1, "codex-mark", "ultrafast", "ultrafast")])
         first = rows[0]
         self.assertEqual((first["output_tokens"], first["reasoning_tokens"]), (300, 200))
+        self.assertEqual((first["input_tokens"], first["cached_input_tokens"]), (50000, 48000))
+        self.assertEqual((rows[1]["input_tokens"], rows[1]["cached_input_tokens"]), (0, 0))
         self.assertEqual((first["ttft_ms"], first["generation_ms"], first["total_ms"]), (3000, 10000, 13000))
         self.assertEqual(first["started_at"], "2026-11-05 02:44:23.000")
 
     def test_http_turn_is_timed_to_the_trace_file_and_reads_anthropic_speed(self):
         stream = "\n".join("data: " + json.dumps(value) for value in [
             {"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {
+                "input_tokens": 12, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 500,
                 "output_tokens": 1, "service_tier": "standard", "speed": "fast"}}},
             {"type": "content_block_delta", "delta": {"text": "x"}},
             {"type": "message_delta", "usage": {"output_tokens": 900, "output_tokens_details": {"thinking_tokens": 100}}},
@@ -76,6 +80,7 @@ class SpeedTest(unittest.TestCase):
                          ("claude-opus-5-5", "claude", "fast", "fast"))
         self.assertEqual((turn["output_tokens"], turn["reasoning_tokens"], turn["total_ms"], turn["generation_ms"]),
                          (900, 100, 10000, 0))
+        self.assertEqual((turn["input_tokens"], turn["cached_input_tokens"]), (9512, 9000))
         self.assertEqual(speeds.turn_rows(row, raw, 0), [], "no finish time, no speed")
 
     def test_failed_traces_have_no_turns(self):
@@ -87,6 +92,54 @@ class SpeedTest(unittest.TestCase):
         self.assertEqual([speeds.speed_name(v) for v in ("", "auto", "default", "priority", "fast", "ultrafast")],
                          ["standard", "standard", "standard", "fast", "fast", "ultrafast"])
         self.assertEqual(speeds.speed_name("auto", served=True), "")
+
+
+class BackfillTest(unittest.TestCase):
+    def test_adds_new_websocket_traces_and_rewrites_recorded_turns_without_input(self):
+        import base64
+        ws, http_raw = websocket_trace(), (b"=== API REQUEST 1 ===\nTimestamp: 2026-11-04T21:44:40-05:00\n"
+                                           b"Auth: provider=codex, auth_id=codex-fd, label=x, type=oauth\n\n")
+        started_ms = int(datetime(2026, 11, 5, 2, 44, 40, tzinfo=timezone.utc).timestamp() * 1000)
+
+        class DB:
+            def __init__(self):
+                self.inserted, self.asked = [], []
+
+            def rows(self, sql, params=None):
+                if "FROM turn_speeds" in sql:
+                    return [{"trace_id": "aa", "input_tokens": "0", "done_ms": str(started_ms + 10000)},
+                            {"trace_id": "bb", "input_tokens": "7", "done_ms": "1"}]
+                if "websocket" in sql:
+                    return [{"trace_id": "cc", "size_bytes": "10"}, {"trace_id": "bb", "size_bytes": "10"}]
+                return [{"trace_id": "aa", "size_bytes": "10"}, {"trace_id": "bb", "size_bytes": "10"}]
+
+            def query(self, sql, params=None, data=None):
+                if data is not None:
+                    self.inserted += [json.loads(line) for line in data.decode().splitlines()]
+                    return b""
+                self.asked.append(params["ids"])
+                return b"\n".join(trace_id + b"\t" + base64.b64encode(body) for trace_id, body in
+                                  ((b"aa", b"http"), (b"cc", b"ws")))
+
+        def trace_row(body):
+            return {"status": 200 if body == b"http" else 101, "provider": "codex", "account": "codex-fd",
+                    "model": "gpt-6.1-sol", "downstream_transport": "http" if body == b"http" else "websocket"}
+
+        original = speeds.turn_rows
+        seen = {}
+
+        def fake_turn_rows(trace, raw, modified_ns):
+            seen[trace["trace_id"]] = modified_ns
+            return [{"trace_id": trace["trace_id"]}]
+        speeds.turn_rows = fake_turn_rows
+        try:
+            db = DB()
+            self.assertEqual(speeds.backfill(db, trace_row), 2)
+        finally:
+            speeds.turn_rows = original
+        self.assertEqual(db.asked, ["['cc','aa']"], "bb already has input; one batch for the rest")
+        self.assertEqual(seen, {"cc": 0, "aa": (started_ms + 10000) * 1_000_000},
+                         "a recorded HTTP turn keeps the finish time it was first saved with")
 
 
 if __name__ == "__main__":

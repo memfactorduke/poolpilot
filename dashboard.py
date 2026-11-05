@@ -99,28 +99,35 @@ def duration_words(seconds):
     return f"{round(seconds / 86400, 1):g} days"
 
 
-def burn_window(seconds, tokens, reasoning, turns, first_at, now):
-    """Average tokens a day over one window.
+BURN_KINDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")
 
+
+def burn_window(seconds, sums, turns, first_at, now):
+    """Average tokens a day over one window. `sums` has the window's totals for each of BURN_KINDS.
+
+    `tokens` and `per_day` are input plus output; cached input is part of input and reasoning part of output.
     The window only counts time since the pool's first recorded turn (`first_at`, Unix seconds), so a pool set up
     3 days ago reports its 7- and 30-day figures over 3 days instead of diluting them with days before it existed.
     The hour window extrapolates to a day. With nothing recorded yet there is no rate."""
+    sums = {kind: int(sums.get(kind) or 0) for kind in BURN_KINDS}
+    tokens = sums["input_tokens"] + sums["output_tokens"]
     if first_at is None:
         return {"seconds": seconds, "covered_seconds": None, "since_setup": False, "turns": 0, "tokens": 0,
-                "reasoning_tokens": 0, "per_day": None, "reasoning_per_day": None}
+                "per_day": None, **{kind: 0 for kind in BURN_KINDS}, **{f"{kind}_per_day": None for kind in BURN_KINDS}}
     covered = min(seconds, max(now - first_at, BURN_MIN_SECONDS))
     return {"seconds": seconds, "covered_seconds": covered, "since_setup": covered < seconds, "turns": turns,
-            "tokens": tokens, "reasoning_tokens": reasoning, "per_day": round(tokens * 86400 / covered),
-            "reasoning_per_day": round(reasoning * 86400 / covered)}
+            "tokens": tokens, "per_day": round(tokens * 86400 / covered), **sums,
+            **{f"{kind}_per_day": round(sums[kind] * 86400 / covered) for kind in BURN_KINDS}}
 
 
 def burn_message(key, window):
     """One relayable sentence for a token burn window."""
     if window["per_day"] is None:
-        return "No output tokens recorded yet. Daily averages start with the first completed request."
+        return "No tokens recorded yet. Daily averages start with the first completed request."
     span = (f"the last {BURN_WINDOW_NAMES[key]}" if not window["since_setup"]
             else f"the {duration_words(window['covered_seconds'])} since recording started")
-    return (f"{window['per_day']:,} output tokens a day over {span}: {window['tokens']:,} tokens "
+    return (f"{window['per_day']:,} tokens a day over {span}: {window['input_tokens']:,} input "
+            f"({window['cached_input_tokens']:,} cached) and {window['output_tokens']:,} output "
             f"({window['reasoning_tokens']:,} reasoning) in {window['turns']:,} turns.")
 
 
@@ -1113,19 +1120,19 @@ class Dashboard:
             return None
 
     def token_burn(self, force=False):
-        """Average output tokens a day over the last hour, 24 hours, 7 days and 30 days.
+        """Average tokens a day over the last hour, 24 hours, 7 days and 30 days.
 
-        Reads `turn_speeds`, which records every completed turn of both providers with its output tokens
-        (reasoning included) but not input or cached tokens. `first_at` is the pool's first recorded turn; windows
-        reaching past it are averaged over the time since then (see `burn_window`)."""
+        Reads `turn_speeds`, which records every completed turn of both providers with its input, cached input,
+        output and reasoning tokens. `first_at` is the pool's first recorded turn; windows reaching past it are
+        averaged over the time since then (see `burn_window`)."""
         cached_at, cached = self.token_burn_cache
         if cached is not None and not force and time.time() - cached_at < BURN_CACHE_SECONDS:
             return cached
         columns = []
         for key, seconds in BURN_WINDOWS.items():
             window = f"started_at >= now() - INTERVAL {seconds} SECOND"
-            columns += [f"countIf({window}) AS turns_{key}", f"sumIf(output_tokens, {window}) AS tokens_{key}",
-                        f"sumIf(reasoning_tokens, {window}) AS reasoning_{key}"]
+            columns += [f"countIf({window}) AS turns_{key}",
+                        *(f"sumIf({kind}, {window}) AS {kind}_{key}" for kind in BURN_KINDS)]
         row = self.db.rows(f"""
             SELECT toUnixTimestamp(now()) AS now,
                    (SELECT toUnixTimestamp(min(started_at)) FROM {speeds.SPEED_TABLE}) AS first_at,
@@ -1138,7 +1145,7 @@ class Dashboard:
         first_at = int(row["first_at"] or 0) or None
         windows = {}
         for key, seconds in BURN_WINDOWS.items():
-            window = burn_window(seconds, int(row[f"tokens_{key}"]), int(row[f"reasoning_{key}"]),
+            window = burn_window(seconds, {kind: row.get(f"{kind}_{key}") for kind in BURN_KINDS},
                                  int(row[f"turns_{key}"]), first_at, now)
             window["message"] = burn_message(key, window)
             windows[key] = window

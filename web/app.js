@@ -1500,7 +1500,7 @@ function renderSpeeds() {
   }));
 }
 
-// Average output tokens a day per window, from /api/stats. Windows longer than the pool's history are averaged over
+// Average tokens a day (input plus output) per window, from /api/stats. Windows longer than the pool's history are averaged over
 // the time since recording started, and the hour is extrapolated to a day.
 const BURN_WINDOWS = [["1h", "Last hour"], ["24h", "Last 24 h"], ["7d", "Last 7 days"], ["30d", "Last 30 days"]];
 
@@ -1532,7 +1532,7 @@ function renderBurn() {
       : "Token counts are unavailable right now.");
     return;
   }
-  meta.textContent = "Average output tokens a day, reasoning included. Input tokens aren't recorded.";
+  meta.textContent = "Average tokens a day, input plus output.";
   if (burn.first_at === null) {
     note("No tokens recorded yet. Averages start with the first completed request.");
     return;
@@ -1540,13 +1540,14 @@ function renderBurn() {
   target.replaceChildren(...BURN_WINDOWS.map(([key, label]) => {
     const window = burn.windows[key];
     const basis = window.since_setup ? `since setup, ${setupSpan(window.covered_seconds)}` : key === "1h" ? "hour × 24" : "";
-    const reasoning = window.tokens ? Math.round(100 * window.reasoning_tokens / window.tokens) : 0;
+    const cached = window.input_tokens ? Math.round(100 * window.cached_input_tokens / window.input_tokens) : 0;
     return h("div", {class: "stat", title: window.message},
       h("div", {class: "k", text: label}),
       h("div", {class: "v num"}, compactCount(window.per_day), h("small", {text: `/ day${basis ? ` · ${basis}` : ""}`})),
       h("div", {class: "d", text: window.tokens
-        ? `${compactCount(window.tokens)} in ${plural(window.turns, "turn")} · ${reasoning}% reasoning`
-        : "No turns"}));
+        ? `In ${compactCount(window.input_tokens_per_day)} (${cached}% cached) · out ${compactCount(window.output_tokens_per_day)}`
+        : "No turns"}),
+      h("div", {class: "d", text: window.tokens ? `${compactCount(window.tokens)} in ${plural(window.turns, "turn")}` : ""}));
   }));
 }
 

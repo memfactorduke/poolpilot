@@ -282,21 +282,28 @@ class TokenBurnTest(unittest.TestCase):
     def row(self, first_at, **windows):
         row = {"now": self.NOW, "first_at": first_at}
         for key in ("1h", "24h", "7d", "30d"):
-            turns, tokens, reasoning = windows.get(key, (0, 0, 0))
-            row.update({f"turns_{key}": str(turns), f"tokens_{key}": str(tokens), f"reasoning_{key}": str(reasoning)})
+            turns, tokens, reasoning, *inputs = windows.get(key, (0, 0, 0))
+            used, cached = inputs or (0, 0)
+            row.update({f"turns_{key}": str(turns), f"output_tokens_{key}": str(tokens),
+                        f"reasoning_tokens_{key}": str(reasoning), f"input_tokens_{key}": str(used),
+                        f"cached_input_tokens_{key}": str(cached)})
         return row
 
     def test_established_pool_divides_by_the_full_window_and_extrapolates_the_hour(self):
-        app = dashboard([self.row(self.NOW - 90 * self.DAY, **{"1h": (4, 1000, 400), "24h": (50, 48000, 12000),
+        app = dashboard([self.row(self.NOW - 90 * self.DAY, **{"1h": (4, 1000, 400), "24h": (50, 48000, 12000, 952000, 900000),
                                                                "7d": (300, 700000, 0), "30d": (900, 3000000, 0)})])
         app.speeds_ready = True
         result = app.optional_token_burn()
         windows = result["windows"]
-        self.assertEqual([windows[key]["per_day"] for key in ("1h", "24h", "7d", "30d")], [24000, 48000, 100000, 100000])
-        self.assertEqual(windows["1h"]["reasoning_per_day"], 9600)
+        self.assertEqual([windows[key]["per_day"] for key in ("1h", "24h", "7d", "30d")],
+                         [24000, 1000000, 100000, 100000])
+        self.assertEqual((windows["24h"]["input_tokens_per_day"], windows["24h"]["cached_input_tokens_per_day"],
+                          windows["24h"]["output_tokens_per_day"]), (952000, 900000, 48000))
+        self.assertEqual(windows["1h"]["reasoning_tokens_per_day"], 9600)
         self.assertFalse(any(window["since_setup"] for window in windows.values()))
         self.assertEqual(windows["24h"]["message"],
-                         "48,000 output tokens a day over the last 24 hours: 48,000 tokens (12,000 reasoning) in 50 turns.")
+                         "1,000,000 tokens a day over the last 24 hours: 952,000 input (900,000 cached) and 48,000 "
+                         "output (12,000 reasoning) in 50 turns.")
         sql = app.db.calls[0][0]
         self.assertIn("FINAL", sql)
         self.assertIn("min(started_at)", sql)
@@ -312,16 +319,16 @@ class TokenBurnTest(unittest.TestCase):
         for key in ("7d", "30d"):
             self.assertEqual((windows[key]["per_day"], windows[key]["covered_seconds"], windows[key]["since_setup"]),
                              (50000, 3 * self.DAY, True))
-        self.assertEqual(windows["30d"]["message"], "50,000 output tokens a day over the 3 days since recording "
-                                                    "started: 150,000 tokens (0 reasoning) in 30 turns.")
+        self.assertEqual(windows["30d"]["message"], "50,000 tokens a day over the 3 days since recording started: "
+                                                    "0 input (0 cached) and 150,000 output (0 reasoning) in 30 turns.")
         self.assertEqual(windows["1h"]["per_day"], 0, "an idle hour is a zero rate, not missing")
 
     def test_a_pool_minutes_old_is_averaged_over_at_least_an_hour(self):
-        window = burn_window(30 * self.DAY, 2000, 0, 3, self.NOW - 600, self.NOW)
+        window = burn_window(30 * self.DAY, {"output_tokens": 2000}, 3, self.NOW - 600, self.NOW)
         self.assertEqual((window["covered_seconds"], window["per_day"], window["since_setup"]), (3600, 48000, True))
-        hour = burn_window(3600, 2000, 0, 3, self.NOW - 600, self.NOW)
+        hour = burn_window(3600, {"output_tokens": 2000}, 3, self.NOW - 600, self.NOW)
         self.assertEqual((hour["per_day"], hour["since_setup"]), (48000, False))
-        skewed = burn_window(86400, 100, 0, 1, self.NOW + 60, self.NOW)
+        skewed = burn_window(86400, {"output_tokens": 100}, 1, self.NOW + 60, self.NOW)
         self.assertEqual(skewed["covered_seconds"], 3600, "a first turn in the future can't divide by zero")
 
     def test_no_turns_recorded_means_no_rate(self):
@@ -332,7 +339,7 @@ class TokenBurnTest(unittest.TestCase):
         for window in result["windows"].values():
             self.assertEqual((window["per_day"], window["covered_seconds"], window["tokens"]), (None, None, 0))
         self.assertEqual(result["windows"]["7d"]["message"],
-                         "No output tokens recorded yet. Daily averages start with the first completed request.")
+                         "No tokens recorded yet. Daily averages start with the first completed request.")
 
     def test_unavailable_storage_means_no_report_rather_than_an_error(self):
         self.assertIsNone(dashboard().optional_token_burn(), "turn table not created yet")
