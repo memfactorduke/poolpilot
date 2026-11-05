@@ -113,9 +113,11 @@ def run_tool(name, arguments):
         windows = (result.get("request_fidelity") or {}).get("windows") or {}
         served = [f"- {window['message']}" for window in windows.values()]
         speeds = [f"- {group['message']}" for group in ((result.get("speeds") or {}).get("groups") or [])]
+        burn = [f"- {window['message']}" for window in ((result.get("token_burn") or {}).get("windows") or {}).values()]
         return "\n".join(["Open issues:", *issues, *(["Recent events:", *recent] if recent else []),
                           *(["Served as requested:", *served] if served else []),
-                          *(["Measured speed by model and requested speed:", *speeds] if speeds else [])]), result
+                          *(["Measured speed by model and requested speed:", *speeds] if speeds else []),
+                          *(["Token burn (output tokens a day):", *burn] if burn else [])]), result
     raise KeyError(name)
 
 

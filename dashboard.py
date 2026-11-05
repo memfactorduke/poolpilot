@@ -53,6 +53,12 @@ SPEED_CACHE_SECONDS = 120
 # Turns shorter than this are mostly fixed overhead, so they say little about generation speed.
 SPEED_MIN_TOKENS = 50
 SPEED_LABELS = {"standard": "Standard", "fast": "Fast", "ultrafast": "Ultrafast", "flex": "Flex", "": "Not reported"}
+# Token burn windows, in seconds, and how long one ClickHouse read of them is reused.
+BURN_WINDOWS = {"1h": 3600, "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
+BURN_WINDOW_NAMES = {"1h": "hour", "24h": "24 hours", "7d": "7 days", "30d": "30 days"}
+BURN_CACHE_SECONDS = 120
+# A daily rate needs at least an hour of history, so a pool minutes old doesn't turn one turn into a huge figure.
+BURN_MIN_SECONDS = 3600
 
 
 def percent_of(part, whole):
@@ -83,6 +89,39 @@ def speed_message(group):
     rate = window["tps"] if window["tps"] is not None else window["end_to_end_tps"]
     kind = "tokens/s" if window["tps"] is not None else "tokens/s end to end"
     return f"{group['model']} ({how}): {rate} {kind} over {window['turns']:,} turns in the last 7 days."
+
+
+def duration_words(seconds):
+    """"5 hours" under two days, then "3 days" or "2.5 days"."""
+    if seconds < 2 * 86400:
+        hours = max(1, round(seconds / 3600))
+        return f"{hours} hour{'s' if hours != 1 else ''}"
+    return f"{round(seconds / 86400, 1):g} days"
+
+
+def burn_window(seconds, tokens, reasoning, turns, first_at, now):
+    """Average tokens a day over one window.
+
+    The window only counts time since the pool's first recorded turn (`first_at`, Unix seconds), so a pool set up
+    3 days ago reports its 7- and 30-day figures over 3 days instead of diluting them with days before it existed.
+    The hour window extrapolates to a day. With nothing recorded yet there is no rate."""
+    if first_at is None:
+        return {"seconds": seconds, "covered_seconds": None, "since_setup": False, "turns": 0, "tokens": 0,
+                "reasoning_tokens": 0, "per_day": None, "reasoning_per_day": None}
+    covered = min(seconds, max(now - first_at, BURN_MIN_SECONDS))
+    return {"seconds": seconds, "covered_seconds": covered, "since_setup": covered < seconds, "turns": turns,
+            "tokens": tokens, "reasoning_tokens": reasoning, "per_day": round(tokens * 86400 / covered),
+            "reasoning_per_day": round(reasoning * 86400 / covered)}
+
+
+def burn_message(key, window):
+    """One relayable sentence for a token burn window."""
+    if window["per_day"] is None:
+        return "No output tokens recorded yet. Daily averages start with the first completed request."
+    span = (f"the last {BURN_WINDOW_NAMES[key]}" if not window["since_setup"]
+            else f"the {duration_words(window['covered_seconds'])} since recording started")
+    return (f"{window['per_day']:,} output tokens a day over {span}: {window['tokens']:,} tokens "
+            f"({window['reasoning_tokens']:,} reasoning) in {window['turns']:,} turns.")
 
 
 def tier_name(tier):
@@ -361,6 +400,7 @@ class Dashboard:
         self.fidelity_cache = (0.0, None)
         self.speeds_ready = False
         self.speed_report_cache = (0.0, None)
+        self.token_burn_cache = (0.0, None)
         self.speed_failures = 0
         self.tailnet_lock = Lock()
         self.tailnet_names = {}
@@ -1066,6 +1106,46 @@ class Dashboard:
         self.speed_report_cache = (time.time(), result)
         return result
 
+    def optional_token_burn(self):
+        try:
+            return self.token_burn() if self.speeds_ready else None
+        except (OSError, ValueError, KeyError, IndexError):
+            return None
+
+    def token_burn(self, force=False):
+        """Average output tokens a day over the last hour, 24 hours, 7 days and 30 days.
+
+        Reads `turn_speeds`, which records every completed turn of both providers with its output tokens
+        (reasoning included) but not input or cached tokens. `first_at` is the pool's first recorded turn; windows
+        reaching past it are averaged over the time since then (see `burn_window`)."""
+        cached_at, cached = self.token_burn_cache
+        if cached is not None and not force and time.time() - cached_at < BURN_CACHE_SECONDS:
+            return cached
+        columns = []
+        for key, seconds in BURN_WINDOWS.items():
+            window = f"started_at >= now() - INTERVAL {seconds} SECOND"
+            columns += [f"countIf({window}) AS turns_{key}", f"sumIf(output_tokens, {window}) AS tokens_{key}",
+                        f"sumIf(reasoning_tokens, {window}) AS reasoning_{key}"]
+        row = self.db.rows(f"""
+            SELECT toUnixTimestamp(now()) AS now,
+                   (SELECT toUnixTimestamp(min(started_at)) FROM {speeds.SPEED_TABLE}) AS first_at,
+                   {', '.join(columns)}
+            FROM {speeds.SPEED_TABLE} FINAL
+            WHERE started_at >= now() - INTERVAL {max(BURN_WINDOWS.values())} SECOND
+            SETTINGS max_threads = 1, max_block_size = 4096""")[0]
+        now = int(row["now"])
+        # min() over an empty table is the Unix epoch.
+        first_at = int(row["first_at"] or 0) or None
+        windows = {}
+        for key, seconds in BURN_WINDOWS.items():
+            window = burn_window(seconds, int(row[f"tokens_{key}"]), int(row[f"reasoning_{key}"]),
+                                 int(row[f"turns_{key}"]), first_at, now)
+            window["message"] = burn_message(key, window)
+            windows[key] = window
+        result = {"first_at": first_at, "windows": windows}
+        self.token_burn_cache = (time.time(), result)
+        return result
+
     def open_issues(self, snapshot):
         """What is wrong right now, worst first, in sentences a person or a bot can relay as is."""
         issues = []
@@ -1190,7 +1270,7 @@ class Dashboard:
             speed_report = None
         return {"generated_at": now, "cursor": cursor, "traces_ok": traces_ok,
                 "open_issues": self.open_issues(snapshot), "events": items[:limit], "request_fidelity": fidelity,
-                "speeds": speed_report}
+                "speeds": speed_report, "token_burn": self.optional_token_burn() if traces_ok else None}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1284,7 +1364,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, self.app.auth_history.events(account, int(before)))
             elif path.path == "/api/stats":
                 self.respond(200, {**self.app.stats(), "request_fidelity": self.app.request_fidelity(),
-                                   "speeds": self.app.optional_speed_report()})
+                                   "speeds": self.app.optional_speed_report(),
+                                   "token_burn": self.app.optional_token_burn()})
             elif path.path == "/api/routing":
                 self.respond(200, self.app.routing(parse_qs(path.query).get("window", ["1h"])[0]))
             elif re.fullmatch(r'/api/reauth/[A-Za-z0-9_-]{43}', path.path):

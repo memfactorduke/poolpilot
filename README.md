@@ -108,6 +108,12 @@ The dashboard creates `turn_speeds` itself once its ClickHouse user has the gran
 python3 dashboard.py /absolute/private/path/dashboard.json --speed-backfill
 ```
 
+## Token burn
+
+The Traces page has a "Token burn" card: average tokens a day over the last hour, 24 hours, 7 days and 30 days. Each figure is the window's tokens divided by the time it covers. The hour is extrapolated to a day (× 24). A window that reaches back before the first recorded turn is averaged over the time since that turn, never over empty days before the hub existed, and the card says so ("since setup, 3 days"). A hub less than an hour old is averaged over one hour, so a single early turn can't produce a huge daily figure.
+
+The figures come from `turn_speeds` (see [Speed by model](#speed-by-model)), so they count output tokens, reasoning included, for every completed turn on both providers. Each card also shows the reasoning share. Input and cached input tokens aren't recorded anywhere yet, so they aren't counted. Failed requests, turns with no output, Codex prewarm turns and traces too large to import aren't counted either. HTTP traces stored before `turn_speeds` existed can't be backfilled. On an upgraded hub, recording therefore effectively starts with the oldest WebSocket trace that `--speed-backfill` could still read. `GET /api/stats` and the event feed return the figures as `token_burn`: `first_at` (Unix seconds, `null` with nothing recorded) and, per window, `per_day`, `reasoning_per_day`, `tokens`, `reasoning_tokens`, `turns`, `covered_seconds`, `since_setup` and a relayable `message`. They're cached for two minutes. When ClickHouse is unreachable, `token_burn` is `null` and the card says so.
+
 ## Event feed
 
 `GET /api/events?since=<unix seconds>&limit=<1-500>` returns:
@@ -115,6 +121,7 @@ python3 dashboard.py /absolute/private/path/dashboard.json --speed-backfill
 - `events`: request errors, speed fallbacks and sign-in changes recorded after `since`, newest first.
 - `request_fidelity`: the share of requests that didn't run as asked in the last 7 and 30 days; see [Served as requested](#served-as-requested).
 - `speeds`: tokens per second by model and requested speed, over 24 hours and 7 days; see [Speed by model](#speed-by-model).
+- `token_burn`: average output tokens a day over the last hour, 24 hours, 7 days and 30 days; see [Token burn](#token-burn).
 
 Every item has a `message` sentence written to be relayed as is, for example: "Ultrafast request for gpt-6.1-sol ran as Fast on IB-AI because FD_MF couldn't take it. It still succeeded (Codex CLI on Mem’s Mac Studio)." Each event also has:
 - `kind`: `request_error`, `speed_fallback`, `sign_in_required`, `sign_in_restored` or `failed`

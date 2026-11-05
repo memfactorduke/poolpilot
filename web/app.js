@@ -1500,6 +1500,56 @@ function renderSpeeds() {
   }));
 }
 
+// Average output tokens a day per window, from /api/stats. Windows longer than the pool's history are averaged over
+// the time since recording started, and the hour is extrapolated to a day.
+const BURN_WINDOWS = [["1h", "Last hour"], ["24h", "Last 24 h"], ["7d", "Last 7 days"], ["30d", "Last 30 days"]];
+
+function compactCount(value) {
+  const number = Number(value || 0);
+  if (number >= 1e9) return `${(number / 1e9).toFixed(number >= 1e10 ? 0 : 1)}B`;
+  if (number >= 1e6) return `${(number / 1e6).toFixed(number >= 1e7 ? 0 : 1)}M`;
+  if (number >= 1e4) return `${Math.round(number / 1e3)}K`;
+  return formatCount(number);
+}
+
+function setupSpan(seconds) {
+  if (seconds < 2 * 86400) {
+    const hours = Math.max(1, Math.round(seconds / 3600));
+    return plural(hours, "hour");
+  }
+  return `${Number((seconds / 86400).toFixed(1))} days`;
+}
+
+function renderBurn() {
+  const target = element("burn-stats");
+  const meta = element("burn-meta");
+  const burn = stats?.token_burn;
+  const note = (text) => target.replaceChildren(h("p", {class: "note-p", text}));
+  if (!burn) {
+    meta.textContent = "";
+    note(snapshot?.trace_storage_ok === false || !stats
+      ? "Token counts are unavailable: trace storage (ClickHouse) isn't responding."
+      : "Token counts are unavailable right now.");
+    return;
+  }
+  meta.textContent = "Average output tokens a day, reasoning included. Input tokens aren't recorded.";
+  if (burn.first_at === null) {
+    note("No tokens recorded yet. Averages start with the first completed request.");
+    return;
+  }
+  target.replaceChildren(...BURN_WINDOWS.map(([key, label]) => {
+    const window = burn.windows[key];
+    const basis = window.since_setup ? `since setup, ${setupSpan(window.covered_seconds)}` : key === "1h" ? "hour × 24" : "";
+    const reasoning = window.tokens ? Math.round(100 * window.reasoning_tokens / window.tokens) : 0;
+    return h("div", {class: "stat", title: window.message},
+      h("div", {class: "k", text: label}),
+      h("div", {class: "v num"}, compactCount(window.per_day), h("small", {text: `/ day${basis ? ` · ${basis}` : ""}`})),
+      h("div", {class: "d", text: window.tokens
+        ? `${compactCount(window.tokens)} in ${plural(window.turns, "turn")} · ${reasoning}% reasoning`
+        : "No turns"}));
+  }));
+}
+
 function renderTraceChrome() {
   if (!snapshot) return;
   const [size, unit] = gigabytes(stats?.bytes);
@@ -1513,6 +1563,7 @@ function renderTraceChrome() {
   toggle.replaceChildren(icon(traceLive ? "pause" : "play", "i sm"));
   for (const button of element("trace-provider").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.dataset.provider === traceProvider));
   renderFidelityTiles();
+  renderBurn();
   renderSpeeds();
   renderStrip();
 }
