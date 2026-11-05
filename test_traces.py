@@ -4,7 +4,9 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-from traces import COLUMNS, _row, ingest_logs, init_schema
+import json
+
+from traces import COLUMNS, FIDELITY_COLUMNS, _row, fidelity, fidelity_backfill_rows, ingest_logs, init_schema
 
 
 SSE = b"""=== REQUEST INFO ===
@@ -183,6 +185,69 @@ class TracesTest(unittest.TestCase):
                 self.assertEqual(opened, ["main.log"])
                 legacy.write_bytes(SSE)
                 self.assertEqual(ingest_logs(db, logs, Path(root) / "state"), (1, 0))
+
+
+def asked(model="gpt-6.1-sol", tier="ultrafast", effort="high"):
+    body = {"model": model, "reasoning": {"effort": effort}}
+    if tier is not None:
+        body["service_tier"] = tier
+    return body
+
+
+class FidelityTest(unittest.TestCase):
+    def test_served_as_asked_counts_turns_without_changes(self):
+        self.assertEqual(fidelity([asked()], [asked()]),
+                         {**dict.fromkeys(FIDELITY_COLUMNS, 0), "turns": 1, "ultrafast_turns": 1})
+        for column in ("turns", "ultrafast_turns"):
+            self.assertEqual(_row("a.log", SSE, 0)[column], 1)
+            self.assertEqual(_row("b.log", WS, 0)[column], 1)
+        self.assertEqual(_row("a.log", SSE, 0)["changed_turns"], 0)
+
+    def test_ultrafast_retried_as_fast_is_one_fallback(self):
+        # FD_MF overloaded at Ultrafast, then the fallback served the same turn at Fast on another account.
+        counts = fidelity([asked()], [asked(), asked(tier="priority")])
+        self.assertEqual((counts["changed_turns"], counts["speed_changed"], counts["ultrafast_fallbacks"]), (1, 1, 1))
+        fallback = SSE.replace(b'Body:\n{"model":"gpt-test","service_tier":"ultrafast"}',
+                               b'Body:\n{"model":"gpt-test","service_tier":"priority"}')
+        self.assertEqual(_row("c.log", fallback, 0)["ultrafast_fallbacks"], 1)
+
+    def test_model_and_effort_changes_are_counted_separately(self):
+        counts = fidelity([asked(), asked()], [asked(model="gpt-6-luna"), asked(effort="low")])
+        self.assertEqual((counts["turns"], counts["changed_turns"], counts["model_changed"], counts["effort_changed"],
+                          counts["speed_changed"]), (2, 2, 1, 1, 0))
+
+    def test_equivalent_or_unrequested_values_are_not_changes(self):
+        # Codex sends "default"; the proxy drops it. A client that names no effort accepts whatever is sent.
+        self.assertEqual(fidelity([asked(tier="default")], [asked(tier=None)])["changed_turns"], 0)
+        self.assertEqual(fidelity([asked(tier="fast")], [asked(tier="priority")])["changed_turns"], 0)
+        self.assertEqual(fidelity([{"model": "m"}], [asked(model="m", tier=None)])["changed_turns"], 0)
+
+    def test_counts_are_capped_and_unserved_traces_count_nothing(self):
+        counts = fidelity([asked()], [asked(tier="priority")] * 3)
+        self.assertEqual((counts["changed_turns"], counts["ultrafast_fallbacks"]), (1, 1))
+        self.assertEqual(fidelity([asked()], []), dict.fromkeys(FIDELITY_COLUMNS, 0))
+
+    def test_backfill_keeps_metadata_and_fills_only_traces_with_counts(self):
+        import base64
+        changed = SSE.replace(b'Body:\n{"model":"gpt-test","service_tier":"ultrafast"}',
+                              b'Body:\n{"model":"gpt-test","service_tier":"priority"}')
+        meta = {"trace_id": "ab12", "ingested_at": "2026-11-04 05:01:02.123", "size_bytes": "10", "turns": 0}
+
+        class BackfillDB:
+            def rows(self, sql, params=None):
+                return [{"trace_id": "ab12", "size_bytes": "10"}] if "size_bytes FROM" in sql else [dict(meta)]
+
+            def query(self, sql, params=None):
+                self.params = params
+                return b"ab12\t" + base64.b64encode(changed) + b"\n"
+
+        db = BackfillDB()
+        rows = list(fidelity_backfill_rows(db))
+        self.assertEqual(db.params, {"ids": "['ab12']"})
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["ingested_at"], meta["ingested_at"])
+        self.assertEqual((rows[0]["turns"], rows[0]["ultrafast_fallbacks"]), (1, 1))
+        json.dumps(rows[0])
 
 
 if __name__ == "__main__":

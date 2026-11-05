@@ -82,11 +82,26 @@ routing:
 
 The proxy reloads this setting without a restart. A `Retry-After` hint from upstream still takes precedence, and quota limits keep their own backoff.
 
+## Served as requested
+
+The Traces page reports what share of requests in the last 7 and 30 days didn't run as asked. A request counts when the hub sent it upstream at a different speed, model or reasoning effort than the client asked for, for example an Ultrafast turn that ran as Fast. Each WebSocket turn is one request. A retry counts once per turn. Standard, `default` and `auto` are the same speed. A field the client left out isn't compared. Requests that never reached a provider aren't counted. A third tile shows the share of Ultrafast requests that ran as Fast. `GET /api/stats` and the event feed return the same numbers as `request_fidelity`, with a relayable `message` per window. The MCP `poolpilot_status` tool reads them out.
+
+The counts come from turn columns that trace ingestion fills in, so they cover only as far back as traces go. The 30-day tile says when that history starts. To add the columns to a hub created before them, stop the dashboard. Then, as the ClickHouse admin, add the columns to `traces` and `trace_metadata`, and recreate `trace_metadata_mv`; the statements are in `clickhouse/trace_metadata.sql`. Start the dashboard, then fill in older traces:
+
+```sh
+python3 dashboard.py /absolute/private/path/dashboard.json --fidelity-backfill \
+  | docker exec -i poolpilot-clickhouse clickhouse-client --query "INSERT INTO poolpilot.trace_metadata FORMAT JSONEachRow"
+docker exec poolpilot-clickhouse clickhouse-client --query "OPTIMIZE TABLE poolpilot.trace_metadata FINAL"
+```
+
+The backfill rewrites only the narrow `trace_metadata` rows, keeping each row's ingestion time, so the event feed doesn't deliver old events again. Rerun it after any backfill of `trace_metadata` from `traces`.
+
 ## Event feed
 
 `GET /api/events?since=<unix seconds>&limit=<1-500>` returns:
 - `open_issues`: what is wrong right now, worst first.
 - `events`: request errors, speed fallbacks and sign-in changes recorded after `since`, newest first.
+- `request_fidelity`: the share of requests that didn't run as asked in the last 7 and 30 days; see [Served as requested](#served-as-requested).
 
 Every item has a `message` sentence written to be relayed as is, for example: "Ultrafast request for gpt-6.1-sol ran as Fast on IB-AI because FD_MF couldn't take it. It still succeeded (Codex CLI on Mem’s Mac Studio)." Each event also has:
 - `kind`: `request_error`, `speed_fallback`, `sign_in_required`, `sign_in_restored` or `failed`

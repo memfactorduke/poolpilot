@@ -24,7 +24,14 @@ CREATE TABLE IF NOT EXISTS poolpilot.trace_metadata
     `upstream_transport` LowCardinality(String),
     `size_bytes` UInt64,
     `client_ip` String,
-    `user_agent` String
+    `user_agent` String,
+    `turns` UInt32 DEFAULT 0,
+    `ultrafast_turns` UInt32 DEFAULT 0,
+    `changed_turns` UInt32 DEFAULT 0,
+    `speed_changed` UInt32 DEFAULT 0,
+    `model_changed` UInt32 DEFAULT 0,
+    `effort_changed` UInt32 DEFAULT 0,
+    `ultrafast_fallbacks` UInt32 DEFAULT 0
 )
 ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(started_at)
@@ -33,8 +40,15 @@ ORDER BY (started_at, trace_id);
 CREATE MATERIALIZED VIEW IF NOT EXISTS poolpilot.trace_metadata_mv TO poolpilot.trace_metadata AS
 SELECT trace_id, started_at, ingested_at, request_id, source_file, method, path, status, model, provider, account,
        requested_tier, effective_tier, response_tier, downstream_transport, upstream_transport, size_bytes,
-       client_ip, user_agent
+       client_ip, user_agent, turns, ultrafast_turns, changed_turns, speed_changed, model_changed, effort_changed, ultrafast_fallbacks
 FROM poolpilot.traces;
+
+-- Upgrading a hub created before the turn counts: stop the dashboard so no trace is ingested between the view
+-- statements, run these, recreate the view with the CREATE above, start the dashboard, then backfill older traces
+-- with `dashboard.py <config> --fidelity-backfill` (see the README's "Served as requested").
+--   ALTER TABLE poolpilot.traces ADD COLUMN IF NOT EXISTS turns UInt32 DEFAULT 0, ADD COLUMN IF NOT EXISTS ultrafast_turns UInt32 DEFAULT 0, ADD COLUMN IF NOT EXISTS changed_turns UInt32 DEFAULT 0, ADD COLUMN IF NOT EXISTS speed_changed UInt32 DEFAULT 0, ADD COLUMN IF NOT EXISTS model_changed UInt32 DEFAULT 0, ADD COLUMN IF NOT EXISTS effort_changed UInt32 DEFAULT 0, ADD COLUMN IF NOT EXISTS ultrafast_fallbacks UInt32 DEFAULT 0;
+--   ALTER TABLE poolpilot.trace_metadata ADD COLUMN IF NOT EXISTS turns UInt32 DEFAULT 0, ADD COLUMN IF NOT EXISTS ultrafast_turns UInt32 DEFAULT 0, ADD COLUMN IF NOT EXISTS changed_turns UInt32 DEFAULT 0, ADD COLUMN IF NOT EXISTS speed_changed UInt32 DEFAULT 0, ADD COLUMN IF NOT EXISTS model_changed UInt32 DEFAULT 0, ADD COLUMN IF NOT EXISTS effort_changed UInt32 DEFAULT 0, ADD COLUMN IF NOT EXISTS ultrafast_fallbacks UInt32 DEFAULT 0;
+--   DROP VIEW poolpilot.trace_metadata_mv;
 
 -- Large trace bodies make merges expensive. Merge few parts at a time in small blocks, and leave parts that would
 -- grow past 2 GiB alone, so background merges fit inside a small server's memory cap.

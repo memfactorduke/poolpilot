@@ -51,7 +51,8 @@ TOOLS = [
     },
     {
         "name": "poolpilot_status",
-        "description": "What's wrong with the PoolPilot hub right now (open issues), plus the last hour of errors and fallbacks.",
+        "description": ("What's wrong with the PoolPilot hub right now (open issues), recent errors and fallbacks, and the share of "
+                        "requests in the last 7 and 30 days that ran at a different speed, model or effort than asked."),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
 ]
@@ -108,7 +109,10 @@ def run_tool(name, arguments):
         result = call_hub("GET", "/api/events?since=0&limit=50")
         issues = [f"[{issue['severity']}] {issue['message']}" for issue in result["open_issues"]] or ["Nothing is wrong right now."]
         recent = [f"- {event['message']}" for event in result["events"][:20]]
-        return "\n".join(["Open issues:", *issues, *(["Recent events:", *recent] if recent else [])]), result
+        windows = (result.get("request_fidelity") or {}).get("windows") or {}
+        served = [f"- {window['message']}" for window in windows.values()]
+        return "\n".join(["Open issues:", *issues, *(["Recent events:", *recent] if recent else []),
+                          *(["Served as requested:", *served] if served else [])]), result
     raise KeyError(name)
 
 

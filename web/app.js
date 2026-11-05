@@ -1455,6 +1455,25 @@ async function loadHistory(append) {
 // Traces page
 // ---------------------------------------------------------------------------
 
+// Share of requests that ran at a different speed, model or effort than asked, from /api/stats.
+function renderFidelityTiles() {
+  const tiles = element("fidelity-tiles");
+  const fidelity = stats?.request_fidelity;
+  tiles.hidden = !fidelity;
+  if (!fidelity) return;
+  const {"7d": week, "30d": month} = fidelity.windows;
+  const since = toDate(fidelity.since);
+  const partial = since && Date.now() - since.getTime() < 29 * 86400000;
+  const share = (value) => value === null ? "—" : `${value}%`;
+  const tile = (label, value, detail, title) => h("div", {class: "card tile", title},
+    h("div", {class: "k", text: label}), h("div", {class: "v num"}, value, h("small", {text: detail})));
+  tiles.replaceChildren(
+    tile("Didn't run as asked · 7 days", share(week.percent), `${formatCount(week.fell_back)} of ${formatCount(week.requests)} requests`, week.message),
+    tile("Didn't run as asked · 30 days", share(month.percent),
+      `${formatCount(month.fell_back)} of ${formatCount(month.requests)}${partial ? ` · since ${dayLabel(since)}` : ""}`, month.message),
+    tile("Ultrafast ran as Fast · 7 days", share(week.ultrafast_percent), `${formatCount(week.ultrafast_fell_back)} of ${formatCount(week.ultrafast)} Ultrafast`, week.message));
+}
+
 function renderTraceChrome() {
   if (!snapshot) return;
   const [size, unit] = gigabytes(stats?.bytes);
@@ -1467,6 +1486,7 @@ function renderTraceChrome() {
   toggle.setAttribute("aria-label", traceLive ? "Pause live updates" : "Resume live updates");
   toggle.replaceChildren(icon(traceLive ? "pause" : "play", "i sm"));
   for (const button of element("trace-provider").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.dataset.provider === traceProvider));
+  renderFidelityTiles();
   renderStrip();
 }
 
