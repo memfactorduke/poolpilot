@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""PoolPilot alerts as an MCP server (stdio). Standard library only.
+"""PoolPilot alerts as an MCP server. Standard library only.
+
+  poolpilot_mcp.py                 stdio, for local MCP clients
+  poolpilot_mcp.py --http PORT     Streamable HTTP on 127.0.0.1:PORT, for remote clients behind Tailscale Funnel
 
 Environment:
-  POOLPILOT_URL        dashboard URL, e.g. https://openclaws-mac-mini.tailc90c8f.ts.net:8319
-  POOLPILOT_KEY_FILE   optional file holding the hub's events key; without it the Tailscale identity is used
+  POOLPILOT_URL              dashboard URL, e.g. https://openclaws-mac-mini.tailc90c8f.ts.net:8319
+  POOLPILOT_KEY_FILE         optional file holding the hub's events key; without it the Tailscale identity is used
+  POOLPILOT_MCP_TOKEN_FILE   HTTP mode only: secret required as /mcp/<token> or "Authorization: Bearer <token>"
 
 The hub decides what is due: each alert is returned once when it starts, then once a day until acknowledged.
 """
+import hmac
 import json
 import os
 import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -112,50 +118,119 @@ def reply(message_id, result=None, error=None):
         message["error"] = error
     else:
         message["result"] = result
-    sys.stdout.write(json.dumps(message) + "\n")
-    sys.stdout.flush()
+    return message
 
 
 def handle(message):
+    """One JSON-RPC message in, its reply out (None for notifications)."""
+    if not isinstance(message, dict):
+        return reply(None, error={"code": -32600, "message": "Invalid request"})
     method = message.get("method")
     message_id = message.get("id")
     if message_id is None:
-        return  # notification
+        return None
     if method == "initialize":
         requested = (message.get("params") or {}).get("protocolVersion") or PROTOCOL
-        reply(message_id, {"protocolVersion": requested, "capabilities": {"tools": {}},
+        return reply(message_id, {"protocolVersion": requested, "capabilities": {"tools": {}},
                            "serverInfo": {"name": "poolpilot", "version": "1.0.0"},
                            "instructions": "Call poolpilot_check_alerts every few minutes and relay what it returns. "
                                            "Use poolpilot_acknowledge when the user says they've seen an alert."})
-    elif method == "ping":
-        reply(message_id, {})
-    elif method == "tools/list":
-        reply(message_id, {"tools": TOOLS})
-    elif method == "tools/call":
+    if method == "ping":
+        return reply(message_id, {})
+    if method == "tools/list":
+        return reply(message_id, {"tools": TOOLS})
+    if method == "tools/call":
         params = message.get("params") or {}
         try:
             text, data = run_tool(params.get("name"), params.get("arguments") or {})
-            reply(message_id, {"content": [{"type": "text", "text": text}], "structuredContent": data, "isError": False})
+            return reply(message_id, {"content": [{"type": "text", "text": text}], "structuredContent": data, "isError": False})
         except KeyError:
-            reply(message_id, error={"code": -32602, "message": f"Unknown tool: {params.get('name')}"})
+            return reply(message_id, error={"code": -32602, "message": f"Unknown tool: {params.get('name')}"})
         except (RuntimeError, OSError, ValueError) as error:
-            reply(message_id, {"content": [{"type": "text", "text": str(error)}], "isError": True})
-    else:
-        reply(message_id, error={"code": -32601, "message": f"Method not found: {method}"})
+            return reply(message_id, {"content": [{"type": "text", "text": str(error)}], "isError": True})
+    return reply(message_id, error={"code": -32601, "message": f"Method not found: {method}"})
 
 
-def main():
+def dispatch(message):
+    if isinstance(message, list):
+        replies = [item for item in map(handle, message) if item is not None]
+        return replies or None
+    return handle(message)
+
+
+def serve_stdio():
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
         try:
-            message = json.loads(line)
+            result = dispatch(json.loads(line))
         except ValueError:
-            reply(None, error={"code": -32700, "message": "Parse error"})
-            continue
-        for item in message if isinstance(message, list) else [message]:
-            handle(item)
+            result = reply(None, error={"code": -32700, "message": "Parse error"})
+        if result is not None:
+            sys.stdout.write(json.dumps(result) + "\n")
+            sys.stdout.flush()
+
+
+class HttpHandler(BaseHTTPRequestHandler):
+    """Streamable HTTP transport, JSON responses only. Reachable from the internet through Funnel, so every
+    request must carry the secret; anything else gets a bare 404."""
+    server_version = "PoolPilotMCP"
+    token = ""
+
+    def log_message(self, *_):
+        pass  # the path holds the secret
+
+    def authorized(self):
+        path = self.path.split("?", 1)[0].rstrip("/")
+        supplied = path[len("/mcp/"):] if path.startswith("/mcp/") else ""
+        if path == "/mcp":
+            header = self.headers.get("Authorization", "")
+            supplied = header[len("Bearer "):] if header.startswith("Bearer ") else ""
+        return bool(self.token) and hmac.compare_digest(supplied.encode(), self.token.encode())
+
+    def send(self, status, body=None):
+        data = b"" if body is None else json.dumps(body).encode()
+        self.send_response(status)
+        if body is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        if not self.authorized():
+            return self.send(404, {"error": "Not found."})
+        length = int(self.headers.get("Content-Length") or 0)
+        if not 0 < length <= 65536:
+            return self.send(413, {"error": "Request too large."})
+        try:
+            result = dispatch(json.loads(self.rfile.read(length)))
+        except ValueError:
+            return self.send(400, reply(None, error={"code": -32700, "message": "Parse error"}))
+        self.send(202 if result is None else 200, result)
+
+    def do_GET(self):
+        self.send(405 if self.authorized() else 404, {"error": "Not found."} if not self.authorized() else None)
+
+    do_DELETE = do_GET
+
+
+def serve_http(port):
+    token_file = os.environ.get("POOLPILOT_MCP_TOKEN_FILE", "")
+    HttpHandler.token = Path(token_file).expanduser().read_text().strip() if token_file else ""
+    if len(HttpHandler.token) < 32:
+        sys.exit("POOLPILOT_MCP_TOKEN_FILE must hold a secret of at least 32 characters.")
+    with ThreadingHTTPServer(("127.0.0.1", port), HttpHandler) as server:
+        server.serve_forever()
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--http":
+        serve_http(int(sys.argv[2]))
+    else:
+        serve_stdio()
 
 
 if __name__ == "__main__":

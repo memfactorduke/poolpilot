@@ -95,7 +95,7 @@ Endpoints:
 
 These endpoints accept the dashboard's Tailscale identity or the `events_key_file` bearer key.
 
-`poolpilot_mcp.py` exposes these endpoints as a standard-library stdio MCP server with four tools: `poolpilot_check_alerts`, `poolpilot_acknowledge`, `poolpilot_list_alerts` and `poolpilot_status`. Configure it with `POOLPILOT_URL`, plus `POOLPILOT_KEY_FILE` when not relying on the Tailscale identity. The bot should call `poolpilot_check_alerts` every few minutes and relay exactly what it returns.
+`poolpilot_mcp.py` exposes these endpoints as a standard-library stdio MCP server with four tools: `poolpilot_check_alerts`, `poolpilot_acknowledge`, `poolpilot_list_alerts` and `poolpilot_status`. Configure it with `POOLPILOT_URL`, plus `POOLPILOT_KEY_FILE` when not relying on the Tailscale identity. The bot should call `poolpilot_check_alerts` every few minutes and relay exactly what it returns. Some bots run MCP servers on their own cloud machines and can't reach the tailnet. For those, `poolpilot_mcp.py --http PORT` serves Streamable HTTP on loopback, and you publish that port with Tailscale Funnel. Every request must present the secret from `POOLPILOT_MCP_TOKEN_FILE`, either as `/mcp/<secret>` or as a bearer token; anything else gets a 404. The secret only grants the four alert tools.
 
 ## Routing
 
