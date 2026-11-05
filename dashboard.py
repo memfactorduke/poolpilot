@@ -9,6 +9,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 from threading import Event, Lock, Thread
 import time
@@ -20,10 +22,23 @@ import traces
 from reauth import Reauth, ReauthError
 from model_policy import ModelPolicy, excluded
 from auth_history import AuthHistory
+from alerts import Alerts
 
 WEB = Path(__file__).resolve().parent / "web"
 MANAGEMENT = "/v8/management"
 RESERVE_PRIORITY = -100
+# An Ultrafast request that an account served at another speed: the plugin's graceful fallback.
+FALLBACK_SQL = "requested_tier = 'ultrafast' AND effective_tier != 'ultrafast' AND account != ''"
+TIER_NAMES = {"priority": "Fast", "fast": "Fast", "ultrafast": "Ultrafast", "flex": "Flex"}
+EVENT_WINDOW = 7 * 86400
+
+
+def tier_name(tier):
+    return TIER_NAMES.get(tier, "Standard")
+
+
+def is_fallback(row):
+    return row.get("requested_tier") == "ultrafast" and row.get("effective_tier") != "ultrafast" and bool(row.get("account"))
 
 
 def http(url, headers=None, method="GET", data=None, timeout=12):
@@ -136,6 +151,24 @@ class Proxy:
                 for name, window in fields if isinstance(window, dict)}
 
 
+ROUTING_WINDOWS = {"1h": (3600, 60), "24h": (86400, 1800)}
+TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+
+
+def client_app(agent):
+    """Name the client app from its User-Agent; device identity comes from the forwarded tailnet address."""
+    lowered = agent.lower()
+    if lowered.startswith("claude-cli/"):
+        return "Claude Code"
+    if lowered.startswith("codex desktop"):
+        return "Codex desktop"
+    if lowered.startswith(("codex-tui", "codex_cli_rs", "codex_exec", "codex-cli")):
+        return "Codex CLI"
+    if not agent:
+        return ""
+    return re.split(r"[/ (;]", agent, maxsplit=1)[0][:40] or "Other client"
+
+
 def account_id(row):
     # Names and account identities stay on the Mini. Only an opaque UI handle leaves it.
     return hashlib.sha256(row["name"].encode()).hexdigest()[:24]
@@ -162,8 +195,13 @@ class Dashboard:
         self.labels_file = self.state / 'account-labels.json'
         if self.labels_file.exists():
             self.labels = {**json.loads(self.labels_file.read_text()), **self.labels}
+        self.speed_lock = Lock()
+        self.tailnet_lock = Lock()
+        self.tailnet_names = {}
+        self.tailnet_checked = float("-inf")
         self.policy = ModelPolicy(self.proxy, self.state)
         self.auth_history = AuthHistory(self.state)
+        self.alerts = Alerts(self.state)
         self.reauth = Reauth(self.proxy, self.resolve_account, self.refresh.set, self.adopt_account, self.auth_history.record)
 
     def adopt_account(self, auth_id, provider, label):
@@ -195,6 +233,18 @@ class Dashboard:
         Thread(target=self.ingest, daemon=True, name="trace-ingest").start()
         Thread(target=self.refresh_catalog, daemon=True, name="catalog-refresh").start()
         Thread(target=self.reauth.watch, daemon=True, name="sign-in-observer").start()
+        Thread(target=self.tailnet, daemon=True, name="tailnet-names").start()
+        Thread(target=self.watch_alerts, daemon=True, name="alert-watch").start()
+
+    def watch_alerts(self):
+        """Fold the event feed into alert state every minute, so bots see grouped, deduplicated alerts."""
+        time.sleep(30)  # let the first inventory land so startup isn't reported as an outage
+        while True:
+            try:
+                self.alerts.record(self.events(self.alerts.cursor(), 500))
+            except (OSError, ValueError, KeyError) as error:
+                print(f"Alert update failed: {type(error).__name__}", file=sys.stderr, flush=True)
+            time.sleep(60)
 
     def collect(self):
         quota_cache = {}
@@ -304,7 +354,39 @@ class Dashboard:
                 "deferred_oversize_traces": self.deferred_oversize_traces,
                 "last_catalog_refresh": self.last_catalog_refresh,
                 "ultrafast_models": self.config.get("ultrafast_models", []),
+                "speed_policy": self.speed_policy(),
                 "inference_url": self.config["inference_url"]}
+
+    def speed_policy(self):
+        """The scheduler plugin's live policy file. Fallback is on unless the file says false."""
+        path = self.config.get("tier_policy_file")
+        if not path:
+            return {"configured": False, "editable": False, "ultrafast_fallback": True}
+        try:
+            data = json.loads(Path(path).read_text())
+        except (OSError, ValueError):
+            return {"configured": False, "editable": False, "ultrafast_fallback": True}
+        configured = isinstance(data, dict) and bool(str(data.get("ultrafast_auth_id") or "").strip())
+        return {"configured": configured, "editable": configured,
+                "ultrafast_fallback": configured and data.get("ultrafast_fallback") is not False}
+
+    def set_ultrafast_fallback(self, enabled):
+        if not isinstance(enabled, bool):
+            raise ValueError("invalid fallback setting")
+        path = Path(self.config["tier_policy_file"])
+        with self.speed_lock:
+            data = json.loads(path.read_text())
+            if not isinstance(data, dict) or not str(data.get("ultrafast_auth_id") or "").strip():
+                raise ValueError("no Ultrafast credential in the policy")
+            data["ultrafast_fallback"] = enabled
+            # The plugin reads the file on every request, so an atomic replace takes effect immediately.
+            temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            with open(temporary, "w", opener=lambda name, flags: os.open(name, flags | os.O_EXCL, 0o600)) as output:
+                json.dump(data, output, indent=2)
+                output.flush()
+                os.fsync(output.fileno())
+            temporary.replace(path)
+        return self.speed_policy()
 
     def codex_catalog(self, version):
         if not re.fullmatch(r"\d{1,3}\.\d{1,4}\.\d{1,4}", version):
@@ -316,7 +398,9 @@ class Dashboard:
                      if account["provider"] == "codex" and account["enabled"]]
         eligible = {model for account in seats for model in account["models"]}
         ultra_models = set(self.config.get("ultrafast_models", []))
-        ultra_models &= {model for account in seats if account["ultrafast"] for model in account["models"]}
+        # Cooldowns keep Ultrafast listed so the picker stays stable; a lost sign-in lasts until someone acts.
+        ultra_models &= {model for account in seats if account["ultrafast"] and not account.get("requires_sign_in")
+                         for model in account["models"]}
         rules, _ = self.policy.read()
         models = []
         for model in self.proxy.get_models("codex", version):
@@ -360,7 +444,7 @@ class Dashboard:
         rows = self.db.rows("""
             SELECT trace_id, started_at, method, path, status, model, provider,
                    requested_tier, effective_tier, response_tier, account,
-                   downstream_transport, upstream_transport, size_bytes
+                   downstream_transport, upstream_transport, size_bytes, client_ip, user_agent
             FROM traces FINAL
             WHERE ({model:String} = '' OR model = {model:String})
               AND ({provider:String} = '' OR provider = {provider:String})
@@ -370,21 +454,216 @@ class Dashboard:
             SETTINGS max_threads = 1, max_final_threads = 1, max_block_size = 512""",
             {"model": model, "provider": provider, "tier": tier, "before": before})
         for row in rows:
-            row['account_label'] = self.labels.get(row['account'], {}).get('label', row['account'])
+            self.describe_trace(row)
         return rows
+
+    def describe_trace(self, row):
+        row['fallback'] = tier_name(row.get('effective_tier', '')) if is_fallback(row) else ''
+        row['account_label'] = self.labels.get(row['account'], {}).get('label', row['account'])
+        row['account_id'] = account_id({'name': row['account']}) if row['account'] else ''
+        device = self.device(row.pop('client_ip', ''), row.get('user_agent', ''))
+        row['client'] = {'device': device['name'], 'app': client_app(row.pop('user_agent', '')), 'self': device['self']}
+        return row
 
     def trace(self, identifier):
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,110}", identifier):
             raise ValueError("invalid trace")
         rows = self.db.rows("SELECT * FROM traces FINAL WHERE trace_id = {id:String} LIMIT 1", {"id": identifier})
-        return rows[0] if rows else None
+        return self.describe_trace(rows[0]) if rows else None
+
+    def tailnet(self):
+        """Tailnet address -> device, refreshed at most every five minutes and never on the request path twice."""
+        with self.tailnet_lock:
+            if time.monotonic() - self.tailnet_checked < 300:
+                return self.tailnet_names
+            self.tailnet_checked = time.monotonic()
+            binary = self.config.get("tailscale_cli") or shutil.which("tailscale") or TAILSCALE_APP
+            try:
+                status = json.loads(subprocess.run([binary, "status", "--json"], capture_output=True,
+                                                   timeout=4, check=True).stdout)
+                names = {}
+                peers = [(status.get("Self") or {}, True)] + [(peer, False) for peer in (status.get("Peer") or {}).values()]
+                for peer, is_self in peers:
+                    name = peer.get("HostName") or (peer.get("DNSName") or "").split(".")[0]
+                    for address in peer.get("TailscaleIPs") or []:
+                        names[address] = {"name": name or address, "os": peer.get("OS", ""), "self": is_self}
+                self.tailnet_names = names
+            except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+                pass
+            return self.tailnet_names
+
+    def device(self, address, agent):
+        if not address and not agent:
+            return {"key": "untracked", "name": "Before client tracking", "os": "", "self": False}
+        named = self.config.get("device_names", {})
+        if not address:
+            return {"key": "local", "name": named.get("local", "This hub"), "os": "macOS", "self": True}
+        found = self.tailnet().get(address, {})
+        return {"key": address, "name": named.get(address) or found.get("name") or address,
+                "os": found.get("os", ""), "self": bool(found.get("self"))}
+
+    def routing(self, window):
+        seconds, bucket = ROUTING_WINDOWS.get(window, ROUTING_WINDOWS["1h"])
+        # Both values come from the fixed window table, so they are safe to place in the SQL text.
+        since = f"started_at >= now() - INTERVAL {int(seconds)} SECOND"
+        settings = "SETTINGS max_threads = 1, max_final_threads = 1"
+        grouped = self.db.rows(f"""
+            SELECT account, provider, client_ip, user_agent,
+                   count() AS requests, countIf(status >= 400) AS errors,
+                   toUInt32(toUnixTimestamp(max(started_at))) AS last_at,
+                   argMax(model, started_at) AS last_model
+            FROM traces FINAL WHERE {since}
+            GROUP BY account, provider, client_ip, user_agent {settings}""")
+        buckets = self.db.rows(f"""
+            SELECT intDiv(toUInt32(toUnixTimestamp(started_at)), {int(bucket)}) * {int(bucket)} AS t,
+                   count() AS requests, countIf(status >= 400) AS errors
+            FROM traces FINAL WHERE {since}
+            GROUP BY t ORDER BY t {settings}""")
+        current = self.db.rows(f"""
+            SELECT provider, argMax(account, started_at) AS account
+            FROM traces FINAL WHERE {since} AND status < 400 AND account != ''
+            GROUP BY provider {settings}""")
+        accounts, clients, edges = {}, {}, {}
+        for row in grouped:
+            requests, errors, last = int(row["requests"]), int(row["errors"]), int(row["last_at"])
+            device = self.device(row["client_ip"], row["user_agent"])
+            app = client_app(row["user_agent"]) or ("Unknown client" if device["key"] != "untracked" else "Earlier requests")
+            client_key = f'{device["key"]}|{app}'
+            client = clients.setdefault(client_key, {"key": client_key, "device": device, "app": app,
+                                                     "requests": 0, "errors": 0, "last_at": 0, "providers": []})
+            client["requests"] += requests
+            client["errors"] += errors
+            client["last_at"] = max(client["last_at"], last)
+            if row["provider"] and row["provider"] not in client["providers"]:
+                client["providers"].append(row["provider"])
+            if not row["account"]:
+                continue
+            handle = account_id({"name": row["account"]})
+            account = accounts.setdefault(handle, {"id": handle, "requests": 0, "errors": 0, "last_at": 0, "last_model": ""})
+            account["requests"] += requests
+            account["errors"] += errors
+            if last >= account["last_at"]:
+                account["last_at"], account["last_model"] = last, row["last_model"]
+            edge = edges.setdefault((handle, client_key), {"account": handle, "client": client_key, "requests": 0})
+            edge["requests"] += requests
+        hub = next((entry for entry in self.tailnet().values() if entry["self"]), {})
+        return {"window": window if window in ROUTING_WINDOWS else "1h", "seconds": seconds, "bucket_seconds": bucket,
+                "generated_at": int(time.time()), "hub_device": hub.get("name", ""),
+                "total": sum(int(row["requests"]) for row in grouped),
+                "accounts": list(accounts.values()), "clients": sorted(clients.values(), key=lambda c: -c["requests"]),
+                "edges": list(edges.values()), "buckets": [{key: int(value) for key, value in row.items()} for row in buckets],
+                "current": {row["provider"]: account_id({"name": row["account"]}) for row in current if row["provider"]}}
 
     def stats(self):
         return self.db.rows("""
             SELECT count() AS requests, countIf(status >= 400) AS errors,
                    countIf(requested_tier = 'ultrafast') AS ultrafast,
+                   countIf(""" + FALLBACK_SQL + """) AS fallbacks,
                    sum(size_bytes) AS bytes
             FROM traces FINAL WHERE started_at >= now() - INTERVAL 24 HOUR""")[0]
+
+    def open_issues(self, snapshot):
+        """What is wrong right now, worst first, in sentences a person or a bot can relay as is."""
+        issues = []
+        if not snapshot.get("proxy_ok"):
+            issues.append({"kind": "proxy_down", "severity": "error",
+                           "message": "The proxy on the hub isn't responding, so every request is failing."})
+        if not self.ingest_ok:
+            issues.append({"kind": "traces_unavailable", "severity": "warning",
+                           "message": "Trace storage is unavailable, so request errors and fallbacks can't be reported."})
+        accounts = [account for account in snapshot.get("accounts", []) if account.get("enabled")]
+        for provider in sorted({account["provider"] for account in accounts}):
+            members = [account for account in accounts if account["provider"] == provider]
+            if not any(account.get("available") for account in members):
+                name = provider.title()
+                issues.append({"kind": "provider_down", "severity": "error", "provider": provider,
+                               "message": f"{name} has no working account, so {name} requests are failing."})
+        for account in accounts:
+            who = f"{account['label']} ({account['provider'].title()})"
+            details = {"provider": account["provider"], "account": account["label"], "account_id": account["id"]}
+            if account.get("requires_sign_in"):
+                issues.append({"kind": "sign_in_required", "severity": "warning", **details,
+                               "message": f"{who} needs to sign in again."})
+            elif not account.get("available"):
+                issues.append({"kind": "account_unavailable", "severity": "warning", **details,
+                               "message": f"{who} is unavailable ({account.get('status') or 'unknown'})."})
+        seats = [account for account in accounts if account["provider"] == "codex" and account.get("ultrafast")]
+        if seats and not any(account.get("available") for account in seats):
+            names = ", ".join(account["label"] for account in seats)
+            fallback = self.speed_policy()["ultrafast_fallback"]
+            issues.append({"kind": "ultrafast_degraded", "severity": "warning", "provider": "codex", "account": names,
+                           "fallback": fallback,
+                           "message": f"Ultrafast requests are running as Fast because {names} is unavailable." if fallback
+                           else f"Ultrafast requests are being rejected because {names} is unavailable."})
+        rank = {"error": 0, "warning": 1}
+        return sorted(issues, key=lambda issue: rank[issue["severity"]])
+
+    def events(self, since=0.0, limit=100):
+        """Errors, speed fallbacks and sign-in changes recorded after `since` (seconds), newest first.
+
+        Poll with the returned cursor. Trace events use ingestion time, so long requests that finish late are
+        still delivered. Ids are stable; drop any id already seen."""
+        now = time.time()
+        since = max(float(since), now - EVENT_WINDOW)
+        limit = max(1, min(int(limit), 500))
+        with self.lock:
+            snapshot = json.loads(json.dumps(self.snapshot))
+        seats = ", ".join(account["label"] for account in snapshot["accounts"]
+                          if account["provider"] == "codex" and account.get("ultrafast")) or "the Ultrafast account"
+        public = self.config.get("public_url", "").rstrip("/")
+        items, cursor, traces_ok = [], since, True
+        try:
+            rows = self.db.rows("""
+                SELECT trace_id, toUnixTimestamp64Milli(started_at) AS started_ms,
+                       toUnixTimestamp64Milli(ingested_at) AS ingested_ms, status, method, path, model, provider,
+                       account, requested_tier, effective_tier, client_ip, user_agent
+                FROM traces FINAL
+                WHERE ingested_at > fromUnixTimestamp64Milli({since:Int64})
+                  AND (status >= 400 OR (""" + FALLBACK_SQL + """))
+                ORDER BY ingested_at DESC, trace_id DESC LIMIT {limit:UInt32}
+                SETTINGS max_threads = 1, max_final_threads = 1""", {"since": int(since * 1000), "limit": limit})
+        except (OSError, ValueError, KeyError):
+            rows, traces_ok = [], False
+        for row in rows:
+            recorded = int(row["ingested_ms"]) / 1000
+            cursor = max(cursor, recorded)
+            status = int(row["status"])
+            label = self.labels.get(row["account"], {}).get("label", "") if row["account"] else ""
+            device = self.device(row.get("client_ip", ""), row.get("user_agent", ""))
+            client = " on ".join(part for part in (client_app(row.get("user_agent", "")), device["name"]) if part)
+            subject = row["model"] or row["path"] or "A request"
+            fallback = is_fallback(row)
+            served = tier_name(row["effective_tier"])
+            base = {"id": f"trace:{row['trace_id']}", "at": int(row["started_ms"]) / 1000, "recorded_at": recorded,
+                    "provider": row["provider"], "account": label, "model": row["model"], "status": status,
+                    "client": client, "fallback": fallback, "trace_id": row["trace_id"],
+                    "url": f"{public}/#traces/{row['trace_id']}" if public else ""}
+            where = f" on {label}" if label else ""
+            source = f" ({client})" if client else ""
+            if status >= 400:
+                after = f" after falling back from Ultrafast to {served}" if fallback else ""
+                items.append({**base, "kind": "request_error", "severity": "error",
+                              "message": f"{subject} failed with HTTP {status}{after}{where}{source}."})
+            else:
+                items.append({**base, "kind": "speed_fallback", "severity": "warning",
+                              "requested_speed": "Ultrafast", "served_speed": served,
+                              "message": f"Ultrafast request for {subject} ran as {served}{where} because {seats} "
+                                         f"couldn't take it. It still succeeded{source}."})
+        try:
+            for event in self.auth_history.alerts(since):
+                cursor = max(cursor, event["observed_at"])
+                who = f"{event['label']} ({(event['provider'] or '').title()})"
+                message = {"sign_in_required": f"{who} needs to sign in again.",
+                           "sign_in_restored": f"{who} is signed in again.",
+                           "failed": f"A sign-in attempt for {who} failed."}[event["event"]]
+                items.append({"id": f"auth:{event['id']}", "at": event["occurred_at"], "recorded_at": event["observed_at"],
+                              "kind": event["event"], "severity": "info" if event["event"] == "sign_in_restored" else "warning",
+                              "provider": event["provider"], "account": event["label"], "message": message})
+        except OSError:
+            pass
+        items.sort(key=lambda item: item["recorded_at"], reverse=True)
+        return {"generated_at": now, "cursor": cursor, "traces_ok": traces_ok,
+                "open_issues": self.open_issues(snapshot), "events": items[:limit]}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -414,6 +693,18 @@ class Handler(BaseHTTPRequestHandler):
                 and host == urlsplit(self.app.config["public_url"]).netloc.casefold()
                 and login in {identity.casefold() for identity in identities})
 
+    def events_key_ok(self):
+        """Read-only event feed for bots and MCP servers that can't present a Tailscale user identity."""
+        key_file = self.app.config.get("events_key_file")
+        if not key_file or self.client_address[0] != "127.0.0.1":
+            return False
+        try:
+            key = Path(key_file).read_text().strip()
+        except OSError:
+            return False
+        supplied = self.headers.get("Authorization", "")
+        return bool(key) and hmac.compare_digest(supplied.encode(), f"Bearer {key}".encode())
+
     def do_GET(self):
         path = urlsplit(self.path)
         if path.path == "/health" and self.client_address[0] == "127.0.0.1":
@@ -432,6 +723,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(400, {"error": "Invalid client version."})
             except (OSError, KeyError):
                 self.respond(503, {"error": "Model catalog is temporarily unavailable."})
+            return
+        if path.path == "/api/alerts" and (self.allowed() or self.events_key_ok()):
+            try:
+                self.respond(200, {"alerts": self.app.alerts.pending(), "unacknowledged": self.app.alerts.unacknowledged_count()})
+            except OSError:
+                self.respond(503, {"error": "Alerts are temporarily unavailable."})
+            return
+        if path.path == "/api/events" and (self.allowed() or self.events_key_ok()):
+            try:
+                query = parse_qs(path.query)
+                self.respond(200, self.app.events(float(query.get("since", ["0"])[0]), int(query.get("limit", ["100"])[0])))
+            except ValueError:
+                self.respond(400, {"error": "Invalid request."})
             return
         if not self.allowed():
             self.respond(403, {"error": "Open PoolPilot from an authorized Tailscale device."})
@@ -453,6 +757,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, self.app.auth_history.events(account, int(before)))
             elif path.path == "/api/stats":
                 self.respond(200, self.app.stats())
+            elif path.path == "/api/routing":
+                self.respond(200, self.app.routing(parse_qs(path.query).get("window", ["1h"])[0]))
             elif re.fullmatch(r'/api/reauth/[A-Za-z0-9_-]{43}', path.path):
                 self.respond(200, self.app.reauth.status(path.path.rsplit('/', 1)[1], self.headers.get('Tailscale-User-Login', '').casefold()))
             elif path.path == "/api/traces":
@@ -469,7 +775,31 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, KeyError, IndexError):
             self.respond(503, {"error": "Data is temporarily unavailable."})
 
+    def alert_action(self, body):
+        if self.path == "/api/alerts/claim":
+            return self.app.alerts.claim()
+        if self.path == "/api/alerts/ack":
+            ids = body.get("ids")
+            if body.get("all") is not True and not (isinstance(ids, list) and ids):
+                raise ValueError("ids or all required")
+            return self.app.alerts.acknowledge(ids, body.get("all") is True)
+        return None
+
     def do_POST(self):
+        if self.path in ("/api/alerts/claim", "/api/alerts/ack") and self.events_key_ok():
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 <= length <= 16384:
+                    raise ValueError("body too large")
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("object required")
+                self.respond(200, self.alert_action(body))
+            except ValueError:
+                self.respond(400, {"error": "Invalid action."})
+            except OSError:
+                self.respond(503, {"error": "Alerts are temporarily unavailable."})
+            return
         if not self.allowed() or self.headers.get("Origin") != self.app.config["public_url"]:
             self.respond(403, {"error": "Action rejected."})
             return
@@ -492,6 +822,15 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.app.policy.update(provider, body.get('id'), body.get('enabled'), body.get('revision'), inventory)
                 self.app.refresh.set()
                 self.respond(200, result)
+                return
+            if self.path in ("/api/alerts/claim", "/api/alerts/ack"):
+                self.respond(200, self.alert_action(body))
+                return
+            if self.path == "/api/speed-policy":
+                if not self.app.speed_policy()["editable"]:
+                    self.respond(409, {"error": "Set tier_policy_file in the hub config to change this."})
+                    return
+                self.respond(200, self.app.set_ultrafast_fallback(body.get("ultrafast_fallback")))
                 return
             match = re.fullmatch(r"/api/accounts/([0-9a-f]{24})/reserve", self.path)
             if match:

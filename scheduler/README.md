@@ -27,17 +27,18 @@ Use the exact `id` string from `GET /v8/management/credentials` for the entitlem
 
 ```json
 {
-  "ultrafast_auth_id": "exact-codex-credential-id"
+  "ultrafast_auth_id": "exact-codex-credential-id",
+  "ultrafast_fallback": true
 }
 ```
 
 Give the policy file mode 0600 and replace it atomically to update the rules. A missing or invalid policy rejects Ultrafast requests with HTTP 409. Confirm the credential is entitled with the actual provider account and a controlled upstream request. The `plan_type` label alone cannot distinguish the Pro pricing tiers. The launchd environment variable `POOLPILOT_TIER_POLICY` can supply the absolute path when a block-form `policy_path` is absent.
 
-The C ABI scheduler gets candidates that passed the host's model, cooldown, pinned credential, and other eligibility checks. The plugin opts into seeing all ready priorities, which lets explicit Ultrafast requests select a verified credential in reserve. When that exact candidate is missing it rejects the request instead of routing to another account or changing the requested service tier.
+The C ABI scheduler gets candidates that passed the host's model, cooldown, pinned credential, and other eligibility checks. The plugin opts into seeing all ready priorities, which lets explicit Ultrafast requests select a verified credential in reserve. When that exact candidate is missing, the plugin falls back by default: it picks a Fast candidate (respecting `fast_auth_ids` when present, otherwise native selection), and the after-auth interceptor rewrites the body's `service_tier` from `ultrafast` to `priority`, or removes it when the chosen credential isn't in a restricted Fast list. Set `"ultrafast_fallback": false` in the policy to reject instead with HTTP 409. A policy without `ultrafast_auth_id` always rejects Ultrafast. The PoolPilot dashboard detects fallbacks from traces (requested `ultrafast`, upstream request at another tier) and reports each one.
 
 The optional `fast_auth_ids` array can restrict the distinct Fast/`priority` speed to independently verified Codex credentials. Leave that field out to use native Fast selection. An empty list rejects managed Fast requests. When configured, the highest-priority eligible candidate wins and list order breaks ties.
 
-CLIProxyAPI pins WebSocket conversations to their upstream credential. The after-auth interceptor checks each outbound turn, including turns in a Codex duplex stream, against its actual selected credential and the current body tier. If a conversation pinned to an incompatible account changes speed, the request fails explicitly. Open a new chat or reconnect with full context when changing speed across credentials. Do not add payload rules that inject a premium tier after selection.
+CLIProxyAPI pins WebSocket conversations to their upstream credential. The after-auth interceptor checks each outbound turn, including turns in a Codex duplex stream, against its actual selected credential and the current body tier. If a conversation pinned to an incompatible account changes speed, the request fails explicitly, except that Ultrafast turns are downgraded to Fast while fallback is on. Open a new chat or reconnect with full context when changing speed across credentials. Do not add payload rules that inject a premium tier after selection.
 
 The proxy prefers WebSocket-enabled Codex credentials in a downstream WebSocket session. Set the same WebSocket capability on primary and reserve credentials to preserve the priority order for standard requests.
 

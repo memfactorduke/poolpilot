@@ -1,28 +1,74 @@
 "use strict";
 
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
 const element = (id) => document.getElementById(id);
+const SVG_NS = "http://www.w3.org/2000/svg";
+
 let snapshot = null;
-let traceCursor = "";
-let traceQuery = null;
-let fetchGeneration = 0;
+const traffic = {"1h": null, "24h": null};
+let routingWindow = "1h";
+let routingFailed = false;
+let routingFailedSince = null;
+let hubDeviceName = "";
+let selectedAccount = null;
+let connectionLost = false;
+let lastUpdated = 0;
+let stats = null;
+let refreshGeneration = 0;
 let noticeTimer;
 let signInSession = null;
 let signInPoll;
 let signInGeneration = 0;
 let signInQueue = Promise.resolve();
 let signInAccount = null;
-let refreshGeneration = 0;
+let traceCursor = "";
+let traceQuery = null;
+let tracePages = 0;
+let traceGeneration = 0;
+let traceLive = true;
+let traceProvider = "";
+let selectedTrace = null;
 let detailGeneration = 0;
 let historyGeneration = 0;
 let historyCursor = 0;
 let historyQuery = "";
-let historyAccountsKey = "";
 let historyPaged = false;
+let historyTokens = false;
+let timelineEvents = null;
+let timelineLoadedAt = 0;
+let modelShow = "all";
+const activityCache = new Map();
 
-function node(tag, value, className) {
+function h(tag, props, ...children) {
   const item = document.createElement(tag);
-  if (value !== undefined) item.textContent = value;
-  if (className) item.className = className;
+  for (const [key, value] of Object.entries(props || {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key === "class") item.className = value;
+    else if (key === "text") item.textContent = value;
+    else if (key === "dataset") Object.assign(item.dataset, value);
+    else if (key === "vars") for (const [name, setting] of Object.entries(value)) item.style.setProperty(name, setting);
+    else if (key.startsWith("on")) item.addEventListener(key.slice(2), value);
+    else item.setAttribute(key, value === true ? "" : value);
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    item.append(child instanceof Node ? child : String(child));
+  }
+  return item;
+}
+
+function svg(tag, attributes) {
+  const item = document.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attributes || {})) item.setAttribute(key, value);
+  return item;
+}
+
+function icon(name, className = "i sm") {
+  const item = svg("svg", {class: className, "aria-hidden": "true"});
+  item.append(svg("use", {href: `#i-${name}`}));
   return item;
 }
 
@@ -45,139 +91,1637 @@ function notice(message) {
   clearTimeout(noticeTimer);
   box.textContent = message;
   box.hidden = !message;
-  if (message) noticeTimer = setTimeout(() => { box.hidden = true; }, 6500);
+  if (message) noticeTimer = setTimeout(() => { box.hidden = true; }, 4500);
 }
 
-function stamp(value) {
-  if (!value) return "—";
-  const date = new Date(typeof value === "number" ? value * 1000 : value.replace(" ", "T") + (/Z$|[+-]\d\d:\d\d$/.test(value) ? "" : "Z"));
-  return Number.isNaN(date.valueOf()) ? "—" : date.toLocaleString([], {month:"short",day:"numeric",hour:"numeric",minute:"2-digit"});
+const clamp = (value) => Math.max(0, Math.min(100, value));
+const plural = (count, word, many = `${word}s`) => `${count} ${count === 1 ? word : many}`;
+const formatCount = (value) => Number(value || 0).toLocaleString();
+const percent = (value) => (value > 0 && value < 1 ? "<1%" : `${Math.round(value)}%`);
+
+function toDate(value) {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") return new Date(value * 1000);
+  const text = String(value);
+  if (/^\d+(\.\d+)?$/.test(text)) return new Date(Number(text) * 1000);
+  const iso = text.includes("T") ? text : text.replace(" ", "T");
+  const date = new Date(/Z$|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`);
+  return Number.isNaN(date.valueOf()) ? null : date;
 }
 
-function accountCard(account) {
-  const card = node("article", undefined, `account${account.requires_sign_in ? " needs-signin" : ""}`);
-  const top = node("div", undefined, "account-top");
-  const title = node("div");
-  title.append(node("h3", account.label), node("small", account.provider));
-  const state = account.available ? (account.reserve ? "Reserve" : "Ready") : account.status;
-  top.append(title, node("span", state, `badge ${account.available && !account.reserve ? "good" : "warn"}`));
-  card.append(top);
-  const windows = Object.entries(account.quota ?? {}).filter(([, quota]) => quota.used !== null && quota.used !== undefined);
-  for (const [name, quota] of windows) {
-    const row = node("div", undefined, "quota");
-    const line = node("div", undefined, "quota-title");
-    const remaining = Math.max(0, Math.min(100, 100 - Number(quota.used)));
-    line.append(node("span", name), node("strong", `${Math.round(remaining)}% left`));
-    const bar = node("progress");
-    bar.max = 100;
-    bar.value = remaining;
-    bar.setAttribute("aria-label", `${name} quota remaining`);
-    row.append(line, bar);
-    if (quota.reset) row.append(node("span", `Resets ${stamp(quota.reset)}`, "quota-reset"));
-    card.append(row);
+const sameDay = (a, b) => a.toDateString() === b.toDateString();
+const clockTime = (date) => date.toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
+
+function when(date) {
+  if (!date) return "—";
+  const now = new Date();
+  if (sameDay(date, now)) return clockTime(date);
+  if (Math.abs(date - now) < 6 * 86400000) return `${date.toLocaleDateString([], {weekday: "short"})} ${clockTime(date)}`;
+  return `${date.toLocaleDateString([], {month: "short", day: "numeric"})}, ${clockTime(date)}`;
+}
+
+function dayLabel(date) {
+  return date ? date.toLocaleDateString([], {month: "short", day: "numeric"}) : "—";
+}
+
+function span(seconds) {
+  const total = Math.abs(seconds);
+  if (total < 3600) return `${Math.max(1, Math.floor(total / 60))} min`;
+  if (total < 86400) {
+    const minutes = Math.floor((total % 3600) / 60);
+    return `${Math.floor(total / 3600)} h${minutes ? ` ${minutes} min` : ""}`;
   }
-  if (!windows.length) card.append(node("div", "Quota unavailable", "quota-reset"));
-  const auth = account.auth ?? {};
-  const details = node("div", undefined, "account-auth");
-  if (account.requires_sign_in) details.append(node("span", "Sign in to return this account to the pool.", "attention"));
-  else if (auth.access_token_expires_at) details.append(node("span", `Access token expires ${stamp(auth.access_token_expires_at)}`));
-  if (auth.last_sign_in_at) details.append(node("span", `Last sign-in ${stamp(auth.last_sign_in_at)}`));
-  if (["codex", "claude"].includes(account.provider)) {
-    details.append(node("span", `${auth.reauth_count_30d || 0} reauthentications recorded · 30 days`));
-  }
-  details.append(node("span", `${account.models.length} available models${account.ultrafast ? " · Ultrafast seat" : ""}`));
-  card.append(details);
-  const actions = node("div", undefined, "account-actions");
-  if (["codex", "claude"].includes(account.provider)) {
-    const login = node("button", "Reauthenticate", `button${account.requires_sign_in ? " primary" : ""}`);
-    login.id = `account-${account.id}-signin`;
-    login.addEventListener("click", () => openSignIn(account));
-    actions.append(login);
-    const history = node("button", "History", "button quiet");
-    history.id = `account-${account.id}-history`;
-    history.setAttribute("aria-label", `Sign-in history for ${account.label}`);
-    history.addEventListener("click", () => {
-      element("history-account").value = account.id;
-      location.hash = "signins";
-    });
-    actions.append(history);
-  }
-  const reserve = node("button", account.reserve ? "In reserve" : "Reserve", "button quiet reserve-toggle");
-  reserve.id = `account-${account.id}-reserve`;
-  reserve.setAttribute("aria-pressed", String(account.reserve));
-  reserve.title = account.reserve ? "Move to the regular pool" : "Move to the reserve pool";
-  reserve.addEventListener("click", async () => {
-    reserve.disabled = true;
-    try {
-      await request(`/api/accounts/${account.id}/reserve`, {reserve: !account.reserve});
-      notice(`${account.label} moved to ${account.reserve ? "the regular pool" : "reserve"}.`);
-      setTimeout(refresh, 1200);
-    } catch (error) { notice(error.message); }
-    finally { reserve.disabled = false; }
-  });
-  actions.append(reserve);
-  card.append(actions);
-  return card;
+  const hours = Math.floor((total % 86400) / 3600);
+  return `${Math.floor(total / 86400)} d${hours ? ` ${hours} h` : ""}`;
 }
 
-function showPool(data) {
-  element("active-count").textContent = data.accounts.filter(a => a.available).length;
-  element("reserve-count").textContent = data.accounts.filter(a => a.reserve).length;
-  const focusId = document.activeElement?.id;
-  const order = [...data.accounts].sort((a,b) => Number(Boolean(b.requires_sign_in)) - Number(Boolean(a.requires_sign_in)) || Number(a.reserve) - Number(b.reserve) || a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label));
-  element("accounts").replaceChildren(...order.map(accountCard));
-  if (focusId?.startsWith("account-")) element(focusId)?.focus({preventScroll:true});
-  element("pool-updated").textContent = `Inventory refreshed ${stamp(data.updated_at)}`;
-  element("storage-state").textContent = data.trace_storage_ok ? `ClickHouse ready · Last trace ${stamp(data.last_trace_import)}` : "Trace storage unavailable";
+function relative(date) {
+  if (!date) return "";
+  const seconds = (date - Date.now()) / 1000;
+  if (Math.abs(seconds) < 60) return seconds > 0 ? "in a moment" : "just now";
+  return seconds > 0 ? `in ${span(seconds)}` : `${span(seconds)} ago`;
 }
 
-function showModels() {
+function gigabytes(bytes) {
+  const value = Number(bytes || 0);
+  if (value >= 1e9) return [(value / 1e9).toFixed(1), "GB"];
+  if (value >= 1e6) return [(value / 1e6).toFixed(0), "MB"];
+  return [(value / 1e3).toFixed(0), "KB"];
+}
+
+// ---------------------------------------------------------------------------
+// Account model
+// ---------------------------------------------------------------------------
+
+const PROVIDERS = {codex: {name: "Codex", glyph: "codex"}, claude: {name: "Claude", glyph: "claude"}, xai: {name: "xAI", glyph: "xai"}};
+const PROVIDER_ORDER = ["codex", "claude", "xai"];
+const SIGN_IN_PROVIDERS = ["codex", "claude"];
+// Pools the devices depend on: one of these going fully down is worth a banner. Others (xAI) only list in Issues.
+const ESSENTIAL_PROVIDERS = ["codex", "claude"];
+const STATE_LABEL = {ready: "Ready", reserve: "Reserve", limit: "At limit", signin: "Needs sign-in", down: "Unavailable", off: "Off"};
+const PLAN_NAMES = {
+  plus: "Plus", team: "Team", pro: "Pro", prolite: "Pro Lite", promax: "Pro Max", free: "Free", edu: "Edu",
+  enterprise: "Enterprise", business: "Business", self_serve_business_prolite: "Business Pro Lite",
+  max: "Max", max_5x: "Max 5×", max_20x: "Max 20×", team_premium: "Team Premium",
+};
+const WINDOW_ORDER = ["Session", "Weekly"];
+
+const providerInfo = (provider) => PROVIDERS[provider] || {name: provider ? provider[0].toUpperCase() + provider.slice(1) : "Other", glyph: "globe"};
+const providerRank = (provider) => (PROVIDER_ORDER.indexOf(provider) + 1) || 99;
+
+function glyph(provider, size = "") {
+  return h("span", {class: `pg ${size}`.trim()}, icon(providerInfo(provider).glyph, ""));
+}
+
+function accounts(provider) {
+  const all = snapshot?.accounts ?? [];
+  return provider ? all.filter((account) => account.provider === provider) : all;
+}
+
+function providers() {
+  return [...new Set(accounts().map((account) => account.provider))].sort((a, b) => providerRank(a) - providerRank(b) || a.localeCompare(b));
+}
+
+function sortAccounts(list) {
+  return [...list].sort((a, b) => Number(a.reserve) - Number(b.reserve)
+    || (b.weight ?? -1) - (a.weight ?? -1) || a.label.localeCompare(b.label));
+}
+
+function findAccount(id) {
+  return accounts().find((account) => account.id === id) ?? null;
+}
+
+function quotaWindows(account) {
+  const rank = (name) => (WINDOW_ORDER.indexOf(name) + 1) || 9;
+  return Object.entries(account.quota ?? {})
+    .filter(([, quota]) => quota && quota.used !== null && quota.used !== undefined && Number.isFinite(Number(quota.used)))
+    .map(([name, quota]) => ({name, left: clamp(100 - Number(quota.used)), reset: toDate(quota.reset)}))
+    .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
+}
+
+function exhaustedWindow(account) {
+  return quotaWindows(account).find((window) => window.left <= 0) ?? null;
+}
+
+function accountState(account) {
+  if (account.requires_sign_in) return "signin";
+  if (account.enabled === false) return "off";
+  if (exhaustedWindow(account)) return "limit";
+  if (!account.available) return "down";
+  if (account.reserve) return "reserve";
+  return "ready";
+}
+
+function planName(account) {
+  const plan = (account.plan || "").toLowerCase();
+  if (!plan) return "";
+  return PLAN_NAMES[plan] || account.plan.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function signInSince(account) {
+  return toDate(account.auth?.sign_in_required_since ?? account.sign_in_required_at);
+}
+
+function tokenExpiry(account) {
+  return toDate(account.auth?.access_token_expires_at ?? account.access_token_expires_at);
+}
+
+// Mirrors the menu: weighted remaining quota of the regular accounts, by plan weight when every weight is known.
+function pool(provider) {
+  const all = accounts(provider);
+  const regular = all.filter((account) => !account.reserve && account.enabled !== false);
+  const weighted = regular.length > 0 && regular.every((account) => account.capacity_known);
+  const names = [...new Set(regular.flatMap((account) => quotaWindows(account).map((window) => window.name)))]
+    .sort((a, b) => ((WINDOW_ORDER.indexOf(a) + 1) || 9) - ((WINDOW_ORDER.indexOf(b) + 1) || 9) || a.localeCompare(b));
+  const now = Date.now();
+  const windows = names.map((name) => {
+    const rows = regular.map((account) => [account, quotaWindows(account).find((window) => window.name === name)]).filter(([, window]) => window);
+    let total = 0;
+    let sum = 0;
+    for (const [account, window] of rows) {
+      const weight = weighted ? Math.min(Math.max(Number(account.weight ?? 1), 0), 1e6) : 1;
+      total += weight;
+      sum += weight * window.left;
+    }
+    const next = rows.filter(([, window]) => window.left < 100 && window.reset && window.reset > now)
+      .sort((a, b) => a[1].reset - b[1].reset)[0] ?? null;
+    return {name, left: total ? sum / total : null, next: next ? {account: next[0], window: next[1]} : null};
+  }).filter((window) => window.left !== null);
+  const usableReserve = all.filter((account) => accountState(account) === "reserve");
+  const ready = regular.filter((account) => accountState(account) === "ready");
+  return {
+    all, regular, weighted, windows, ready, usableReserve,
+    reserve: all.filter((account) => account.reserve),
+    signin: all.filter((account) => account.requires_sign_in),
+    level: !all.length ? "off" : !ready.length && !usableReserve.length ? "down" : ready.length < regular.length ? "degraded" : "ok",
+  };
+}
+
+function failureCause(account) {
+  const state = accountState(account);
+  if (state === "signin") return "needs sign-in";
+  if (state === "off") return "is turned off";
+  if (state === "limit") {
+    const back = exhaustedWindow(account)?.reset;
+    return back ? `is at its quota limit until ${when(back)}` : "is at its quota limit";
+  }
+  const expiry = tokenExpiry(account);
+  if (expiry && expiry < new Date()) return `is failing (token expired ${dayLabel(expiry)})`;
+  return `is failing (the proxy reports “${account.status || "error"}”)`;
+}
+
+// ---------------------------------------------------------------------------
+// Traffic
+// ---------------------------------------------------------------------------
+
+const currentTraffic = () => traffic[routingWindow];
+const windowWords = () => (routingWindow === "24h" ? "last 24 hours" : "last hour");
+
+function accountTraffic(id) {
+  return currentTraffic()?.accounts.find((entry) => entry.id === id) ?? null;
+}
+
+function providerRequests(provider) {
+  const ids = new Set(accounts(provider).map((account) => account.id));
+  return (currentTraffic()?.accounts ?? []).filter((entry) => ids.has(entry.id)).reduce((sum, entry) => sum + entry.requests, 0);
+}
+
+// Shares are within the account's own pool, so a quiet provider still shows how its work is split.
+function poolShare(account) {
+  const total = providerRequests(account.provider);
+  return total ? ((accountTraffic(account.id)?.requests ?? 0) / total) * 100 : 0;
+}
+
+function trafficShare(provider) {
+  const total = currentTraffic()?.total || 0;
+  return total ? (providerRequests(provider) / total) * 100 : 0;
+}
+
+function busiest(provider) {
+  const entries = accounts(provider).map((account) => [account, accountTraffic(account.id)?.requests ?? 0]).filter(([, count]) => count > 0);
+  return entries.sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+}
+
+function trafficTotals() {
+  const data = currentTraffic();
+  if (!data) return null;
+  const clients = data.clients ?? [];
+  return {
+    requests: data.total,
+    errors: clients.reduce((sum, client) => sum + client.errors, 0),
+    last: clients.reduce((latest, client) => Math.max(latest, client.last_at), 0),
+  };
+}
+
+function devices() {
+  const groups = new Map();
+  for (const client of currentTraffic()?.clients ?? []) {
+    const key = client.device.key;
+    if (!groups.has(key)) groups.set(key, {device: client.device, clients: [], requests: 0, last_at: 0});
+    const group = groups.get(key);
+    group.clients.push(client);
+    group.requests += client.requests;
+    group.last_at = Math.max(group.last_at, client.last_at);
+  }
+  return [...groups.values()].sort((a, b) => Number(a.device.key === "untracked") - Number(b.device.key === "untracked")
+    || Number(a.device.self) - Number(b.device.self) || b.requests - a.requests);
+}
+
+function deviceIcon(device) {
+  const name = `${device.name} ${device.os}`.toLowerCase();
+  if (device.key === "untracked") return "history";
+  if (name.includes("macbook") || name.includes("laptop")) return "laptop";
+  if (name.includes("studio")) return "studio";
+  if (name.includes("mini") || device.self) return "mini";
+  return "device";
+}
+
+const appIcon = (app) => (app === "Codex desktop" ? "app" : app === "Earlier requests" ? "history" : "term");
+
+// ---------------------------------------------------------------------------
+// Issues: one ranked list drives the header pill and its list. Only `critical` ones (nothing can serve a
+// main pool, or the hub itself is gone) also get a banner on the Pool page and a count in the tab title.
+// ---------------------------------------------------------------------------
+
+function issues() {
+  if (!snapshot) return [];
+  const list = [];
+  const signInAction = (account) => (SIGN_IN_PROVIDERS.includes(account.provider)
+    ? {label: "Sign in again", id: `attention-${account.id}`, run: () => openSignIn(account)} : null);
+  const inspectAction = (account) => ({label: "Inspect", id: `attention-inspect-${account.id}`, run: () => openInspector(account.id)});
+  if (connectionLost) {
+    list.push({tone: "bad", critical: true, icon: "alert", title: "Can't reach the hub.", text: `Showing what it reported ${lastUpdated ? `at ${clockTime(new Date(lastUpdated))}` : "earlier"}. This page retries every 15 seconds.`});
+  }
+  if (!snapshot.proxy_ok) {
+    list.push({tone: "bad", critical: true, icon: "alert", title: "The hub can't reach the proxy.", text: "Requests from your devices fail until it's back. Account details may be stale."});
+  }
+  const down = new Set();
+  for (const provider of providers()) {
+    const summary = pool(provider);
+    if (summary.level !== "down") continue;
+    down.add(provider);
+    const name = providerInfo(provider).name;
+    const failing = summary.all.filter((account) => account.enabled !== false);
+    const first = failing[0] ?? summary.all[0];
+    const text = summary.all.length === 1
+      ? `Its only account, ${first.label}, ${failureCause(first)}. ${name} requests fail until it's fixed.`
+      : `None of its ${summary.all.length} accounts can take requests: ${failing.map((account) => `${account.label} ${failureCause(account)}`).join("; ")}.`;
+    list.push({tone: "bad", critical: ESSENTIAL_PROVIDERS.includes(provider), icon: "alert", title: `${name} is down.`, text, action: first.requires_sign_in ? signInAction(first) : inspectAction(first)});
+  }
+  const needing = accounts().filter((account) => account.requires_sign_in && !down.has(account.provider))
+    .sort((a, b) => (signInSince(a) ?? 0) - (signInSince(b) ?? 0));
+  for (const account of needing.slice(0, 3)) {
+    const since = signInSince(account);
+    const summary = pool(account.provider);
+    list.push({tone: "warn", icon: "key", title: `${account.label} needs sign-in.`,
+      text: `It stopped working ${since ? relative(since) : "recently"}, so ${providerInfo(account.provider).name} is serving on ${summary.ready.length} of ${plural(summary.regular.length, "regular account")}.`,
+      action: signInAction(account)});
+  }
+  if (needing.length > 3) {
+    list.push({tone: "warn", icon: "key", title: `${needing.length - 3} more accounts need sign-in.`, text: "Each one is listed on the Sign-ins page.",
+      action: {label: "Open Sign-ins", run: () => { location.hash = "signins"; }}});
+  }
+  const unavailable = accounts().filter((account) => accountState(account) === "down" && !down.has(account.provider));
+  if (unavailable.length) {
+    list.push({tone: "warn", icon: "alert", title: `${plural(unavailable.length, "account")} unavailable.`,
+      text: `${unavailable.map((account) => `${account.label} ${failureCause(account)}`).join("; ")}. The hub routes around ${unavailable.length === 1 ? "it" : "them"}.`,
+      action: inspectAction(unavailable[0])});
+  }
+  const seats = accounts("codex").filter((account) => account.ultrafast && account.enabled !== false);
+  const seatNames = seats.map((account) => account.label).join(", ");
+  if (seats.length && !seats.some((account) => ["ready", "reserve"].includes(accountState(account))) && !down.has("codex")) {
+    list.push({tone: "warn", icon: "bolt", title: fallbackOn() ? "Ultrafast is running as Fast." : "Ultrafast requests are being rejected.",
+      text: fallbackOn() ? `${seatNames} can't take requests, so Ultrafast requests run as Fast on other accounts. Each one is reported.`
+        : `${seatNames} can't take requests, and fallback is off. Turn it on in Models to run them as Fast instead.`,
+      action: {label: "Speed settings", run: () => { location.hash = "models"; }}});
+  } else if (stats?.fallbacks > 0) {
+    list.push({tone: "warn", icon: "bolt", title: `${plural(Number(stats.fallbacks), "Ultrafast request")} ran as Fast.`,
+      text: `In the last 24 h, ${seatNames || "the Ultrafast account"} couldn't take ${Number(stats.fallbacks) === 1 ? "it" : "them"}, so another account served ${Number(stats.fallbacks) === 1 ? "it" : "them"} at Fast speed.`,
+      action: {label: "Show traces", run: () => showFallbackTraces()}});
+  }
+  if (snapshot.proxy_ok && !snapshot.trace_storage_ok) {
+    list.push({tone: "warn", icon: "alert", title: "Trace storage is unavailable.", text: "Requests still route. Traces and traffic resume when ClickHouse is back."});
+  } else if (routingFailed && !connectionLost) {
+    list.push({tone: "warn", icon: "alert", title: "Traffic data unavailable.", text: `Routing still works; the diagram can't show traffic${routingFailedSince ? ` since ${clockTime(routingFailedSince)}` : ""}.`});
+  }
+  return list.sort((a, b) => Number(Boolean(b.critical)) - Number(Boolean(a.critical)));
+}
+
+const criticalIssues = () => issues().filter((item) => item.critical);
+
+// ---------------------------------------------------------------------------
+// Header and freshness
+// ---------------------------------------------------------------------------
+
+function hubHost() {
+  try { return new URL(snapshot.inference_url).hostname.split(".")[0]; } catch { return ""; }
+}
+
+function hubName() {
+  return hubDeviceName || hubHost() || snapshot?.hub_name || "Hub";
+}
+
+function renderHeader() {
+  const list = issues();
+  const critical = list.filter((item) => item.critical).length;
+  const health = element("health");
+  // Non-critical issues stay quiet: a neutral pill with an amber dot. Red is kept for the "everything's broken" kind.
+  health.className = `pill ${critical ? "bad" : ""}`.trim();
+  health.replaceChildren(h("span", {class: `sdot ${list.length ? (critical ? "bad" : "limit") : "ok pulse"}`}), list.length ? plural(list.length, "issue") : "All systems normal");
+  health.setAttribute("aria-label", list.length ? `${plural(list.length, "issue")}. Show them` : "All systems normal");
+  renderIssuesPop(list);
+  element("hub-dot").className = `sdot ${snapshot?.proxy_ok && !connectionLost ? "ok" : "bad"}`;
+  element("hub-title").textContent = hubName();
+  element("hub-host").textContent = hubHost();
+  document.title = critical ? `(${critical}) PoolPilot` : "PoolPilot";
+  renderFreshness();
+}
+
+function renderFreshness() {
+  const box = element("freshness");
+  if (!lastUpdated) { box.textContent = connectionLost ? "Can't reach the hub" : "Connecting…"; return; }
+  const age = (Date.now() - lastUpdated) / 1000;
+  box.className = `fresh ${connectionLost ? "bad" : age > 60 ? "warn" : ""}`.trim();
+  box.textContent = connectionLost ? `Connection lost · last update ${clockTime(new Date(lastUpdated))}`
+    : age < 5 ? "Updated just now" : age < 60 ? `Updated ${Math.round(age)} s ago` : `Updated ${span(age)} ago`;
+}
+
+// ---------------------------------------------------------------------------
+// Pool page
+// ---------------------------------------------------------------------------
+
+function renderPool() {
   if (!snapshot) return;
-  const focusId = document.activeElement?.id;
-  const term = element("model-filter").value.toLowerCase().trim();
-  const rows = [];
-  for (const [provider, models] of Object.entries(snapshot.models)) {
-    for (const model of models) {
-      const id = model.slug ?? model.id;
-      if (!id) continue;
-      const accounts = snapshot.accounts.filter(account => account.provider === provider && account.available && account.models.includes(id));
-      if (![id, provider, ...accounts.map(a => a.label)].join(" ").toLowerCase().includes(term)) continue;
-      const ultrafast = accounts.some(a => a.ultrafast) && snapshot.ultrafast_models.includes(id);
-      const fast = (model.service_tiers ?? []).some(tier => tier.id === "priority");
-      const speed = ultrafast ? "Ultrafast" : fast ? "Fast" : "Standard";
-      const row = node("tr", undefined, model.enabled ? "" : "model-disabled");
-      const availability = node("td");
-      const toggle = node("input");
-      toggle.type = "checkbox";
-      toggle.id = `model-${provider}-${id}`;
-      toggle.checked = model.enabled;
-      toggle.setAttribute("role", "switch");
-      toggle.setAttribute("aria-label", `Enable ${model.display_name || id} on all devices`);
-      toggle.addEventListener("change", async () => {
-        toggle.disabled = true;
-        try {
-          await request("/api/models", {provider, id, enabled: toggle.checked, revision: snapshot.model_revision});
-          notice(`${model.display_name || id} ${toggle.checked ? "enabled" : "disabled"} on the shared proxy.`);
-          await refresh();
-        } catch (error) {
-          toggle.checked = model.enabled;
-          notice(error.message);
-          await refresh();
-        } finally { toggle.disabled = false; }
-      });
-      availability.append(toggle);
-      const name = node("td");
-      name.append(node("strong", model.display_name || id), node("small", id, "model-id"));
-      row.append(availability, name);
-      for (const value of [provider, (model.enabled ? accounts.map(a => a.label).join(", ") || "No ready account" : "Disabled globally"), speed]) row.append(node("td", value));
-      rows.push(row);
+  renderStatusLine();
+  renderAttention();
+  renderSummary();
+  renderAccounts();
+  renderHub();
+  renderDevices();
+  renderRoutingChrome();
+  scheduleWires();
+}
+
+function renderStatusLine() {
+  const online = snapshot.proxy_ok && !connectionLost;
+  const parts = [h("span", {class: "st"}, h("span", {class: `sdot ${online ? "ok" : "bad"}`}), online ? "Hub online" : connectionLost ? "Hub unreachable" : "Proxy down")];
+  for (const provider of providers()) {
+    const summary = pool(provider);
+    const name = providerInfo(provider).name;
+    const tone = {ok: "ok", degraded: "limit", down: "bad", off: "off"}[summary.level];
+    const text = summary.level === "down" ? `${name} down`
+      : summary.ready.length ? `${name} serving ${summary.ready.length}/${summary.regular.length}`
+        : `${name} on reserve (${summary.usableReserve.length})`;
+    parts.push(h("span", {class: "st"}, h("span", {class: `sdot ${tone}`}), text));
+  }
+  const totals = trafficTotals();
+  if (totals) {
+    const rate = totals.requests ? (totals.errors / totals.requests) * 100 : 0;
+    parts.push(h("span", {class: `st ${rate > 2 ? "bad-text" : ""}`.trim()}, totals.requests
+      ? `${rate.toFixed(1)}% errors ${windowWords()}` : `No requests ${windowWords()}`));
+  } else {
+    parts.push(h("span", {class: "st muted", text: routingFailed ? "Traffic unknown" : "Loading traffic…"}));
+  }
+  element("status-line").replaceChildren(...parts.flatMap((part, index) => (index ? [h("span", {class: "st-sep", "aria-hidden": "true", text: "·"}), part] : [part])));
+}
+
+// The issues list under the header pill. Re-rendered on every refresh while open; focus stays on the same action.
+function renderIssuesPop(list = issues()) {
+  const pop = element("issues-pop");
+  if (pop.hidden) return;
+  const focused = pop.contains(document.activeElement) ? document.activeElement.id : null;
+  const rows = list.map((item) => h("li", {class: `ipop-item ${item.tone}`},
+    h("span", {class: "ipop-ic"}, icon(item.icon, "i xs")),
+    h("p", {class: "ipop-txt"}, h("b", {text: item.title}), ` ${item.text}`),
+    item.action ? h("button", {class: "btn sm", type: "button", id: item.action.id ? `issue-${item.action.id}` : null,
+      onclick: () => { closeIssues(); item.action.run(); }}, item.action.label) : null));
+  pop.replaceChildren(
+    h("div", {class: "ipop-head"}, list.length ? plural(list.length, "issue") : "Nothing needs attention"),
+    list.length ? h("ul", {class: "ipop-list"}, ...rows) : h("p", {class: "ipop-empty", text: "Every pool is serving and the hub is reachable."}));
+  if (focused) document.getElementById(focused)?.focus({preventScroll: true});
+}
+
+function openIssues() {
+  const pop = element("issues-pop");
+  pop.hidden = false;
+  element("health").setAttribute("aria-expanded", "true");
+  renderIssuesPop();
+  (pop.querySelector("button") ?? pop).focus({preventScroll: true});
+}
+
+function closeIssues(restoreFocus = false) {
+  const pop = element("issues-pop");
+  if (pop.hidden) return;
+  pop.hidden = true;
+  element("health").setAttribute("aria-expanded", "false");
+  if (restoreFocus) element("health").focus();
+}
+
+function renderAttention() {
+  element("attention").replaceChildren(...criticalIssues().map((item) => h("div", {class: `attn ${item.tone === "warn" ? "warn" : ""}`.trim(), role: item.tone === "bad" ? "alert" : "status"},
+    h("span", {class: "attn-ic"}, icon(item.icon, "i")),
+    h("p", {class: "attn-txt"}, h("b", {text: item.title}), ` ${item.text}`),
+    item.action ? h("button", {class: `btn sm ${item.tone === "bad" || item.icon === "key" ? "primary" : ""}`.trim(), type: "button", id: item.action.id, onclick: item.action.run}, item.action.label) : null)));
+}
+
+function windowTitle(name) {
+  return name === "Session" ? "Session · 5 h" : name === "Weekly" ? "Weekly" : `${name} weekly`;
+}
+
+function windowCell(window, wide) {
+  const next = window.next;
+  let line = "No reset reported";
+  if (next) {
+    const {account, window: own} = next;
+    line = own.left <= 0
+      ? [`${account.label} back `, relative(own.reset), " ", h("span", {class: "muted", text: `· ${when(own.reset)}`})]
+      : [`${account.label} +${Math.round(100 - own.left)}% `, relative(own.reset), " ", h("span", {class: "muted", text: `· ${when(own.reset)}`})];
+  }
+  return h("div", {class: `win ${wide ? "wide" : ""}`.trim()},
+    h("div", {class: "k"}, h("span", {text: windowTitle(window.name)})),
+    h("div", {class: "v num"}, percent(window.left), h("small", {text: "left"})),
+    h("div", {class: "bar"}, h("i", {class: window.left < 20 ? "low" : "", vars: {"--w": `${window.left}%`}})),
+    h("div", {class: "r", title: next ? "The next account whose quota resets" : ""}, icon("refill", "i xs"), h("span", {class: "rt"}, line)));
+}
+
+function renderSummary() {
+  const cards = providers().map((provider) => {
+    const summary = pool(provider);
+    const main = summary.windows.filter((window) => WINDOW_ORDER.includes(window.name));
+    const caps = summary.windows.filter((window) => !WINDOW_ORDER.includes(window.name));
+    const cells = main.length ? main.map((window) => windowCell(window, main.length === 1))
+      : [h("div", {class: "win wide"}, h("div", {class: "k"}, h("span", {text: "Quota"})), h("div", {class: "v num na"}, "—"),
+        h("div", {class: "bar"}, h("i", {class: "dim", vars: {"--w": "0%"}})),
+        h("div", {class: "r"}, icon("info", "i xs"), h("span", {class: "rt", text: summary.signin.length === summary.all.length ? "Sign in to see quota" : "This provider doesn't report quota"})))];
+    const right = summary.level === "down" ? h("span", {class: "right bad", text: "Down"})
+      : summary.signin.length ? h("span", {class: "right warn-text", text: `${summary.signin.length} needs sign-in`})
+        : h("span", {class: "right", text: plural(summary.all.length, "account")});
+    const foot = [
+      h("span", {}, "Ready ", h("b", {text: `${summary.ready.length} of ${summary.regular.length}`}), ` · ${summary.reserve.length} reserve`),
+      ...caps.map((window) => h("span", {}, `${window.name} `, h("b", {text: percent(window.left)}))),
+      !summary.weighted && summary.regular.length > 1 && main.length ? h("span", {text: "Weighted equally (plans unknown)"}) : null,
+    ];
+    return h("div", {class: `card sum ${summary.level}`},
+      h("div", {class: "sum-h"}, glyph(provider), h("h3", {text: `${providerInfo(provider).name} pool`}), right),
+      h("div", {class: "windows"}, cells.slice(0, 2)),
+      h("div", {class: "caps"}, foot));
+  });
+  const box = element("summary");
+  box.style.setProperty("--pools", String(Math.max(1, Math.min(3, cards.length))));
+  box.replaceChildren(...cards);
+}
+
+function meter(label, window) {
+  const low = window.left < 20;
+  return h("span", {class: "mm"}, h("span", {class: "t", text: label}),
+    h("span", {class: "b"}, h("i", {class: low ? "low" : "", vars: {"--w": `${window.left}%`}})),
+    h("span", {class: `v ${low ? "low" : ""}`.trim(), text: percent(window.left)}));
+}
+
+function trafficPhrase(account) {
+  const usage = accountTraffic(account.id);
+  if (!currentTraffic()) return "traffic unknown";
+  return usage ? `${percent(poolShare(account))} of ${providerInfo(account.provider).name} requests, ${windowWords()}` : `no requests, ${windowWords()}`;
+}
+
+function accountNode(account) {
+  const state = accountState(account);
+  const windows = quotaWindows(account);
+  const chip = {limit: "At limit", signin: "Needs sign-in", down: "Unavailable", off: "Off"}[state];
+  let body;
+  if (state === "signin") {
+    const since = signInSince(account);
+    body = h("div", {class: "acct-alert"}, icon("alert", "i xs"), h("span", {text: "Signed out"}), since ? h("span", {class: "muted", text: `since ${when(since)}`}) : null);
+  } else if (state === "down") {
+    body = h("div", {class: "acct-alert"}, icon("alert", "i xs"), h("span", {text: failureCause(account).replace(/^is /, "").replace(/^failing \((.*)\)$/, "$1")}));
+  } else if (state === "off") {
+    body = h("div", {class: "acct-alert quiet"}, h("span", {text: "Turned off on the proxy"}));
+  } else if (!windows.length) {
+    body = h("div", {class: "acct-alert quiet"}, h("span", {text: "No quota reported"}));
+  } else {
+    const session = windows.find((window) => window.name === "Session");
+    const weekly = windows.find((window) => window.name === "Weekly");
+    const shown = [session && meter("5 h", session), weekly && meter("Week", weekly)].filter(Boolean);
+    if (!shown.length) shown.push(meter(windows[0].name, windows[0]));
+    body = h("div", {class: `mms ${shown.length === 1 ? "one" : ""}`.trim()}, shown);
+  }
+  const plan = planName(account);
+  return h("button", {
+    class: `acct ${state}`, type: "button", id: `account-${account.id}`, dataset: {account: account.id},
+    "aria-pressed": String(selectedAccount === account.id),
+    "aria-label": `${account.label}, ${STATE_LABEL[state]}${account.ultrafast ? ", Ultrafast" : ""}, ${trafficPhrase(account)}. Inspect account`,
+    onclick: () => (selectedAccount === account.id ? closeInspector() : openInspector(account.id)),
+  },
+  h("div", {class: "acct-top"}, h("span", {class: `sdot ${state}`}), h("span", {class: "acct-name", text: account.label}),
+    account.ultrafast ? h("span", {class: "uf", title: "Ultrafast account"}, icon("bolt", "")) : null,
+    chip ? h("span", {class: `chip ${state}`, text: chip}) : null,
+    plan ? h("span", {class: "acct-plan", text: plan}) : null),
+  body);
+}
+
+function renderAccounts() {
+  const groups = providers().map((provider) => {
+    const list = sortAccounts(accounts(provider));
+    const regular = list.filter((account) => !account.reserve);
+    const reserve = list.filter((account) => account.reserve);
+    return h("div", {class: "group", dataset: {provider}},
+      h("div", {class: "colcap"}, glyph(provider, "tiny"), providerInfo(provider).name, h("span", {class: "n", text: plural(list.length, "account")})),
+      regular.map(accountNode),
+      reserve.length ? h("div", {class: "rsv"}, h("b", {text: "Reserve"}), "· only when regular accounts are out") : null,
+      reserve.map(accountNode));
+  });
+  element("accounts").replaceChildren(...(groups.length ? groups : [h("div", {class: "empty-col"}, h("b", {text: "No accounts yet"}), "Add a Codex or Claude account to start the pool.")]));
+}
+
+function renderHub() {
+  const online = snapshot.proxy_ok && !connectionLost;
+  element("hub-name").textContent = hubName();
+  element("hub-node-host").textContent = hubHost();
+  const badge = element("hub-online");
+  badge.className = `online ${online ? "" : "bad"}`.trim();
+  badge.replaceChildren(h("span", {class: `sdot ${online ? "ok pulse" : "bad"}`}), online ? "Online" : connectionLost ? "Unreachable" : "Proxy down");
+  let endpoint;
+  try {
+    const url = new URL(snapshot.inference_url);
+    endpoint = [h("span", {text: `${url.protocol}//`}), url.hostname, url.port ? h("span", {text: `:${url.port}`}) : null];
+  } catch { endpoint = [snapshot.inference_url || "—"]; }
+  element("endpoint").replaceChildren(...endpoint);
+  element("endpoint").title = snapshot.inference_url || "";
+  const known = Boolean(currentTraffic());
+  element("routes").replaceChildren(...providers().map((provider) => {
+    const top = known ? busiest(provider) : null;
+    const level = pool(provider).level;
+    const target = level === "down" ? h("span", {class: "to bad", text: "down"})
+      : !known ? h("span", {class: "to idle", text: "traffic unknown"})
+        : top ? h("span", {class: "to", text: top.label}) : h("span", {class: "to idle", text: "idle"});
+    const count = known ? providerRequests(provider) : 0;
+    return h("div", {class: "route", id: `route-${provider}`, title: top ? `${top.label} took ${percent(poolShare(top))} of ${providerInfo(provider).name} requests` : ""},
+      glyph(provider), h("span", {class: "pn", text: providerInfo(provider).name}),
+      icon("arrow", "i xs arrow"), target, h("span", {class: "r2", text: count ? `${percent(trafficShare(provider))} · ${formatCount(count)} req` : "—"}));
+  }));
+  const label = routingWindow === "24h" ? "last 24 h" : "last hour";
+  element("routing-window-label").textContent = label;
+  element("stats-window").textContent = routingWindow === "24h" ? "Last 24 hours" : "Last hour";
+  const totals = trafficTotals();
+  const rate = totals?.requests ? (totals.errors / totals.requests) * 100 : 0;
+  element("stat-requests").replaceChildren(totals ? formatCount(totals.requests) : "—");
+  element("stat-errors").className = `v num ${rate > 2 ? "bad-text" : ""}`.trim();
+  element("stat-errors").replaceChildren(totals ? formatCount(totals.errors) : "—", totals?.requests ? h("small", {text: `${rate.toFixed(1)}%`}) : null);
+  element("stat-last").replaceChildren(totals?.last ? relative(toDate(totals.last)) : "—");
+  element("hub-footer").replaceChildren(
+    h("span", {}, h("span", {class: `chk ${snapshot.proxy_ok ? "" : "bad"}`.trim()}, icon(snapshot.proxy_ok ? "check" : "x", "i")), snapshot.proxy_ok ? "Proxy" : "Proxy down"),
+    h("span", {}, h("span", {class: `chk ${snapshot.trace_storage_ok && !routingFailed ? "" : "warn"}`.trim()}, icon(snapshot.trace_storage_ok && !routingFailed ? "check" : "x", "i")),
+      snapshot.trace_storage_ok && !routingFailed ? "Traces" : "Traces not answering"),
+    snapshot.deferred_oversize_traces ? h("span", {class: "muted push", title: "Traces over 32 MiB stay in the spool", text: `${snapshot.deferred_oversize_traces} oversize held`}) : null);
+}
+
+function renderDevices() {
+  const column = element("devices");
+  const data = currentTraffic();
+  const groups = devices();
+  const total = data?.total || 0;
+  const clientCount = groups.reduce((sum, group) => sum + group.clients.length, 0);
+  const caption = h("div", {class: "colcap"}, h("span", {text: "Devices"}), h("span", {class: "n", text: clientCount ? plural(clientCount, "client") : ""}));
+  if (!data) {
+    column.replaceChildren(caption, h("div", {class: "empty-col"}, h("b", {text: routingFailed ? "Traffic unknown" : "Loading traffic…"}),
+      routingFailed ? "Devices appear once trace storage answers again." : ""));
+    return;
+  }
+  if (!groups.length) {
+    column.replaceChildren(caption, h("div", {class: "empty-col"}, h("b", {text: `No requests in the ${windowWords()}`}),
+      "Devices appear here as soon as Codex or Claude Code sends a request through the hub."));
+    return;
+  }
+  const cards = groups.slice(0, 6).map((group) => {
+    const seen = group.device.key === "untracked" ? "" : group.device.self ? "this hub"
+      : Date.now() / 1000 - group.last_at < 120 ? "now" : relative(toDate(group.last_at));
+    return h("div", {class: "dev", dataset: {device: group.device.key}},
+      h("div", {class: "dev-h"}, icon(deviceIcon(group.device), "i sm"), h("b", {text: group.device.name, title: group.device.key === "untracked" ? "Requests recorded before client tracking began" : group.device.key}), h("span", {class: "seen", text: seen})),
+      group.clients.map((client) => h("div", {class: "cli", dataset: {client: client.key}},
+        h("span", {class: "ci"}, icon(appIcon(client.app), "i")), h("span", {class: "n", text: client.app}),
+        h("span", {class: "sh", title: `${formatCount(client.requests)} requests`, text: total ? percent((client.requests / total) * 100) : ""}))));
+  });
+  if (groups.length > 6) cards.push(h("div", {class: "empty-col", text: `${groups.length - 6} more devices with lighter traffic`}));
+  column.replaceChildren(caption, ...cards);
+}
+
+function renderRoutingChrome() {
+  const data = currentTraffic();
+  element("routing-meta").replaceChildren(...(data
+    ? [`${routingWindow === "24h" ? "Last 24 hours" : "Last hour"} · `, h("span", {class: "mono", text: formatCount(data.total)}), ` ${data.total === 1 ? "request" : "requests"}`]
+    : [routingFailed ? "Traffic unknown" : "Loading traffic…"]));
+  for (const button of element("window-seg").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.dataset.window === routingWindow));
+  const note = element("canvas-note");
+  note.hidden = Boolean(data) || !routingFailed;
+  note.textContent = `Traffic data unavailable${routingFailedSince ? ` since ${clockTime(routingFailedSince)}` : ""}. Routing still works; this view can't show it right now.`;
+  element("routing-foot").textContent = `Line weight shows each account's share of its pool's traffic in the ${windowWords()}`;
+}
+
+// Wires: each account runs into its provider's row on the hub; each client leaves from the rows of the providers it used.
+let wireFrame = 0;
+function scheduleWires() {
+  cancelAnimationFrame(wireFrame);
+  wireFrame = requestAnimationFrame(drawWires);
+}
+
+function bezier(x1, y1, x2, y2) {
+  const k = (x2 - x1) * 0.5;
+  return [[x1, y1], [x1 + k, y1], [x2 - k, y2], [x2, y2]];
+}
+
+const pathData = (p) => `M${p[0][0].toFixed(1)},${p[0][1].toFixed(1)} C${p[1][0].toFixed(1)},${p[1][1].toFixed(1)} ${p[2][0].toFixed(1)},${p[2][1].toFixed(1)} ${p[3][0].toFixed(1)},${p[3][1].toFixed(1)}`;
+const strokeFor = (share) => Math.min(7, 1.25 + share * 0.06);
+
+function selectedClients() {
+  if (!selectedAccount) return new Set();
+  return new Set((currentTraffic()?.edges ?? []).filter((edge) => edge.account === selectedAccount).map((edge) => edge.client));
+}
+
+function clientProviderRequests() {
+  const owner = new Map(accounts().map((account) => [account.id, account.provider]));
+  const split = new Map();
+  for (const edge of currentTraffic()?.edges ?? []) {
+    const provider = owner.get(edge.account);
+    if (!provider) continue;
+    if (!split.has(edge.client)) split.set(edge.client, new Map());
+    const byProvider = split.get(edge.client);
+    byProvider.set(provider, (byProvider.get(provider) ?? 0) + edge.requests);
+  }
+  return split;
+}
+
+function drawWires() {
+  const canvas = element("canvas");
+  const wires = element("wires");
+  const labels = element("wire-labels");
+  if (!snapshot || element("pool").hidden || getComputedStyle(wires).display === "none") return;
+  const box = canvas.getBoundingClientRect();
+  const rel = (target) => {
+    const rect = target.getBoundingClientRect();
+    return {l: rect.left - box.left, r: rect.right - box.left, t: rect.top - box.top, b: rect.bottom - box.top, cy: (rect.top + rect.bottom) / 2 - box.top};
+  };
+  wires.setAttribute("viewBox", `0 0 ${box.width} ${box.height}`);
+  const hub = rel(element("hub"));
+  const known = Boolean(currentTraffic());
+  const paths = [];
+  const ports = [];
+  const tags = [];
+  const highlight = selectedClients();
+  // A negative delay keeps the dash phase continuous across the 15-second re-render.
+  const phase = `${-(Date.now() % 2800)}ms`;
+  const wire = (className, points, width, lit) => paths.push(svg("path", {class: `w ${className}${lit ? " hl" : ""}`, d: pathData(points), "stroke-width": width.toFixed(2)}));
+  const flow = (points, width, active, lit) => {
+    const path = svg("path", {class: `flow${active ? " active" : ""}${lit ? " hl" : ""}`, d: pathData(points), "stroke-width": Math.max(1, width - 2).toFixed(2)});
+    path.style.animationDelay = phase;
+    paths.push(path);
+  };
+  const place = (item, x, y) => {
+    item.style.left = `${x}px`;
+    item.style.top = `${y}px`;
+    tags.push(item);
+    return item;
+  };
+  const tag = (className, x, y, title, ...content) => place(h("span", {class: `wlabel ${className}`.trim(), title}, ...content), x, y);
+
+  for (const provider of providers()) {
+    const row = element(`route-${provider}`);
+    if (!row) continue;
+    const rowBox = rel(row);
+    const list = sortAccounts(accounts(provider));
+    const gap = list.length > 1 ? Math.min(9, 26 / (list.length - 1)) : 0;
+    const last = currentTraffic()?.current?.[provider];
+    const name = providerInfo(provider).name;
+    list.forEach((account, index) => {
+      const nodeElement = element(`account-${account.id}`);
+      if (!nodeElement) return;
+      const state = accountState(account);
+      if (state === "off") return;
+      const n = rel(nodeElement);
+      const lit = selectedAccount === account.id;
+      const x1 = n.r;
+      const y1 = n.cy;
+      const x2 = hub.l;
+      const y2 = rowBox.cy + (index - (list.length - 1) / 2) * gap;
+      const points = bezier(x1, y1, x2, y2);
+      const labelX = x1 + 12;
+      if (state === "signin" || state === "down") {
+        // A broken route is a short stub that stops well short of the hub: it isn't connected.
+        const reach = Math.min(130, (x2 - x1) * 0.45);
+        const head = bezier(x1, y1, x1 + reach, y1 + (y2 - y1) * 0.12);
+        wire("broken", head, 1.6, lit);
+        const end = head[3];
+        place(h("span", {class: `breakmark${lit ? " hl" : ""}`}, icon("x", "i")), end[0], end[1]);
+        if (state === "signin" && SIGN_IN_PROVIDERS.includes(account.provider)) {
+          place(h("button", {class: "reconnect", type: "button", "aria-label": `Sign in to ${account.label} again`, onclick: () => openSignIn(account)}, icon("refresh", "i"), "Sign in again"), labelX, y1);
+        } else {
+          tag(`down${lit ? " hl" : ""}`, labelX, y1, failureCause(account), "unavailable");
+        }
+        ports.push(svg("circle", {class: "port broken", cx: x1, cy: y1, r: 3.5}));
+        return;
+      }
+      const usage = accountTraffic(account.id);
+      const share = poolShare(account);
+      const title = usage ? `${percent(share)} of ${name} requests · ${formatCount(usage.requests)} req` : known ? `No ${name} requests in the ${windowWords()}` : "Traffic unknown";
+      let width = 1.4;
+      let portClass = "";
+      if (!known) {
+        wire("unknown", points, 1, lit);
+      } else if (state === "ready") {
+        width = strokeFor(share);
+        const active = share > 0;
+        wire(active ? "active" : "base", points, width, lit);
+        if (active) flow(points, width, true, lit);
+        tag(`${active ? "active" : "idle"}${lit ? " hl" : ""}`, labelX, y1, title, active ? percent(share) : "idle");
+        portClass = active ? "active" : "";
+      } else if (state === "limit") {
+        width = 1.6;
+        wire("limit", points, width, lit);
+        const back = exhaustedWindow(account)?.reset;
+        tag(`limit${lit ? " hl" : ""}`, labelX, y1, title, icon("clock", "i"), back ? `back ${clockTime(back)}` : "at limit");
+        portClass = "limit";
+      } else {
+        wire("reserve", points, width, lit);
+        tag(`reserve${lit ? " hl" : ""}`, labelX, y1, title, share > 0 ? `reserve · ${percent(share)}` : "reserve");
+      }
+      ports.push(svg("circle", {class: `port ${portClass}`.trim(), cx: x1, cy: y1, r: 3.5}));
+      const isLast = known && last === account.id;
+      const hubPort = svg("circle", {class: `port ${portClass} ${isLast ? "last" : ""}`.trim(), cx: x2, cy: y2, r: isLast ? 3.6 : Math.max(2.6, width / 2 + 1).toFixed(2)});
+      if (isLast) {
+        const tooltip = svg("title", {});
+        tooltip.textContent = `${account.label} took the last ${name} request`;
+        hubPort.append(tooltip);
+      }
+      ports.push(hubPort);
+    });
+  }
+
+  const rows = [...element("devices").querySelectorAll(".cli")];
+  const total = currentTraffic()?.total || 0;
+  const split = clientProviderRequests();
+  const fanned = new Map();
+  const legs = [];
+  for (const row of rows) {
+    const client = currentTraffic()?.clients.find((entry) => entry.key === row.dataset.client);
+    if (!client) continue;
+    const byProvider = split.get(client.key);
+    const parts = byProvider?.size ? [...byProvider.entries()] : [[null, client.requests]];
+    for (const [provider, count] of parts) {
+      const key = provider ?? "";
+      fanned.set(key, (fanned.get(key) ?? 0) + 1);
+      legs.push({row, client, provider, count, anchor: provider ? element(`route-${provider}`) : null});
     }
   }
-  element("model-rows").replaceChildren(...rows);
-  if (focusId?.startsWith("model-")) element(focusId)?.focus({preventScroll:true});
-  const all = Object.values(snapshot.models).flat();
-  element("model-count").textContent = `${all.filter(model => model.enabled).length} of ${all.length} enabled`;
-  element("catalog-time").textContent = `Last upstream catalog refresh ${stamp(snapshot.last_catalog_refresh)}`;
+  const seen = new Map();
+  for (const leg of legs) {
+    const key = leg.provider ?? "";
+    const order = seen.get(key) ?? 0;
+    seen.set(key, order + 1);
+    const count = fanned.get(key);
+    const centre = leg.anchor ? rel(leg.anchor).cy : (hub.t + hub.b) / 2;
+    const y1 = centre + (order - (count - 1) / 2) * Math.min(6, 24 / Math.max(1, count - 1));
+    const card = rel(leg.row.closest(".dev"));
+    const target = rel(leg.row);
+    const lit = highlight.has(leg.client.key);
+    const points = bezier(hub.r, y1, card.l, target.cy);
+    const width = strokeFor(total ? (leg.count / total) * 100 : 0);
+    wire("client", points, width, lit);
+    flow(points, width, false, lit);
+    ports.push(svg("circle", {class: "port", cx: hub.r, cy: y1, r: 2.6}), svg("circle", {class: "port", cx: card.l, cy: target.cy, r: 3.5}));
+  }
+  for (const row of rows) row.classList.toggle("hl", highlight.has(row.dataset.client));
+  for (const card of element("devices").querySelectorAll(".dev")) card.classList.toggle("hl", Boolean(card.querySelector(".cli.hl")));
+  element("devices").classList.toggle("dim", Boolean(selectedAccount) && highlight.size > 0);
+  wires.replaceChildren(...paths, ...ports);
+  wires.classList.toggle("dim", Boolean(selectedAccount));
+  labels.replaceChildren(...tags);
+}
+
+// ---------------------------------------------------------------------------
+// Inspector
+// ---------------------------------------------------------------------------
+
+function quotaBlock(window) {
+  const low = window.left < 20;
+  return h("div", {class: "qw"},
+    h("div", {class: "qw-top"}, h("b", {text: windowTitle(window.name)}), h("span", {class: "val num"}, percent(window.left), h("small", {text: " left"}))),
+    h("div", {class: "bar"}, h("i", {class: low ? "low" : "", vars: {"--w": `${window.left}%`}})),
+    h("div", {class: "qw-r"}, h("span", {text: window.reset ? `Resets ${relative(window.reset)}` : "No reset reported"}), h("span", {class: "mono", text: window.reset ? when(window.reset) : ""})));
+}
+
+function callout(tone, iconName, title, text) {
+  return h("div", {class: `callout ${tone}`.trim()}, icon(iconName, "i sm"), h("div", {}, h("b", {text: title}), ` ${text}`));
+}
+
+function openInspector(id) {
+  const account = findAccount(id);
+  if (!account) return;
+  const opening = selectedAccount !== id;
+  selectedAccount = id;
+  if (element("pool").hidden) location.hash = "pool";
+  for (const button of document.querySelectorAll(".acct")) button.setAttribute("aria-pressed", String(button.dataset.account === id));
+  renderInspector();
+  element("inspector").classList.add("open");
+  document.body.classList.add("inspecting");
+  if (opening) {
+    element("inspector").focus({preventScroll: true});
+    loadActivity(id);
+  }
+  scheduleWires();
+  setTimeout(scheduleWires, 320);
+}
+
+function closeInspector() {
+  if (!selectedAccount) return;
+  const previous = selectedAccount;
+  selectedAccount = null;
+  element("inspector").classList.remove("open");
+  document.body.classList.remove("inspecting");
+  for (const button of document.querySelectorAll(".acct")) button.setAttribute("aria-pressed", "false");
+  element(`account-${previous}`)?.focus({preventScroll: true});
+  scheduleWires();
+  setTimeout(scheduleWires, 320);
+}
+
+function renderInspector() {
+  const account = selectedAccount ? findAccount(selectedAccount) : null;
+  if (!account) {
+    if (selectedAccount) closeInspector();
+    return;
+  }
+  const state = accountState(account);
+  const name = providerInfo(account.provider).name;
+  const summary = pool(account.provider);
+  const windows = quotaWindows(account);
+  const usage = accountTraffic(account.id);
+  const share = poolShare(account);
+  const canSignIn = SIGN_IN_PROVIDERS.includes(account.provider);
+  const totalWeight = summary.regular.reduce((sum, item) => sum + Number(item.weight ?? 0), 0);
+  const expiry = tokenExpiry(account);
+  let banner = null;
+  if (state === "signin") {
+    const since = signInSince(account);
+    banner = callout("bad", "alert", `Needs sign-in${since ? ` since ${when(since)}` : ""}.`, "The provider rejected this account's token. The hub skips it until you sign in again.");
+  } else if (state === "down") {
+    const cause = expiry && expiry < new Date() ? `Its access token expired ${when(expiry)}, ${relative(expiry)}.` : `The proxy reports “${account.status || "error"}”.`;
+    const fix = canSignIn ? "If it keeps failing, sign in again." : "Re-add this account's key on the hub to restore it.";
+    banner = callout("bad", "alert", summary.level === "down" ? `${name} is down because of this account.` : "Unavailable.", `${cause} ${fix}`);
+  } else if (state === "limit") {
+    const back = exhaustedWindow(account);
+    banner = callout("warn", "clock", `${windowTitle(back.name)} used up.`, `Back ${back.reset ? `${relative(back.reset)}, at ${when(back.reset)}` : "when the window resets"}. Other ${name} accounts take its requests meanwhile.`);
+  } else if (state === "reserve") {
+    banner = callout("plain", "archive", "Reserve account.", `Takes work only when every regular ${name} account is out of quota or signed out.`);
+  } else if (state === "off") {
+    banner = callout("plain", "info", "Turned off.", "The proxy has this credential disabled.");
+  } else if (usage) {
+    banner = callout("plain", "arrow", `Took ${percent(share)} of ${name} requests`, `in the ${windowWords()} (${plural(usage.requests, "request")})${account.ultrafast ? ". It's the Ultrafast account" : ""}.`);
+  }
+  const main = windows.filter((window) => WINDOW_ORDER.includes(window.name));
+  const caps = windows.filter((window) => !WINDOW_ORDER.includes(window.name));
+  const quota = state === "signin" ? h("p", {class: "note-p", text: "Quota is unknown until you sign in again."})
+    : windows.length ? [main.map(quotaBlock), caps.length ? h("div", {class: "caps-grid"}, caps.map(quotaBlock)) : null]
+      : h("p", {class: "note-p", text: "The provider hasn't reported quota for this account."});
+  const catalog = snapshot.models?.[account.provider] ?? [];
+  const enabled = new Map(catalog.map((model) => [model.slug ?? model.id, model.enabled]));
+  const offered = account.models ?? [];
+  const onCount = offered.filter((model) => enabled.get(model)).length;
+  const lastSignIn = toDate(account.auth?.last_sign_in_at);
+  const edges = (currentTraffic()?.edges ?? []).filter((edge) => edge.account === account.id).sort((a, b) => b.requests - a.requests);
+  const clients = new Map((currentTraffic()?.clients ?? []).map((client) => [client.key, client]));
+  const movable = !["signin", "down"].includes(state);
+  const reserveButton = movable ? h("button", {class: "btn", type: "button", id: `inspector-${account.id}-reserve`, "aria-pressed": String(account.reserve)},
+    icon("archive", "i sm"), account.reserve ? "Move to regular" : "Move to reserve") : null;
+  reserveButton?.addEventListener("click", () => toggleReserve(account, reserveButton));
+  const openHistory = () => { historyQuery = account.id; historyPaged = false; };
+
+  element("inspector").replaceChildren(
+    h("div", {class: "insp-h"},
+      h("div", {class: "insp-top"}, glyph(account.provider, "tiny"), `${name} account`,
+        h("button", {class: "btn ghost sm icon", type: "button", "aria-label": "Close inspector", onclick: closeInspector}, icon("x", "i sm"))),
+      h("div", {class: "insp-title"}, h("span", {class: `sdot ${state}`}), h("h2", {text: account.label}),
+        h("span", {class: `chip ${state}`, text: STATE_LABEL[state]}),
+        account.ultrafast ? h("span", {class: "uf wide"}, icon("bolt", ""), "Ultrafast") : null),
+      h("p", {class: "insp-sub"}, planName(account) || "Plan unknown",
+        account.weight !== null && account.weight !== undefined
+          ? [" · weight ", h("span", {class: "mono", text: account.weight}), account.reserve || !totalWeight ? "" : [" of ", h("span", {class: "mono", text: totalWeight}), ` in the ${name} pool`]]
+          : " · weight not set",
+        account.reserve ? " (not counted while in reserve)" : ""),
+      banner),
+    h("div", {class: "insp-b"},
+      h("div", {class: "isec"}, h("h3", {text: "Quota windows"}), quota),
+      h("div", {class: "isec"}, h("h3", {text: "Account"}),
+        h("dl", {class: "kv"},
+          h("dt", {text: "Traffic"}), h("dd", {}, !currentTraffic() ? h("span", {class: "muted", text: "Unknown"}) : usage ? `${percent(share)} of ${name} requests` : "No requests"),
+          canSignIn ? [h("dt", {text: "Last sign-in"}), h("dd", {}, lastSignIn ? `${when(lastSignIn)} · ${relative(lastSignIn)}` : h("span", {class: "muted", text: "Not recorded yet"}))] : null,
+          h("dt", {text: "Access token"}), h("dd", {}, state === "signin" ? h("span", {class: "bad-text", text: "Rejected by the provider"})
+            : expiry ? h("span", {class: expiry < new Date() ? "bad-text" : "", text: `${expiry < new Date() ? "Expired" : "Expires"} ${when(expiry)} · ${relative(expiry)}`}) : h("span", {class: "muted", text: "Unknown"})),
+          canSignIn ? [h("dt", {text: "Sign-ins · 30 days"}), h("dd", {class: "num", text: String(account.auth?.reauth_count_30d ?? 0)})] : null,
+          h("dt", {text: "Models"}), h("dd", {}, `${offered.length} offered`, catalog.length ? h("span", {class: "muted", text: `· ${onCount} on in the catalog`}) : null)),
+        offered.length ? h("div", {class: "modelchips"}, offered.slice(0, 24).map((model) => h("span", {class: enabled.get(model) === false ? "off" : "", text: model})),
+          offered.length > 24 ? h("span", {text: `+${offered.length - 24}`}) : null) : null),
+      h("div", {class: "isec"}, h("h3", {text: routingWindow === "24h" ? "Last 24 hours" : "Last hour"}),
+        !currentTraffic() ? h("p", {class: "note-p", text: "Traffic data is unavailable right now."})
+          : usage ? [
+            h("div", {class: "stats three"},
+              h("div", {class: "stat"}, h("div", {class: "k", text: "Requests"}), h("div", {class: "v num", text: formatCount(usage.requests)})),
+              h("div", {class: "stat"}, h("div", {class: "k", text: "Errors"}), h("div", {class: "v num", text: formatCount(usage.errors)})),
+              h("div", {class: "stat"}, h("div", {class: "k", text: `Last request · ${when(toDate(usage.last_at))}`}), h("div", {class: "v mono-v", text: usage.last_model || "—"}))),
+            edges.length ? h("div", {class: "mini-ev gap-top"}, edges.slice(0, 6).map((edge) => {
+              const client = clients.get(edge.client);
+              if (!client) return null;
+              return h("div", {class: "cl"}, h("span", {class: "ci"}, icon(appIcon(client.app), "i")), h("span", {text: client.app}),
+                h("span", {class: "muted dname", text: `${client.device.name} · ${formatCount(edge.requests)}`}));
+            })) : null,
+          ] : h("p", {class: "note-p", text: state === "reserve" ? "No requests. Reserve accounts wait until regular accounts run out." : `No requests in the ${windowWords()}.`})),
+      canSignIn ? h("div", {class: "isec"}, h("h3", {}, h("span", {text: "Recent sign-in activity"}), h("a", {href: "#signins", class: "muted", onclick: openHistory}, "View all")),
+        h("div", {id: "inspector-activity"}, activityList(account.id))) : null),
+    h("div", {class: "insp-f"},
+      canSignIn ? h("button", {class: `btn ${state === "signin" ? "primary" : ""}`.trim(), type: "button", id: `inspector-${account.id}-signin`, onclick: () => openSignIn(account)}, icon("key", "i sm"), "Sign in again") : null,
+      reserveButton,
+      canSignIn ? h("a", {class: "btn fit", href: "#signins", onclick: openHistory}, icon("history", "i sm"), "History") : null,
+      !canSignIn && !movable ? h("p", {class: "note-p", text: "Fix this account on the hub; it has no actions here."}) : null));
+}
+
+function activityList(id) {
+  const cached = activityCache.get(id);
+  if (!cached) return h("p", {class: "note-p", text: "Loading…"});
+  const events = cached.events.filter((event) => !isTokenUpdate(event));
+  if (!events.length) return h("p", {class: "note-p", text: "No sign-in activity recorded for this account."});
+  return h("div", {class: "mini-ev"}, events.slice(0, 5).map((event) => h("div", {},
+    h("i", {class: `evd ${eventTone(event)}`}), h("span", {text: historyEvent(event)}), h("span", {class: "muted", text: when(toDate(event.occurred_at))}))));
+}
+
+async function loadActivity(id) {
+  const cached = activityCache.get(id);
+  if (cached && Date.now() - cached.at < 60000) return;
+  try {
+    const events = await request(`/api/auth/history?${new URLSearchParams({account: id, before: 0})}`);
+    activityCache.set(id, {at: Date.now(), events});
+  } catch {
+    activityCache.set(id, {at: Date.now(), events: []});
+  }
+  if (selectedAccount === id) element("inspector-activity")?.replaceChildren(activityList(id));
+}
+
+async function toggleReserve(account, button) {
+  button.disabled = true;
+  try {
+    await request(`/api/accounts/${account.id}/reserve`, {reserve: !account.reserve});
+    notice(`${account.label} moved to ${account.reserve ? "the regular pool" : "reserve"}.`);
+    setTimeout(refresh, 1200);
+  } catch (error) { notice(error.message); }
+  finally { button.disabled = false; }
+}
+
+// ---------------------------------------------------------------------------
+// Models page: one table per provider, with only that provider's accounts as columns.
+// ---------------------------------------------------------------------------
+
+function ultrafastAccounts(provider, id) {
+  if (!(snapshot.ultrafast_models ?? []).includes(id)) return [];
+  return accounts(provider).filter((account) => account.ultrafast && (account.models ?? []).includes(id));
+}
+
+function speedPill(kind, label, title, glyphPath) {
+  const pill = h("span", {class: `speed ${kind}`, title});
+  if (glyphPath === "bolt") pill.append(icon("bolt", ""));
+  else if (glyphPath) {
+    const mark = svg("svg", {viewBox: "0 0 16 16", "aria-hidden": "true"});
+    mark.append(svg("path", {d: glyphPath}));
+    pill.append(mark);
+  }
+  pill.append(label);
+  return pill;
+}
+
+// Every speed a model can run at, left to right: Standard always, Fast when the catalog offers priority,
+// Ultrafast when the hub routes it to an entitled account.
+function modelSpeeds(provider, id, model) {
+  const pills = [speedPill("std", "Standard", "Standard speed · any account")];
+  if ((model.service_tiers ?? []).some((tier) => tier.id === "priority")) {
+    pills.push(speedPill("fast", "Fast", `Fast (priority processing) · any ${providerInfo(provider).name} account`, "M3 4.5 7 8l-4 3.5M8.5 4.5l4 3.5-4 3.5"));
+  }
+  const entitled = ultrafastAccounts(provider, id);
+  if (entitled.length) {
+    const names = entitled.map((account) => account.label).join(", ");
+    const states = entitled.map(accountState);
+    if (states.every((state) => state === "signin")) {
+      // The hub drops the tier from the Codex catalog until the account signs in again.
+      pills.push(speedPill("uf blocked", "Ultrafast", `Hidden from the Codex speed menu until ${names} signs in again`, "bolt"));
+    } else {
+      const usable = states.some((state) => ["ready", "reserve"].includes(state));
+      const paused = fallbackOn() ? `${names} isn't ready, so Ultrafast requests run as Fast on another account`
+        : `Still in the speed menu, but requests are rejected until ${names} is ready`;
+      pills.push(speedPill(usable ? "uf" : "uf paused", "Ultrafast", usable ? `Ultrafast · routed only to ${names}` : paused, "bolt"));
+    }
+  }
+  if (pills.length === 1) return h("span", {class: "std-only", text: "Standard only"});
+  return h("span", {class: "speeds", "aria-label": `Speeds: ${pills.map((pill) => pill.textContent).join(", ")}`}, pills);
+}
+
+const fallbackOn = () => snapshot?.speed_policy?.ultrafast_fallback !== false;
+
+function ultrafastNote(provider, models, names) {
+  const seats = accounts(provider).filter((account) => names.includes(account.label));
+  const states = seats.map(accountState);
+  if (states.every((state) => state === "signin")) return `Hidden from Codex until ${names.join(", ")} signs in again`;
+  if (!states.some((state) => ["ready", "reserve"].includes(state))) {
+    return fallbackOn() ? `${names.join(", ")} isn't ready, so it runs as Fast` : `${names.join(", ")} isn't ready, so requests are rejected`;
+  }
+  return `Routed only to ${names.join(", ")}`;
+}
+
+// "When FD_MF can't take an Ultrafast request": run it as Fast elsewhere, or reject it.
+function fallbackControl(names) {
+  const policy = snapshot.speed_policy ?? {};
+  const on = fallbackOn();
+  const control = h("span", {class: "fallback-ctl"},
+    h("span", {class: "lead", text: `If ${names.join(", ")} can't take it`}));
+  const seg = h("span", {class: "seg sm", role: "group", "aria-label": `When ${names.join(", ")} can't take an Ultrafast request`});
+  for (const [value, label, hint] of [[true, "Run as Fast", "Serve it as Fast on another account and report the fallback"],
+    [false, "Reject", "Fail the request so the client sees an error"]]) {
+    const button = h("button", {type: "button", "aria-pressed": String(on === value), title: hint, text: label});
+    if (!policy.editable) {
+      button.disabled = true;
+      button.title = "Set tier_policy_file in the hub config to change this.";
+    }
+    button.addEventListener("click", () => setFallback(value, seg));
+    seg.append(button);
+  }
+  control.append(seg);
+  return control;
+}
+
+async function setFallback(enabled, seg) {
+  if (fallbackOn() === enabled) return;
+  for (const button of seg.querySelectorAll("button")) button.disabled = true;
+  try {
+    snapshot.speed_policy = await request("/api/speed-policy", {ultrafast_fallback: enabled});
+    notice(enabled ? "Ultrafast requests will run as Fast when they can't be served. Each fallback is reported."
+      : "Ultrafast requests will be rejected when they can't be served.");
+  } catch (error) { notice(error.message); }
+  renderModels();
+}
+
+// Card footer explaining the speeds a provider's models offer; null when every model is Standard only.
+function speedLegend(provider, models) {
+  const fast = models.some((model) => (model.service_tiers ?? []).some((tier) => tier.id === "priority"));
+  const entitled = [...new Set(models.flatMap((model) => ultrafastAccounts(provider, model.slug ?? model.id).map((account) => account.label)))];
+  if (!fast && !entitled.length) return null;
+  const client = provider === "codex" ? "Choose the speed per request in Codex's speed menu." : "Choose the speed per request in your client.";
+  return h("div", {class: "speed-legend"},
+    h("span", {class: "lead", text: "Speeds"}),
+    h("span", {class: "lg"}, speedPill("std", "Standard", ""), "Default, on every account"),
+    fast ? h("span", {class: "lg"}, speedPill("fast", "Fast", "", "M3 4.5 7 8l-4 3.5M8.5 4.5l4 3.5-4 3.5"), "Priority processing, on every account") : null,
+    entitled.length ? h("span", {class: "lg"}, speedPill("uf", "Ultrafast", "", "bolt"), ultrafastNote(provider, models, entitled)) : null,
+    entitled.length ? fallbackControl(entitled) : null,
+    h("span", {class: "note", text: client}));
+}
+
+function renderModels() {
+  if (!snapshot) return;
+  const catalogs = snapshot.models ?? {};
+  const providerList = Object.keys(catalogs).sort((a, b) => providerRank(a) - providerRank(b));
+  const all = providerList.flatMap((provider) => catalogs[provider].filter((model) => model.slug ?? model.id));
+  const on = all.filter((model) => model.enabled).length;
+  element("models-subtitle").textContent = `One catalog for every device. ${on} of ${plural(all.length, "model")} ${on === 1 ? "is" : "are"} on.`;
+  const catalogTime = toDate(snapshot.last_catalog_refresh);
+  element("catalog-time").textContent = catalogTime ? `catalog refreshed ${when(catalogTime)}` : "";
+  element("model-show").replaceChildren(...[["all", `All ${all.length}`], ["on", `On ${on}`], ["off", `Off ${all.length - on}`]].map(([value, label]) =>
+    h("button", {type: "button", "aria-pressed": String(modelShow === value), onclick: () => { modelShow = value; renderModels(); }}, label)));
+  const term = element("model-filter").value.toLowerCase().trim();
+  const cards = [];
+  for (const provider of providerList) {
+    const columns = sortAccounts(accounts(provider));
+    const models = catalogs[provider].filter((model) => model.slug ?? model.id);
+    const rows = [];
+    for (const model of models) {
+      const id = model.slug ?? model.id;
+      const offering = columns.filter((account) => (account.models ?? []).includes(id));
+      if (modelShow === "on" && !model.enabled) continue;
+      if (modelShow === "off" && model.enabled) continue;
+      if (term && ![id, model.display_name, provider, ...offering.map((account) => account.label)].join(" ").toLowerCase().includes(term)) continue;
+      const ready = offering.filter((account) => accountState(account) === "ready").length;
+      const entitled = ultrafastAccounts(provider, id);
+      const reserve = offering.filter((account) => accountState(account) === "reserve").length;
+      const toggle = h("button", {class: "switch", type: "button", role: "switch", id: `model-${provider}-${id}`, "aria-checked": String(Boolean(model.enabled)),
+        "aria-label": `${model.display_name || id} on every device`});
+      toggle.addEventListener("click", () => toggleModel(provider, id, model, toggle));
+      const cells = columns.map((account) => {
+        const state = accountState(account);
+        const mark = !(account.models ?? []).includes(id) ? h("span", {class: "cell none", title: `${account.label} doesn't offer ${id}`})
+          : entitled.includes(account) && ["ready", "reserve"].includes(state)
+            ? h("span", {class: `cell on uf-cell${state === "reserve" ? " reserve" : ""}`, title: `${account.label} serves Standard, Fast and Ultrafast`}, icon("bolt", ""))
+          : state === "ready" ? h("span", {class: "cell on", title: `${account.label} is ready`})
+            : state === "reserve" ? h("span", {class: "cell on reserve", title: `${account.label} is in reserve`})
+              : h("span", {class: "cell hollow", title: `${account.label}: ${STATE_LABEL[state]}`});
+        return h("td", {class: "acc dimmable"}, mark);
+      });
+      const availability = !model.enabled ? h("span", {class: "muted", text: "Off on every device"})
+        : !offering.length ? h("span", {class: "muted", text: "No account offers it"})
+          : ready || reserve ? [h("b", {text: `${ready} ready`}), reserve ? h("span", {class: "muted", text: ` + ${reserve} reserve`}) : null]
+            : h("span", {class: "bad-text", text: "None ready"});
+      rows.push(h("tr", {class: model.enabled ? "" : "off"},
+        h("td", {class: "stick s1"}, toggle),
+        h("td", {class: "stick s2 dimmable"}, h("div", {class: "mname"}, h("b", {text: model.display_name || id}), h("span", {class: "mono", text: id}))),
+        h("td", {class: "dimmable"}, model.enabled ? modelSpeeds(provider, id, model) : h("span", {class: "muted", text: "—"})),
+        cells,
+        h("td", {class: "served dimmable"}, availability)));
+    }
+    if (!rows.length) continue;
+    const head = h("thead", {}, h("tr", {},
+      h("th", {class: "stick s1 w-on", text: "On"}), h("th", {class: "stick s2", text: "Model"}), h("th", {class: "w-speed", text: "Speeds"}),
+      columns.map((account) => {
+        const state = accountState(account);
+        return h("th", {class: "acc", title: account.label}, h("span", {class: "an", text: account.label}),
+          h("span", {class: "as"}, h("span", {class: `sdot ${state}`}), STATE_LABEL[state]));
+      }),
+      h("th", {class: "w-avail", text: "Availability"})));
+    cards.push(h("div", {class: "card mx-card"},
+      h("div", {class: "cardh"}, glyph(provider, "tiny"), h("h2", {text: providerInfo(provider).name}),
+        h("span", {class: "muted small", text: `${plural(models.length, "model")} · ${models.filter((model) => model.enabled).length} on · ${plural(columns.length, "account")}`})),
+      h("div", {class: "mx-wrap"}, h("table", {class: "mx"}, head, h("tbody", {}, rows))),
+      speedLegend(provider, models)));
+  }
+  if (!cards.length) cards.push(h("div", {class: "card empty-card", text: term ? "No models match this filter." : "The catalog is empty. Refresh it to load models."}));
+  element("matrices").replaceChildren(...cards);
+}
+
+async function toggleModel(provider, id, model, toggle) {
+  if (toggle.getAttribute("aria-busy") === "true") return;
+  const enabled = toggle.getAttribute("aria-checked") !== "true";
+  toggle.setAttribute("aria-checked", String(enabled));
+  toggle.setAttribute("aria-busy", "true");
+  toggle.closest("tr").classList.toggle("off", !enabled);
+  try {
+    await request("/api/models", {provider, id, enabled, revision: snapshot.model_revision});
+    notice(`${model.display_name || id} ${enabled ? "is on" : "is off"} for every device.`);
+  } catch (error) {
+    notice(error.message);
+  } finally {
+    await refresh();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sign-ins page
+// ---------------------------------------------------------------------------
+
+const authAccounts = () => sortAccounts(accounts().filter((account) => SIGN_IN_PROVIDERS.includes(account.provider)))
+  .sort((a, b) => providerRank(a.provider) - providerRank(b.provider));
+const ATTEMPT_EVENTS = ["started", "completed", "cancelled", "expired", "failed", "interrupted"];
+
+function renderSignins() {
+  if (!snapshot) return;
+  const list = authAccounts();
+  const needing = list.filter((account) => account.requires_sign_in);
+  const completed = list.reduce((total, account) => total + (account.auth?.reauth_count_30d || 0), 0);
+  const started = toDate(snapshot.auth_tracking_started_at);
+  element("signins-subtitle").textContent = `Sign-ins and token renewals across every account${started ? `, tracked since ${dayLabel(started)}` : ""}. Access tokens usually renew on their own; “Needs sign-in” means the provider wants you to sign in again.`;
+  const attempt = (timelineEvents ?? []).find((event) => ATTEMPT_EVENTS.includes(event.event));
+  const attemptWords = {started: "started", completed: attempt?.action === "add" ? "added" : "signed in", cancelled: "cancelled", expired: "window expired", failed: "failed", interrupted: "interrupted"};
+  element("signin-tiles").replaceChildren(
+    h("div", {class: `card tile ${needing.length ? "bad" : ""}`.trim()}, h("div", {class: "k", text: "Needs sign-in now"}),
+      h("div", {class: "v num"}, String(needing.length), h("small", {text: needing.length ? needing.map((account) => account.label).join(", ") : "every account is signed in"}),
+        needing.length ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(needing[0])}, needing.length > 1 ? `Sign in to ${needing[0].label}` : "Sign in again") : null)),
+    h("div", {class: "card tile"}, h("div", {class: "k", text: "Last attempt"}),
+      h("div", {class: "v"}, attempt ? h("span", {class: "tile-text", text: `${attempt.label} · ${attemptWords[attempt.event]}`}) : "—",
+        h("small", {text: attempt ? when(toDate(attempt.occurred_at)) : timelineEvents ? "no attempts yet" : ""}))),
+    h("div", {class: "card tile"}, h("div", {class: "k", text: "Signed in again · 30 days"}),
+      h("div", {class: "v num"}, String(completed), h("small", {text: completed ? "" : "none so far"}))));
+  renderHistoryChips();
+  renderTimeline();
+}
+
+function eventTone(event) {
+  if (["completed", "sign_in_restored"].includes(event.event)) return "good";
+  if (event.event === "sign_in_required") return "bad";
+  if (["started", "native_opened", "callback_received"].includes(event.event)) return "acc";
+  if (["cancelled", "expired", "failed", "interrupted"].includes(event.event)) return "warn";
+  return "hollow";
+}
+
+function historyEvent(event) {
+  const labels = {started: event.action === "add" ? "Account sign-in started" : "Sign-in started",
+    completed: event.action === "add" ? "Account added" : "Signed in again",
+    native_opened: "Opened in PoolPilot for Mac", callback_received: "Provider sign-in received",
+    cancelled: "Sign-in cancelled", expired: "Sign-in window expired", failed: "Sign-in failed",
+    interrupted: "Interrupted by a restart", observed: "Account first seen",
+    token_expiry_updated: "Token expiry reported", access_token_expired: "Access token expired",
+    token_refreshed: "Token renewed", sign_in_required: "Needs sign-in",
+    sign_in_restored: "Account ready again"};
+  return labels[event.event] || event.event;
+}
+
+const SOURCES = {native: ["Mac app", "app"], menu: ["Mac menu", "menu"], web: ["Web UI", "globe"], proxy: ["Proxy", "hub"]};
+function isTokenUpdate(event) {
+  return event.action === "observation" && !["sign_in_required", "sign_in_restored"].includes(event.event);
+}
+
+async function loadTimeline(force) {
+  if (!force && timelineEvents && Date.now() - timelineLoadedAt < 60000) return;
+  const since = Date.now() / 1000 - 7 * 86400;
+  const events = [];
+  let before = 0;
+  try {
+    for (let index = 0; index < 6; index += 1) {
+      const batch = await request(`/api/auth/history?${new URLSearchParams({account: "", before})}`);
+      events.push(...batch);
+      if (batch.length < 50 || batch.at(-1).occurred_at < since) break;
+      before = batch.at(-1).id;
+    }
+    timelineEvents = events;
+    timelineLoadedAt = Date.now();
+  } catch (error) { notice(error.message); }
+  if (page === "signins") renderSignins();
+}
+
+function renderTimeline() {
+  const box = element("timeline");
+  if (!snapshot) return;
+  const end = Date.now() / 1000;
+  const tracking = Number(snapshot.auth_tracking_started_at) || 0;
+  const start = Math.max(end - 7 * 86400, Math.min(tracking, end - 3600));
+  const short = end - start < 48 * 3600;
+  element("timeline-title").textContent = start > end - 7 * 86400 + 60 ? "Since tracking began" : "Last 7 days";
+  element("timeline-range").textContent = `${when(toDate(start))} – now`;
+  const position = (time) => `${(((time - start) / (end - start)) * 100).toFixed(3)}%`;
+  const maxTicks = Math.max(2, Math.floor(((box.clientWidth || 900) - 150) / 90));
+  const ticks = [];
+  if (short) {
+    const step = [1, 2, 3, 4, 6, 12].find((hours) => (end - start) / (hours * 3600) <= maxTicks) ?? 24;
+    const first = new Date(start * 1000);
+    first.setMinutes(0, 0, 0);
+    first.setHours(Math.ceil((first.getHours() + 1) / step) * step);
+    for (const tick = first; tick.getTime() / 1000 < end - 1800; tick.setHours(tick.getHours() + step)) ticks.push([new Date(tick), clockTime(tick)]);
+  } else {
+    const day = new Date(start * 1000);
+    day.setHours(24, 0, 0, 0);
+    const days = [];
+    for (; day.getTime() / 1000 < end - 3 * 3600; day.setDate(day.getDate() + 1)) days.push(new Date(day));
+    const every = Math.ceil(days.length / maxTicks);
+    days.forEach((date, index) => { if (index % every === 0) ticks.push([date, dayLabel(date)]); });
+  }
+  const axis = h("div", {class: "tl-axis"}, h("span", {}), h("div", {class: "ticks"},
+    ticks.map(([date, label]) => h("span", {vars: {"--x": position(date.getTime() / 1000)}, text: label})),
+    h("span", {class: "now", vars: {"--x": "100%"}, text: "now"})));
+  const grid = h("div", {class: "gridlines"}, ticks.map(([date]) => h("i", {vars: {"--x": position(date.getTime() / 1000)}})), h("i", {class: "now"}));
+  const events = (timelineEvents ?? []).filter((event) => event.occurred_at >= start);
+  const lanes = authAccounts().map((account) => {
+    const own = events.filter((event) => event.account_id === account.id).sort((a, b) => a.occurred_at - b.occurred_at);
+    const marks = [];
+    let open = null;
+    for (const event of own) {
+      if (event.event === "sign_in_required") open = event.occurred_at;
+      if (open !== null && ["sign_in_restored", "completed"].includes(event.event)) {
+        marks.push(h("span", {class: "need", vars: {"--x": position(open), "--r": `${(100 - parseFloat(position(event.occurred_at))).toFixed(3)}%`}}));
+        open = null;
+      }
+    }
+    if (account.requires_sign_in) {
+      const since = Math.max(start, open ?? (signInSince(account)?.getTime() ?? end * 1000) / 1000);
+      marks.push(h("span", {class: "need", vars: {"--x": position(since)}}));
+      marks.push(h("span", {class: "flag", text: `Needs sign-in · ${span(end - (signInSince(account)?.getTime() ?? since * 1000) / 1000)}`}));
+    }
+    for (const event of own) {
+      marks.push(h("span", {class: `ev ${eventTone(event)}`, vars: {"--x": position(event.occurred_at)}, title: `${historyEvent(event)} · ${when(toDate(event.occurred_at))}`}));
+    }
+    if (!own.length && !account.requires_sign_in) marks.push(h("span", {class: "empty-lane", text: timelineEvents ? "No events in this period" : ""}));
+    return h("div", {class: "lane"},
+      h("div", {class: "ln"}, h("span", {class: `sdot ${accountState(account)}`}), h("span", {class: "lname", text: account.label})),
+      h("div", {class: "track"}, marks));
+  });
+  box.replaceChildren(axis, h("div", {class: "lanes"}, grid, lanes.length ? lanes : h("p", {class: "note-p", text: "No Codex or Claude accounts yet."})));
+}
+
+function renderHistoryChips() {
+  const list = authAccounts();
+  if (historyQuery && !list.some((account) => account.id === historyQuery)) historyQuery = "";
+  element("history-chips").replaceChildren(
+    ...[["", "All accounts"], ...list.map((account) => [account.id, account.label])].map(([id, label]) =>
+      h("button", {class: "fchip", type: "button", "aria-pressed": String(historyQuery === id), onclick: () => { historyQuery = id; renderHistoryChips(); loadHistory(false); }}, label)),
+    h("button", {class: "fchip toggle", type: "button", "aria-pressed": String(historyTokens), onclick: () => { historyTokens = !historyTokens; renderHistoryChips(); loadHistory(false); }},
+      icon(historyTokens ? "check" : "plus", "i xs"), "Token updates"));
+}
+
+async function loadHistory(append) {
+  historyPaged = Boolean(append);
+  const generation = ++historyGeneration;
+  if (!append) historyCursor = 0;
+  const button = element("history-more");
+  button.disabled = true;
+  try {
+    const events = await request(`/api/auth/history?${new URLSearchParams({account: historyQuery, before: historyCursor})}`);
+    if (generation !== historyGeneration) return;
+    const target = element("history-rows");
+    if (!append) target.replaceChildren();
+    const latestRequired = new Map();
+    for (const event of events) if (event.event === "sign_in_required" && !latestRequired.has(event.account_id)) latestRequired.set(event.account_id, event.id);
+    const shown = events.filter((event) => historyTokens || !isTokenUpdate(event));
+    // Events arrive newest first: once an attempt has ended, its "window closes" note is noise.
+    const settled = new Set();
+    for (const event of shown) {
+      const finished = settled.has(event.account_id);
+      if (["completed", "cancelled", "expired", "failed", "interrupted"].includes(event.event)) settled.add(event.account_id);
+      if (event.event === "started") settled.delete(event.account_id);
+      const account = findAccount(event.account_id);
+      const [source, sourceIcon] = SOURCES[event.source] || SOURCES.proxy;
+      const tone = eventTone(event);
+      const subs = [];
+      if (event.expires_at && event.action === "observation" && event.event !== "access_token_expired") subs.push(`Access token expires ${when(toDate(event.expires_at))}`);
+      if (event.expires_at && event.event === "started" && !finished) subs.push(`Sign-in window closes ${when(toDate(event.expires_at))}`);
+      if (Math.abs(event.observed_at - event.occurred_at) > 30) subs.push(`Observed ${when(toDate(event.observed_at))}`);
+      const actionable = account?.requires_sign_in && latestRequired.get(event.account_id) === event.id && SIGN_IN_PROVIDERS.includes(account.provider);
+      target.append(h("tr", {},
+        h("td", {class: "t", text: when(toDate(event.occurred_at))}),
+        h("td", {}, h("span", {class: "acc-cell"}, glyph(event.provider || account?.provider, "tiny"), h("span", {text: event.label || account?.label || "Account"}))),
+        h("td", {class: "ev-cell"}, h("span", {class: `evtag ${tone}`}, h("i", {class: `evd ${tone}`}), h("b", {text: historyEvent(event)})),
+          subs.map((text) => h("span", {class: "ev-sub", text}))),
+        h("td", {}, h("span", {class: "src"}, icon(sourceIcon, "i sm"), source)),
+        h("td", {class: "act"}, actionable ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(account)}, "Sign in again") : null)));
+    }
+    if (events.length) historyCursor = events.at(-1).id;
+    if (!append && !shown.length) {
+      target.append(h("tr", {}, h("td", {class: "empty", colspan: 5, text: events.length
+        ? "Only token updates on this page. Turn on Token updates to see them, or load earlier activity." : "No sign-in events recorded yet."})));
+    }
+    button.hidden = events.length < 50;
+  } catch (error) { notice(error.message); }
+  finally { if (generation === historyGeneration) button.disabled = false; }
+}
+
+// ---------------------------------------------------------------------------
+// Traces page
+// ---------------------------------------------------------------------------
+
+function renderTraceChrome() {
+  if (!snapshot) return;
+  const [size, unit] = gigabytes(stats?.bytes);
+  element("traces-subtitle").textContent = stats
+    ? `Every request through the hub, captured with its full payload. ${formatCount(stats.requests)} in 24 h · ${formatCount(stats.ultrafast)} Ultrafast · ${size} ${unit} stored.`
+    : snapshot.trace_storage_ok ? "Every request through the hub, captured with its full payload." : "Trace storage is unavailable right now.";
+  element("live-pill").replaceChildren(h("span", {class: `sdot ${traceLive ? "ok pulse" : ""}`.trim()}), traceLive ? "Live" : "Paused");
+  const toggle = element("live-toggle");
+  toggle.setAttribute("aria-pressed", String(!traceLive));
+  toggle.setAttribute("aria-label", traceLive ? "Pause live updates" : "Resume live updates");
+  toggle.replaceChildren(icon(traceLive ? "pause" : "play", "i sm"));
+  for (const button of element("trace-provider").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.dataset.provider === traceProvider));
+  renderStrip();
+}
+
+function renderStrip() {
+  const data = traffic["1h"];
+  const bars = element("bars");
+  const axis = element("bars-x");
+  if (!data) {
+    element("strip-meta").textContent = routingFailed ? "· traffic unknown" : "· loading";
+    bars.replaceChildren();
+    axis.replaceChildren();
+    return;
+  }
+  const step = data.bucket_seconds || 60;
+  const now = Math.floor(Date.now() / 1000 / step) * step;
+  const counts = new Map(data.buckets.map((bucket) => [bucket.t, bucket]));
+  const slots = Array.from({length: 60}, (_, index) => {
+    const t = now - (59 - index) * step;
+    return {t, ...(counts.get(t) ?? {requests: 0, errors: 0})};
+  });
+  const max = Math.max(4, ...slots.map((slot) => slot.requests));
+  const errors = slots.reduce((sum, slot) => sum + slot.errors, 0);
+  element("strip-meta").replaceChildren("last 60 min · ", h("span", {class: "mono", text: formatCount(data.total)}), " requests · ",
+    h("span", {class: "mono", text: formatCount(errors)}), ` ${errors === 1 ? "error" : "errors"}`);
+  bars.replaceChildren(...slots.map((slot, index) => h("div", {class: index === 59 ? "last" : "", title: `${clockTime(new Date(slot.t * 1000))} · ${plural(slot.requests, "request")}${slot.errors ? `, ${plural(slot.errors, "error")}` : ""}`},
+    slot.errors ? h("i", {class: "err", vars: {"--h": `${(slot.errors / max) * 100}%`}}) : null,
+    h("i", {vars: {"--h": `${((slot.requests - slot.errors) / max) * 100}%`}}))));
+  axis.replaceChildren(...[0, 15, 30, 45, 59].map((index) => h("span", {text: clockTime(new Date(slots[index].t * 1000))})));
+}
+
+function traceTime(value) {
+  const date = toDate(value);
+  if (!date) return "—";
+  const time = date.toLocaleTimeString([], {hour: "numeric", minute: "2-digit", second: "2-digit"});
+  return sameDay(date, new Date()) ? time : `${dayLabel(date)} ${time}`;
+}
+
+const statusClass = (status) => (!status ? "na" : status >= 500 ? "e5" : status >= 400 ? "e4" : "");
+const upstreamTier = (row) => row.response_tier || row.effective_tier || "";
+
+function traceRow(row) {
+  const account = row.account_id ? findAccount(row.account_id) : null;
+  const requested = row.requested_tier || "";
+  const upstream = upstreamTier(row);
+  const downgraded = requested && upstream && requested !== upstream && requested !== "auto";
+  const websocket = row.downstream_transport === "websocket";
+  const item = h("tr", {tabindex: "0", class: selectedTrace === row.trace_id ? "sel" : "", dataset: {trace: row.trace_id}},
+    h("td", {class: "t", text: traceTime(row.started_at)}),
+    h("td", {}, h("span", {class: "mp"}, row.model ? h("span", {class: "mono", text: row.model}) : null, h("span", {class: "mono path", text: row.path || "—"}))),
+    h("td", {}, row.account ? h("span", {class: "acc-cell"}, h("span", {class: `sdot flat ${account ? accountState(account) : "off"}`}), h("span", {text: row.account_label || "Account"})) : h("span", {class: "muted", text: "n/a"})),
+    h("td", {}, h("span", {class: `code ${statusClass(row.status)}`.trim()}, h("i", {}), String(row.status || "—"))),
+    h("td", {}, row.fallback
+      ? h("span", {class: "tier fell", title: `Requested Ultrafast; ran as ${row.fallback} on ${row.account_label || "another account"}`}, icon("bolt", "i xs"), "ultrafast", icon("arrow", "i xs"), h("b", {text: row.fallback.toLowerCase()}), h("span", {class: "fell-tag", text: "fallback"}))
+      : requested || upstream ? h("span", {class: "tier"}, requested || "—", icon("arrow", "i xs"), h("span", {class: downgraded ? "down" : "", text: upstream || "—"})) : h("span", {class: "muted", text: "—"})),
+    h("td", {}, h("span", {class: "tport"}, icon(websocket ? "ws" : "http", "i sm"), websocket ? "WebSocket" : "HTTP")),
+    h("td", {class: "client-cell hide-md"}, row.client?.app ? [row.client.app, h("span", {class: "muted", text: `· ${row.client.self ? "this hub" : row.client.device}`})] : h("span", {class: "muted", text: "—"})));
+  item.addEventListener("click", () => showDetail(row));
+  item.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); showDetail(row); } });
+  return item;
+}
+
+async function loadTraces(append, quiet) {
+  const generation = ++traceGeneration;
+  if (!append || !traceQuery) {
+    traceCursor = "";
+    tracePages = 0;
+    traceQuery = {provider: traceProvider, tier: element("trace-tier").value, model: element("trace-model").value.trim()};
+  }
+  const more = element("more");
+  more.disabled = true;
+  try {
+    const rows = await request(`/api/traces?${new URLSearchParams({...traceQuery, before: traceCursor})}`);
+    if (generation !== traceGeneration) return;
+    const target = element("trace-rows");
+    if (!append) target.replaceChildren();
+    target.append(...rows.map(traceRow));
+    tracePages += 1;
+    if (rows.length) traceCursor = rows.at(-1).trace_id;
+    if (!append && !rows.length) target.append(h("tr", {}, h("td", {class: "empty", colspan: 7, text: "No matching traces."})));
+    more.hidden = rows.length < 50;
+  } catch (error) { if (!quiet) notice(error.message); }
+  finally { if (generation === traceGeneration) more.disabled = false; }
+}
+
+function traceSections(text) {
+  const found = [...text.matchAll(/^=== (.+?) ===\r?$/gm)];
+  if (!found.length) return [["Trace", text]];
+  return found.map((match, index) => [match[1], text.slice(match.index + match[0].length, index + 1 < found.length ? found[index + 1].index : text.length).replace(/^\r?\n+|\s+$/g, "")]);
+}
+
+// Bodies first; transport metadata last and folded away.
+function sectionRank(title) {
+  if (title === "REQUEST BODY") return 0;
+  if (title === "RESPONSE" || title === "WEBSOCKET TIMELINE") return 1;
+  if (title.startsWith("API RESPONSE") || title === "API WEBSOCKET TIMELINE") return 2;
+  if (title.startsWith("API REQUEST")) return 3;
+  if (title === "HEADERS") return 4;
+  return 5;
+}
+
+const SECTION_LIMIT = 200000;
+
+function sectionBlock(title, content, folded) {
+  const pre = h("pre", {tabindex: "0", text: content.length > SECTION_LIMIT ? `${content.slice(0, SECTION_LIMIT)}\n…` : content});
+  const copy = h("button", {class: "btn sm", type: "button"}, icon("copy", "i xs"), "Copy");
+  copy.addEventListener("click", async (event) => {
+    event.preventDefault();
+    try { await navigator.clipboard.writeText(content); notice("Copied."); } catch { notice("Copying isn't available in this browser."); }
+  });
+  const expand = content.length > SECTION_LIMIT ? h("button", {class: "btn sm", type: "button", onclick: (event) => { event.preventDefault(); pre.textContent = content; expand.remove(); }}, "Show all") : null;
+  const name = title.toLowerCase().replace(/^api /, "upstream ").replace(/^\w/, (letter) => letter.toUpperCase());
+  const size = content.length >= 1048576 ? `${(content.length / 1048576).toFixed(1)} MB` : `${(content.length / 1024).toFixed(content.length > 10240 ? 0 : 1)} KB`;
+  const header = [h("span", {class: "pl-name", text: name}), h("span", {class: "muted", text: size}), expand, copy];
+  return folded
+    ? h("details", {class: "pl"}, h("summary", {}, icon("chev", "i xs"), ...header), pre)
+    : h("div", {class: "pl"}, h("h4", {}, ...header), pre);
+}
+
+async function showDetail(row) {
+  const generation = ++detailGeneration;
+  selectedTrace = row.trace_id;
+  for (const item of element("trace-rows").querySelectorAll("tr")) item.classList.toggle("sel", item.dataset.trace === row.trace_id);
+  const requested = row.requested_tier || "—";
+  const upstream = upstreamTier(row) || "—";
+  const code = element("detail-code");
+  code.className = `code ${statusClass(row.status)}`.trim();
+  code.lastElementChild.textContent = String(row.status || "—");
+  element("detail-title").textContent = row.model || row.path || "Trace";
+  element("detail-meta").textContent = [when(toDate(row.started_at)), `${row.method || ""} ${row.path || ""}`.trim(), row.trace_id.slice(0, 12)].filter(Boolean).join(" · ");
+  const fact = (key, value) => h("div", {}, h("div", {class: "k", text: key}), h("div", {class: "v", text: value}));
+  element("detail-facts").replaceChildren(
+    fact("Account", row.account_label || "n/a"),
+    fact("Tier", row.fallback ? `ultrafast → ${row.fallback.toLowerCase()} (fallback)` : requested === "—" && upstream === "—" ? "—" : `${requested} → ${upstream}`),
+    fact("Transport", `${row.downstream_transport === "websocket" ? "WebSocket" : "HTTP"} → ${row.upstream_transport === "websocket" ? "WebSocket" : "HTTP"}`),
+    fact("Client", row.client?.app ? `${row.client.app} · ${row.client.self ? "this hub" : row.client.device}` : "Unknown"));
+  const body = element("trace-body");
+  const seatNames = accounts("codex").filter((account) => account.ultrafast).map((account) => account.label).join(", ") || "The Ultrafast account";
+  const note = row.fallback
+    ? callout("warn flush", "bolt", `Fell back from Ultrafast to ${row.fallback}.`, `${seatNames} couldn't take it, so ${row.account_label || "another account"} served it at ${row.fallback} speed${row.status >= 400 ? " and it still failed" : ". The request succeeded"}.`)
+    : row.requested_tier === "ultrafast" && upstream !== "ultrafast" && upstream !== "—"
+      ? callout("warn flush", "info", `Requested Ultrafast, upstream reported ${upstream}.`, "The scheduler still routed it to the Ultrafast account.") : null;
+  body.replaceChildren(...[note, h("p", {class: "loading", text: "Loading trace…"})].filter(Boolean));
+  element("detail").classList.add("open");
+  element("scrim").classList.add("on");
+  element("detail").focus({preventScroll: true});
+  try {
+    const trace = await request(`/api/traces/${encodeURIComponent(row.trace_id)}`);
+    if (generation !== detailGeneration || !element("detail").classList.contains("open")) return;
+    const sections = traceSections(String(trace.trace ?? "")).map((section, index) => [...section, index])
+      .sort((a, b) => sectionRank(a[0]) - sectionRank(b[0]) || a[2] - b[2]);
+    body.replaceChildren(...[note, ...sections.map(([title, content]) => sectionBlock(title, content, sectionRank(title) >= 3))].filter(Boolean));
+  } catch (error) {
+    if (generation === detailGeneration) body.replaceChildren(...[note, h("p", {class: "loading", text: error.message})].filter(Boolean));
+  }
+}
+
+function closeDetail() {
+  if (!element("detail").classList.contains("open")) return;
+  ++detailGeneration;
+  element("detail").classList.remove("open");
+  element("scrim").classList.remove("on");
+  const previous = selectedTrace;
+  selectedTrace = null;
+  for (const item of element("trace-rows").querySelectorAll("tr.sel")) item.classList.remove("sel");
+  element("trace-rows").querySelector(`tr[data-trace="${previous}"]`)?.focus({preventScroll: true});
+}
+
+// ---------------------------------------------------------------------------
+// Pages, refresh loop and wiring
+// ---------------------------------------------------------------------------
+
+const PAGES = ["pool", "models", "signins", "traces"];
+let page = "";
+let introTimer;
+
+function playIntro() {
+  clearTimeout(introTimer);
+  document.body.classList.add("intro");
+  introTimer = setTimeout(() => document.body.classList.remove("intro"), 1100);
+}
+
+function renderPage() {
+  // Periodic re-renders replace nodes; keep keyboard focus and the inspector's scroll position where they were.
+  const focused = document.activeElement && document.activeElement !== document.body ? document.activeElement.id : "";
+  const inspectorScroll = element("inspector").querySelector(".insp-b")?.scrollTop ?? 0;
+  renderHeader();
+  if (page === "pool") { renderPool(); renderInspector(); }
+  if (page === "models") renderModels();
+  if (page === "signins") renderSignins();
+  if (page === "traces") renderTraceChrome();
+  const inspectorBody = element("inspector").querySelector(".insp-b");
+  if (inspectorBody) inspectorBody.scrollTop = inspectorScroll;
+  if (focused && (!document.activeElement || document.activeElement === document.body)) element(focused)?.focus({preventScroll: true});
+}
+
+function showFallbackTraces() {
+  element("trace-tier").value = "ultrafast";
+  location.hash = "traces";
+  loadTraces(false);
+}
+
+async function openTraceLink(identifier) {
+  if (!/^[A-Za-z0-9_.:-]{1,110}$/.test(identifier)) return;
+  try {
+    const row = await request(`/api/traces/${encodeURIComponent(identifier)}`);
+    showDetail(row);
+  } catch (error) { notice(error.message); }
+}
+
+function selectPage(name) {
+  const [base, link] = String(name).split("/");
+  if (link) {
+    history.replaceState(null, "", `#${base}`);
+    openTraceLink(link);
+    name = base;
+  }
+  const next = PAGES.includes(name) ? name : "pool";
+  const changed = next !== page;
+  page = next;
+  for (const view of PAGES) {
+    const section = element(view);
+    const show = view === page;
+    if (show && section.hidden && changed) {
+      section.classList.remove("anim");
+      void section.offsetWidth;
+      section.classList.add("anim");
+    }
+    section.hidden = !show;
+  }
+  for (const tab of document.querySelectorAll(".tab")) {
+    if (tab.dataset.page === page) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
+  }
+  if (page !== "pool" && selectedAccount) closeInspector();
+  if (page !== "traces") closeDetail();
+  if (changed) playIntro();
+  if (snapshot) renderPage();
+  if (changed && page === "traces") loadTraces(false);
+  if (changed && page === "signins") { loadHistory(false); loadTimeline(false); }
+}
+
+async function loadTraffic() {
+  const windows = [...new Set(["1h", routingWindow])];
+  const results = await Promise.allSettled(windows.map((window) => request(`/api/routing?window=${window}`)));
+  let failed = false;
+  results.forEach((result, index) => {
+    if (result.status === "fulfilled") {
+      traffic[windows[index]] = result.value;
+      if (result.value.hub_device) hubDeviceName = result.value.hub_device;
+    } else {
+      traffic[windows[index]] = null;
+      failed = true;
+    }
+  });
+  if (failed && !routingFailed) routingFailedSince = new Date();
+  if (!failed) routingFailedSince = null;
+  routingFailed = failed;
 }
 
 async function refresh() {
@@ -186,121 +1730,105 @@ async function refresh() {
     const data = await request("/api/status");
     if (generation !== refreshGeneration) return;
     snapshot = data;
-    const health = element("health");
-    health.className = `badge ${data.proxy_ok ? "good" : "warn"}`;
-    health.replaceChildren(node("span", undefined, "dot"), document.createTextNode(data.proxy_ok ? "Mini online" : "Proxy unavailable"));
-    showPool(data);
-    showModels();
-    showHistoryAccounts(data);
-    if (location.hash === "#signins" && !historyPaged) loadHistory(false);
-    if (data.trace_storage_ok) {
-      const stats = await request("/api/stats");
-      if (generation !== refreshGeneration) return;
-      element("request-count").textContent = stats.requests;
-      element("error-count").textContent = stats.errors;
-    } else {
-      element("request-count").textContent = "—";
-      element("error-count").textContent = "—";
-    }
-  } catch (error) {
+    connectionLost = false;
+    const [statsResult] = await Promise.allSettled([data.trace_storage_ok ? request("/api/stats") : Promise.resolve(null), loadTraffic()]);
     if (generation !== refreshGeneration) return;
-    element("health").className = "badge warn";
-    element("health").textContent = "Connection lost";
-    notice(error.message);
+    stats = statsResult.status === "fulfilled" ? statsResult.value : null;
+    lastUpdated = Date.now();
+    renderPage();
+    if (page === "traces" && traceLive && tracePages === 1 && !selectedTrace) loadTraces(false, true);
+    if (page === "signins" && !historyPaged) loadHistory(false);
+    if (page === "signins") loadTimeline(false);
+  } catch {
+    if (generation !== refreshGeneration) return;
+    connectionLost = true;
+    if (snapshot) renderPage(); else renderHeader();
   }
 }
 
-async function showDetail(row) {
-  const generation = ++detailGeneration;
-  const modal = element("detail");
-  element("detail-title").textContent = row.model || row.path;
-  element("detail-meta").textContent = `${stamp(row.started_at)} · HTTP ${row.status} · ${row.downstream_transport || "HTTP"}`;
-  element("trace-body").textContent = "Loading trace…";
-  modal.showModal();
-  try {
-    const trace = await request(`/api/traces/${encodeURIComponent(row.trace_id)}`);
-    if (modal.open && generation === detailGeneration) element("trace-body").textContent = trace.trace;
-  } catch (error) {
-    if (modal.open && generation === detailGeneration) element("trace-body").textContent = error.message;
-  }
-}
-
-async function loadTraces(append) {
-  const generation = ++fetchGeneration;
-  if (!append || !traceQuery) {
-    traceCursor = "";
-    traceQuery = {provider: element("trace-provider").value, tier: element("trace-tier").value, model: element("trace-model").value.trim()};
-  }
-  const more = element("more");
-  more.disabled = true;
-  try {
-    const query = new URLSearchParams({...traceQuery, before: traceCursor});
-    const traces = await request(`/api/traces?${query}`);
-    if (generation !== fetchGeneration) return;
-    const target = element("trace-rows");
-    if (!append) target.replaceChildren();
-    for (const trace of traces) {
-      const row = node("tr");
-      const link = node("button", trace.model || trace.path, "table-link");
-      link.addEventListener("click", () => showDetail(trace));
-      const model = node("td");
-      model.append(link);
-      row.append(node("td", stamp(trace.started_at)), model, node("td", trace.account_label || trace.account || "—"),
-        node("td", trace.status || "—", trace.status >= 400 ? "failed" : undefined),
-        node("td", `${trace.requested_tier || "—"} → ${trace.response_tier || trace.effective_tier || "—"}`),
-        node("td", trace.downstream_transport || "—"));
-      target.append(row);
-    }
-    if (traces.length) traceCursor = traces.at(-1).trace_id;
-    if (!append && !traces.length) {
-      const row = node("tr");
-      const cell = node("td", "No matching traces.");
-      cell.colSpan = 6;
-      row.append(cell);
-      target.append(row);
-    }
-    more.hidden = traces.length < 50;
-  } catch (error) { notice(error.message); }
-  finally { if (generation === fetchGeneration) more.disabled = false; }
-}
-
-const pages = {
-  pool: ["Account pool", "Check seats, quota windows, and which accounts are in reserve."],
-  models: ["Model catalog", "Choose which models your connected apps can use."],
-  signins: ["Sign-in history", "Track reauthentication, automatic token renewal, and accounts that need attention."],
-  traces: ["Request traces", "Inspect the request path, account, speed tier, and full captured payloads."],
-};
-
-function selectPage(page) {
-  if (!pages[page]) page = "pool";
-  for (const name of Object.keys(pages)) element(name).hidden = name !== page;
-  for (const button of document.querySelectorAll("nav button")) {
-    if (button.dataset.page === page) button.setAttribute("aria-current", "page");
-    else button.removeAttribute("aria-current");
-  }
-  [element("page-title").textContent, element("page-subtitle").textContent] = pages[page];
-  element("refresh").hidden = page !== "models";
-  if (page === "traces") loadTraces(false);
-  if (page === "signins") loadHistory(false);
-}
-for (const button of document.querySelectorAll("nav button")) button.addEventListener("click", () => {
-  location.hash = button.dataset.page;
+element("window-seg").addEventListener("click", async (event) => {
+  const button = event.target.closest("button[data-window]");
+  if (!button || button.dataset.window === routingWindow) return;
+  routingWindow = button.dataset.window;
+  renderRoutingChrome();
+  if (!traffic[routingWindow]) await loadTraffic();
+  renderPage();
 });
-window.addEventListener("hashchange", () => selectPage(location.hash.slice(1)));
-element("model-filter").addEventListener("input", showModels);
-element("apply-filters").addEventListener("click", () => loadTraces(false));
-element("more").addEventListener("click", () => loadTraces(true));
-element("close-detail").addEventListener("click", () => element("detail").close());
-element("refresh").addEventListener("click", async () => {
+element("health").addEventListener("click", () => {
+  if (element("issues-pop").hidden) openIssues(); else closeIssues();
+});
+document.addEventListener("pointerdown", (event) => {
+  if (!event.target.closest("#issues-pop, #health")) closeIssues();
+});
+element("copy-endpoint").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText(snapshot?.inference_url ?? ""); notice("Inference endpoint copied."); }
+  catch { notice("Copying isn't available in this browser."); }
+});
+async function queueRefresh() {
   try {
     await request("/api/refresh", {});
-    notice("Model catalog refresh queued.");
+    notice("Inventory and model catalog refresh queued.");
     setTimeout(refresh, 2500);
   } catch (error) { notice(error.message); }
+}
+element("refresh-pool").addEventListener("click", queueRefresh);
+element("refresh").addEventListener("click", queueRefresh);
+element("model-filter").addEventListener("input", renderModels);
+element("history-refresh").addEventListener("click", () => { loadHistory(false); loadTimeline(true); });
+element("history-more").addEventListener("click", () => loadHistory(true));
+element("trace-provider").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-provider]");
+  if (!button) return;
+  traceProvider = button.dataset.provider;
+  renderTraceChrome();
+  loadTraces(false);
 });
-refresh();
-setInterval(refresh, 15000);
+element("trace-tier").addEventListener("change", () => loadTraces(false));
+element("trace-model").addEventListener("keydown", (event) => { if (event.key === "Enter") loadTraces(false); });
+element("trace-model").addEventListener("search", () => loadTraces(false));
+element("more").addEventListener("click", () => loadTraces(true));
+element("live-toggle").addEventListener("click", () => {
+  traceLive = !traceLive;
+  renderTraceChrome();
+  if (traceLive) loadTraces(false, true);
+});
+element("close-detail").addEventListener("click", closeDetail);
+element("scrim").addEventListener("click", closeDetail);
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
+  if (!element("issues-pop").hidden) closeIssues(true);
+  else if (element("detail").classList.contains("open")) closeDetail();
+  else if (selectedAccount) closeInspector();
+});
+window.addEventListener("hashchange", () => selectPage(location.hash.slice(1)));
+new ResizeObserver(scheduleWires).observe(element("canvas"));
+let resizeTimer;
+window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (page === "signins") renderTimeline(); }, 150); });
+
+element("add-account").addEventListener("click", () => {
+  element("add-label").value = "";
+  element("add").showModal();
+  element("add-label").focus();
+});
+element("close-add").addEventListener("click", () => element("add").close());
+element("cancel-add").addEventListener("click", () => element("add").close());
+element("add-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const label = element("add-label").value.trim();
+  if (!label) return;
+  const provider = element("add-form").querySelector("input[name=add-provider]:checked")?.value ?? "codex";
+  element("add").close();
+  openSignIn({provider, label});
+});
+
 selectPage(location.hash.slice(1));
+setInterval(renderFreshness, 5000);
+refresh().finally(playIntro);
+setInterval(refresh, 15000);
+
+// ---------------------------------------------------------------------------
+// Sign-in flow. test_browser_reauth.cjs runs everything below this line in isolation.
+// ---------------------------------------------------------------------------
 
 function queueSignIn(operation) {
   const pending = signInQueue.catch(() => {}).then(operation);
@@ -314,7 +1842,11 @@ async function openSignIn(account) {
   signInSession = null;
   clearInterval(signInPoll);
   const dialog = element("signin");
-  element("signin-title").textContent = `${account.id ? "Reconnect" : "Add"} ${account.label}`;
+  element("signin-title").textContent = account.id ? `Sign in to ${account.label} again` : `Add ${account.label}`;
+  element("signin-lede").textContent = account.id
+    ? "Sign in once and the hub takes this account back into its pool."
+    : "Sign in with the new account. The hub stores it and shares it with every device.";
+  element("signin-glyph").setAttribute("href", `#i-${account.provider === "claude" ? "claude" : "codex"}`);
   element("signin-native").hidden = true;
   element("signin-browser").hidden = true;
   element("signin-manual").hidden = true;
@@ -341,9 +1873,9 @@ async function openSignIn(account) {
       element("signin-browser").hidden = false;
       element("signin-link").href = session.url;
       element("signin-callback").value = "";
-      signInStage("ready", "Continue in PoolPilot. Sign in in your usual browser, and this window will confirm when the account is ready.");
+      signInStage("ready", "Open PoolPilot for Mac to sign in with your usual browser. This window confirms when the hub has the account.");
       updateSignInExpiry();
-      signInPoll = setInterval(pollSignIn, 1500);
+      signInPoll = setInterval(pollSignIn, 1000);
       element("signin-native").focus({preventScroll:true});
     });
   } catch (error) {
@@ -370,14 +1902,17 @@ function signInStage(stage, message) {
 function updateSignInExpiry() {
   if (!signInSession) return;
   const seconds = Math.max(0, Math.ceil(signInSession.expires_at - Date.now() / 1000));
-  element("signin-expiry").textContent = `Sign-in window · ${Math.floor(seconds / 60)}m ${seconds % 60}s left`;
+  element("signin-expiry").textContent = `Sign-in window closes in ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+  element("signin-ring").setAttribute("stroke-dashoffset", (50.27 * (1 - Math.min(1, seconds / 300))).toFixed(2));
 }
 
 function startBrowserSignIn() {
   if (!signInSession) return;
   element("signin-manual").hidden = false;
   element("signin-browser").hidden = true;
-  signInStage("waiting", "Open provider sign-in below. After signing in, paste the final localhost URL here. Your browser may say it cannot connect to that address.");
+  element("signin-native").hidden = true;
+  signInStage("waiting", "Open provider sign-in below, then paste the final localhost address here. Your browser may say it can't connect to that page. That's expected.");
+  element("signin-link").focus({preventScroll:true});
 }
 
 async function pollSignIn() {
@@ -389,8 +1924,8 @@ async function pollSignIn() {
     const state = await request(`/api/reauth/${session.id}`);
     if (signInSession !== session) return;
     if (state.status === "wait") {
-      if (state.callback_received) signInStage("verifying", "Sign-in received. Verifying the saved account on the proxy host…");
-      else if (state.native_attached) signInStage("waiting", "PoolPilot is open. Finish sign-in in your browser. This window will update automatically.");
+      if (state.callback_received) signInStage("verifying", "Sign-in received. Checking the saved account on the hub…");
+      else if (state.native_attached) signInStage("waiting", "PoolPilot for Mac is open. Finish sign-in in your browser. This window updates on its own.");
       return;
     }
     clearInterval(signInPoll);
@@ -400,11 +1935,11 @@ async function pollSignIn() {
     element("signin-expiry").textContent = "";
     element("signin-close").textContent = "Done";
     if (state.status === "ok") {
-      signInStage("complete", `${state.label || signInAccount.label} is ready on all your connected devices.`);
+      signInStage("complete", `${state.label || signInAccount.label} is ready on every connected device.`);
     } else {
       const message = {expired: "This sign-in window expired. Try again to open a fresh link.",
-        cancelled: "Sign-in was cancelled.", error: "The proxy could not confirm this sign-in. Check the account and workspace, then try again."};
-      signInStage("error", message[state.status] || "Sign-in could not finish. Try again.");
+        cancelled: "Sign-in was cancelled.", error: "The hub couldn't confirm this sign-in. Check the account and workspace, then try again."};
+      signInStage("error", message[state.status] || "Sign-in couldn't finish. Try again.");
       element("signin-retry").hidden = false;
     }
     signInSession = null;
@@ -430,7 +1965,7 @@ async function pollSignIn() {
 }
 
 element("signin-native").addEventListener("click", () => {
-  signInStage("waiting", "Opening PoolPilot… Finish sign-in in your browser. If the app does not open, launch PoolPilot from Applications and try again.");
+  signInStage("waiting", "Opening PoolPilot for Mac… Finish sign-in in your browser. If nothing opens, launch PoolPilot from Applications and try again.");
 });
 element("signin-browser").addEventListener("click", startBrowserSignIn);
 element("signin-retry").addEventListener("click", () => openSignIn(signInAccount));
@@ -443,7 +1978,7 @@ element("signin-submit").addEventListener("click", async () => {
     await request(`/api/reauth/${session.id}/callback`, {redirect_url: element("signin-callback").value.trim()});
     if (signInSession !== session) return;
     element("signin-callback").value = "";
-    signInStage("verifying", "Verifying your account on the proxy host…");
+    signInStage("verifying", "Checking your account on the hub…");
     await pollSignIn();
   } catch (error) {
     if (signInSession === session) element("signin-state").textContent = error.message;
@@ -464,89 +1999,3 @@ element("signin").addEventListener("close", async () => {
   }
   refresh();
 });
-element("add-account").addEventListener("click", () => {
-  element("add-label").value = "";
-  element("add").showModal();
-  element("add-label").focus();
-});
-element("close-add").addEventListener("click", () => element("add").close());
-element("add-form").addEventListener("submit", event => {
-  event.preventDefault();
-  const label = element("add-label").value.trim();
-  if (!label) return;
-  element("add").close();
-  openSignIn({provider: element("add-provider").value, label});
-});
-
-function showHistoryAccounts(data) {
-  const accounts = data.accounts.filter(account => ["codex", "claude"].includes(account.provider));
-  const key = JSON.stringify(accounts.map(account => [account.id, account.label]));
-  if (key !== historyAccountsKey) {
-    const select = element("history-account");
-    const selected = select.value;
-    select.replaceChildren(new Option("All accounts", ""), ...accounts.map(account => new Option(account.label, account.id)));
-    select.value = accounts.some(account => account.id === selected) ? selected : "";
-    historyAccountsKey = key;
-  }
-  element("auth-tracking").textContent = `Tracking began ${stamp(data.auth_tracking_started_at)}. Access tokens can renew automatically. “Reauthentication needed” means the proxy requires your sign-in.`;
-  element("reauth-count").textContent = accounts.reduce((total, account) => total + (account.auth?.reauth_count_30d || 0), 0);
-  element("signin-needed-count").textContent = accounts.filter(account => account.requires_sign_in).length;
-}
-
-function historyEvent(event) {
-  const labels = {started: event.action === "add" ? "Account sign-in started" : "Reauthentication started",
-    completed: event.action === "add" ? "Account added" : "Reauthenticated",
-    native_opened: "Opened in PoolPilot", callback_received: "Provider sign-in received",
-    cancelled: "Cancelled", expired: "Sign-in window expired", failed: "Sign-in failed",
-    interrupted: "Interrupted by a restart", observed: "Account first observed",
-    token_expiry_updated: "Token expiry reported", access_token_expired: "Access token expired",
-    token_refreshed: "Token refresh reported", sign_in_required: "Reauthentication needed",
-    sign_in_restored: "Account ready again"};
-  return labels[event.event] || event.event;
-}
-
-async function loadHistory(append) {
-  historyPaged = Boolean(append);
-  const generation = ++historyGeneration;
-  if (!append) {
-    historyCursor = 0;
-    historyQuery = element("history-account").value;
-  }
-  const button = element("history-more");
-  button.disabled = true;
-  try {
-    const events = await request(`/api/auth/history?${new URLSearchParams({account: historyQuery, before: historyCursor})}`);
-    if (generation !== historyGeneration) return;
-    const target = element("history-rows");
-    if (!append) target.replaceChildren();
-    for (const event of events) {
-      const row = node("tr");
-      const source = {native:"Mac app", menu:"Mac menu", web:"Web UI", proxy:"Proxy"}[event.source] || "Proxy";
-      const description = node("td");
-      description.append(node("strong", historyEvent(event)));
-      if (event.expires_at && !["access_token_expired", "interrupted"].includes(event.event)) {
-        const kind = event.action === "observation" ? "Access token expiry" : "Sign-in window expiry";
-        description.append(node("small", `${kind} ${stamp(event.expires_at)}`, "model-id"));
-      }
-      if (Math.abs(event.observed_at - event.occurred_at) > 30) {
-        description.append(node("small", `Observed ${stamp(event.observed_at)}`, "model-id"));
-      }
-      row.append(node("td", stamp(event.occurred_at)), node("td", event.label), description, node("td", source));
-      target.append(row);
-    }
-    if (events.length) historyCursor = events.at(-1).id;
-    if (!append && !events.length) {
-      const row = node("tr");
-      const cell = node("td", "No sign-in events recorded yet.");
-      cell.colSpan = 4;
-      row.append(cell);
-      target.append(row);
-    }
-    button.hidden = events.length < 50;
-  } catch (error) { notice(error.message); }
-  finally { if (generation === historyGeneration) button.disabled = false; }
-}
-
-element("history-account").addEventListener("change", () => loadHistory(false));
-element("history-refresh").addEventListener("click", () => loadHistory(false));
-element("history-more").addEventListener("click", () => loadHistory(true));

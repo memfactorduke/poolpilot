@@ -8,6 +8,7 @@ trace as a binary-safe String with credential-bearing transport headers redacted
 
 from datetime import datetime, timezone
 from hashlib import sha256
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ COLUMNS = (
     "trace_id", "started_at", "request_id", "source_file", "method", "path",
     "status", "model", "provider", "account", "requested_tier", "effective_tier",
     "response_tier", "downstream_transport", "upstream_transport", "size_bytes",
-    "trace",
+    "client_ip", "user_agent", "trace",
 )
 
 _CREATE = f"""
@@ -45,6 +46,8 @@ CREATE TABLE IF NOT EXISTS {TRACE_TABLE} (
     downstream_transport LowCardinality(String),
     upstream_transport LowCardinality(String),
     size_bytes UInt64,
+    client_ip String DEFAULT '',
+    user_agent String DEFAULT '',
     trace String
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(started_at)
@@ -63,6 +66,9 @@ _SECRET_WORDS = (b"authorization", b"apikey", b"token", b"secret", b"credential"
 def init_schema(db):
     """Create the trace table using the database selected by the HTTP client."""
     db.query(_CREATE)
+    # Tables created before client attribution gain the columns in place; old rows read as ''.
+    for column in ("client_ip", "user_agent"):
+        db.query(f"ALTER TABLE {TRACE_TABLE} ADD COLUMN IF NOT EXISTS {column} String DEFAULT '' AFTER size_bytes")
 
 
 def _text(value):
@@ -76,6 +82,15 @@ def _fields(section):
         if separator:
             out[key.lower()] = value.strip()
     return out
+
+
+def _client_ip(value):
+    """The first forwarded address: Tailscale Serve records the tailnet device that sent the request."""
+    candidate = _text(value).split(",", 1)[0].strip()
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return ""
 
 
 def _parts(raw):
@@ -209,12 +224,15 @@ def _row(name, raw, modified_ns):
     upstream = _text(info.get(b"upstream transport", b""))
     request_id = name[:-4].rsplit("-", 1)[-1]
     model = provider = account = requested_tier = effective_tier = response_tier = ""
+    client_ip = user_agent = ""
     status = 101 if downstream == "websocket" else 0
 
     for label, section in _parts(raw):
         if label == b"HEADERS":
             headers = _fields(section)
             request_id = _text(headers.get(b"x-request-id", b"")) or request_id
+            client_ip = _client_ip(headers.get(b"x-forwarded-for", b""))
+            user_agent = _text(headers.get(b"user-agent", b""))[:256]
         elif label == b"REQUEST BODY":
             model, requested_tier = _model_tier(_json(section))
         elif label.startswith(b"API REQUEST") or label == b"API WEBSOCKET TIMELINE":
@@ -268,6 +286,8 @@ def _row(name, raw, modified_ns):
         "downstream_transport": downstream,
         "upstream_transport": upstream,
         "size_bytes": len(raw),
+        "client_ip": client_ip,
+        "user_agent": user_agent,
         "trace": _redact(raw),
     }
 

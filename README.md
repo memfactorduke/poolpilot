@@ -18,6 +18,14 @@ Use `--menu-only` to install the menu without changing Codex or Claude Code conf
 
 The menu includes account quotas, Compact/Full views, account actions, Open Web UI, Settings, and Quit. The account pool is the default web page. The web UI controls account sign-in and shared model availability.
 
+## Web dashboard
+
+The **Pool** page opens with a one-line status (hub, each provider's ready accounts, error rate) and banners ranked by impact: a provider with no working account comes first, then accounts that need sign-in, then unavailable accounts. Below that is a routing diagram: every account on the left, the hub in the middle, and the devices and apps that sent requests on the right. Line weight and percentages show each account's share of its own pool's traffic in the last hour or 24 hours. Blue lines carry traffic, grey lines are idle, dashed amber lines are at a quota limit, dotted lines are reserve accounts, and short red stubs are accounts that need sign-in or are failing. A dot on the hub marks the account that took the last request. Pool cards show each pool's remaining quota with the menu's weighting and name the next account to refill. Select an account to inspect its quota windows, token expiry, traffic, sign-in activity, and actions.
+
+**Models** shows one table per provider, with each model's switch and the accounts that offer it. **Sign-ins** adds a timeline per account, from tracking start or the last seven days, above an event list that hides routine token updates by default. **Traces** adds a requests-per-minute strip, live updates, and a payload viewer split into trace sections.
+
+Devices come from the `X-Forwarded-For` address that Tailscale Serve adds, named with `tailscale status --json` on the hub. Apps come from the request's `User-Agent`. Both are recorded at ingestion, so traces captured before this version appear as earlier requests. Set `device_names` in the dashboard configuration to rename a tailnet address, or `local` for requests made on the hub itself. Set `tailscale_cli` if the Tailscale binary is not on `PATH` or in `/Applications/Tailscale.app`. `/api/routing?window=1h|24h` serves the diagram's aggregates.
+
 ## Reauthenticate an account
 
 Click an account in the menu and choose **Reauthenticate…**. PoolPilot opens provider sign-in on this Mac and receives the localhost callback. The private dashboard relays it into the targeted OAuth session on the hub. The hub validates the original account and workspace and preserves the credential ID and operator settings.
@@ -44,11 +52,50 @@ Codex desktop requires an existing ChatGPT login to show its native Fast and Ult
 
 ## Hub deployment and upstream
 
-`proxy/upstream.json` pins the exact upstream commit and archive checksum. `proxy/build.sh` downloads it, verifies the archive, applies our three patches, and builds the proxy with Go 1.26 or newer. `scheduler/build.sh` builds the separate macOS tier scheduler plugin. The scheduler selects only the entitlement-verified credential for Ultrafast and rejects incompatible pinned turns.
+`proxy/upstream.json` pins the exact upstream commit and archive checksum. `proxy/build.sh` downloads it, verifies the archive, applies our three patches, and builds the proxy with Go 1.26 or newer. `scheduler/build.sh` builds the separate macOS tier scheduler plugin. The scheduler sends Ultrafast only to the entitlement-verified credential. When that credential can't take a request, it runs the request as Fast on another account by default; see [Speed fallback](#speed-fallback).
 
 The dashboard runs `python3 dashboard.py /absolute/private/path/dashboard.json` on loopback. Start from `config.example.json`, fill in private file paths and authorized Tailscale users, and keep the real configuration outside this checkout. Publish only the private dashboard and inference ports through Tailscale Serve. ClickHouse and the management API stay local. Dashboard-only updates can replace application files and restart the dashboard. This version also requires the rebuilt proxy for new Claude account sign-in outcome reporting. Restart inference after replacing that binary.
 
 The dashboard account metadata accepts `label`, `plan`, and `weight` per canonical credential filename. The native menu reads those values from the hub, so every client uses the same account roster and quota weights. Unknown capacity remains uncounted until configured.
+
+## Speed fallback
+
+When FD_MF (the Ultrafast credential) is in a cooldown or unavailable, an Ultrafast request runs as Fast on another Codex account instead of failing. The scheduler plugin rewrites that request's `service_tier` to `priority`, or removes it if a restricted `fast_auth_ids` list doesn't include the chosen account. Ultrafast WebSocket turns pinned to an ordinary account are downgraded the same way.
+
+Fallbacks aren't silent. Each one is tagged in Traces, raised as a Pool issue, and published on the event feed. To make Ultrafast fail instead, set the Models page control "If FD_MF can't take it" to **Reject**. That writes `"ultrafast_fallback": false` to the plugin's policy file, and the plugin reads the file on every request. The dashboard needs `tier_policy_file` set to the policy path from the plugin configuration, and write access to that file. A missing or incomplete policy still rejects every Ultrafast request.
+
+## Event feed
+
+`GET /api/events?since=<unix seconds>&limit=<1-500>` returns:
+- `open_issues`: what is wrong right now, worst first.
+- `events`: request errors, speed fallbacks and sign-in changes recorded after `since`, newest first.
+
+Every item has a `message` sentence written to be relayed as is, for example: "Ultrafast request for gpt-6.1-sol ran as Fast on IB-AI because FD_MF couldn't take it. It still succeeded (Codex CLI on Mem’s Mac Studio)." Each event also has:
+- `kind`: `request_error`, `speed_fallback`, `sign_in_required`, `sign_in_restored` or `failed`
+- `severity`
+- a stable `id`
+- a dashboard `url` for traces
+
+To poll, pass the returned `cursor` back as `since` and skip ids you've already seen. Trace events are keyed by ingestion time, so a long request that finishes late is still delivered. The feed covers at most the last seven days.
+
+The feed accepts the same Tailscale identity as the dashboard, or `Authorization: Bearer <key>` when `events_key_file` points to a private key file. Use the bearer form for a bot or MCP server running on a tagged device. The key grants only this read-only endpoint.
+
+## Alerts for bots
+
+The hub turns the event feed into alerts once a minute. Each one is told once when it starts, then once a day until someone acknowledges it:
+- **Errors:** identical errors (same provider, account, model and status) collapse into one alert with a count.
+- **Fallbacks:** Ultrafast-to-Fast fallbacks share a single alert.
+- **Standing issues:** sign-in required, account unavailable and outages alert only after they've lasted 10 minutes, or 2 minutes for outages. An issue that clears before anyone is told is dropped. One that clears after it was told, but before it was acknowledged, gets one "resolved" notice.
+- **After acknowledgement:** a problem that happens again is reported again, at most once a day.
+
+Endpoints:
+- `POST /api/alerts/claim` returns what is due now and marks it told.
+- `POST /api/alerts/ack` takes `{"ids": [...]}` or `{"all": true}`.
+- `GET /api/alerts` lists unacknowledged alerts without side effects.
+
+These endpoints accept the dashboard's Tailscale identity or the `events_key_file` bearer key.
+
+`poolpilot_mcp.py` exposes these endpoints as a standard-library stdio MCP server with four tools: `poolpilot_check_alerts`, `poolpilot_acknowledge`, `poolpilot_list_alerts` and `poolpilot_status`. Configure it with `POOLPILOT_URL`, plus `POOLPILOT_KEY_FILE` when not relying on the Tailscale identity. The bot should call `poolpilot_check_alerts` every few minutes and relay exactly what it returns.
 
 ## Routing
 
@@ -63,9 +110,9 @@ node test_browser_reauth.cjs web/app.js
 python3 scheduler/test_scheduler.py
 ```
 
-Tests exercise model persistence, concurrent edits, disabled-model discovery, account creation, targeted sessions, owner isolation, callback validation, retries, expiry, adoption, and the real local HTTP callback receiver. Live provider consent still requires signing in to the intended account.
+Tests exercise model persistence, concurrent edits, disabled-model discovery, account creation, targeted sessions, owner isolation, callback validation, retries, expiry, adoption, routing and client attribution, speed fallback and its toggle, the event feed, alert deduplication and reminders, the MCP server, and the real local HTTP callback receiver. Live provider consent still requires signing in to the intended account.
 
-Full traces up to 32 MiB are ingested into ClickHouse. Oversized traces are reported as deferred and stay unacknowledged in the existing disk spool, subject to its retention policy. The November 4 paired FD_MF throughput check measured faster generation for requested Ultrafast on Sol and Astra even while both response tiers reported `default`. Catalog exposure uses the hub configuration’s `ultrafast_models` and the entitlement-verified account’s `ultrafast` flag. Sol and Astra are speed tiers of their existing model entries.
+Full traces up to 32 MiB are ingested into ClickHouse. Oversized traces are reported as deferred and stay unacknowledged in the existing disk spool, subject to its retention policy. The November 4 paired FD_MF throughput check measured faster generation for requested Ultrafast on Sol and Astra even while both response tiers reported `default`. Catalog exposure uses the hub configuration’s `ultrafast_models` and the entitlement-verified account’s `ultrafast` flag. The tier stays listed through cooldowns so the picker doesn't flicker, and is withdrawn while that account needs sign-in. Sol and Astra are speed tiers of their existing model entries.
 
 ## Third-party code
 
