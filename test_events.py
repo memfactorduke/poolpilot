@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from threading import Lock
 
-from dashboard import Dashboard, is_fallback
+from dashboard import FALLBACK_SQL, NOISE_SQL, Dashboard, is_fallback
 
 
 class FakeDB:
@@ -121,6 +121,21 @@ class EventsTest(unittest.TestCase):
         self.assertGreater(params["since"], (time.time() - 7 * 86400 - 5) * 1000)
         self.assertEqual(params["limit"], 500)
         self.assertEqual(feed["events"], [])
+
+    def test_hang_ups_and_path_probes_are_not_alerts(self):
+        import sqlite3
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE t (name, status, model, provider, account, requested_tier, effective_tier)")
+        db.executemany("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?, ?)", [
+            ("probe", 404, "", "", "", "", ""), ("hang-up", 499, "claude-opus-5-5", "claude", "fb.json", "", ""),
+            ("model 404", 404, "gpt-6.1-sol", "codex", "ib.json", "", ""), ("rate limit", 429, "gpt-6.1-sol", "codex", "ib.json", "", ""),
+            ("fallback", 200, "gpt-6.1-sol", "codex", "ib.json", "ultrafast", "priority"), ("fine", 200, "x", "codex", "ib.json", "", "")])
+        reported = [row[0] for row in db.execute(
+            f"SELECT name FROM t WHERE ((status >= 400 AND NOT ({NOISE_SQL})) OR ({FALLBACK_SQL})) ORDER BY rowid")]
+        self.assertEqual(reported, ["model 404", "rate limit", "fallback"])
+        app = dashboard()
+        app.events(0, 10)
+        self.assertIn(f"(status >= 400 AND NOT ({NOISE_SQL}))", app.db.calls[0][0])
 
     def test_failed_fallback_is_reported_as_an_error_that_mentions_the_fallback(self):
         feed = dashboard([trace("c" * 64, status=500)], [account("IB-AI")]).events(0)

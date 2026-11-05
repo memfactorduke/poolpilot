@@ -67,7 +67,11 @@ def init_schema(db):
     """Create the trace table using the database selected by the HTTP client."""
     db.query(_CREATE)
     # Tables created before client attribution gain the columns in place; old rows read as ''.
+    columns = {line.split(b"\t", 1)[0].decode() for line in
+               (db.query(f"DESCRIBE TABLE {TRACE_TABLE} FORMAT TabSeparated") or b"").splitlines()}
     for column in ("client_ip", "user_agent"):
+        if column in columns:
+            continue
         db.query(f"ALTER TABLE {TRACE_TABLE} ADD COLUMN IF NOT EXISTS {column} String DEFAULT '' AFTER size_bytes")
 
 
@@ -368,6 +372,9 @@ def ingest_logs(db, logs_dir, state_dir):
                     continue
                 row = _row(path.name, raw, meta.st_mtime_ns)
                 if row is None:
+                    # Other logs in the directory are remembered so they are not reread every pass.
+                    connection.execute(
+                        "INSERT OR REPLACE INTO acknowledged VALUES (?, ?, ?, ?, ?, ?)", (key, *identity, ""))
                     continue
                 payload = b"\t".join(_tsv(row[column]) for column in COLUMNS) + b"\n"
                 db.query(_INSERT, data=payload)

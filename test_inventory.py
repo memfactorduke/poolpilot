@@ -1,0 +1,140 @@
+import json
+from threading import Lock
+import unittest
+
+from dashboard import Dashboard, claude_plan
+
+
+class Stop(BaseException):
+    pass
+
+
+class OnePass:
+    def wait(self, _):
+        raise Stop
+
+    def clear(self):
+        pass
+
+
+class FakeProxy:
+    def __init__(self, files, profiles):
+        self.files = files
+        self.profiles = profiles
+        self.profile_calls = []
+        self.quota_calls = []
+
+    def manage(self, path, method='GET', body=None, timeout=None):
+        if path == '/credentials':
+            return {'files': self.files}
+        if path.startswith('/credentials/models?'):
+            return {'models': []}
+        raise AssertionError(path)
+
+    def inventory(self, provider):
+        return []
+
+    def native_catalog(self, auth_index, account_id):
+        return {}
+
+    def claude_profile(self, auth_index):
+        self.profile_calls.append(auth_index)
+        profile = self.profiles[auth_index]
+        if isinstance(profile, Exception):
+            raise profile
+        return profile
+
+    def quota(self, provider, auth_index, account_id):
+        self.quota_calls.append(auth_index)
+        return {'Session': {'used': 100.0, 'reset': '2026-11-04T22:20:00+00:00'}}
+
+
+class Policy:
+    def initialize(self):
+        pass
+
+
+class History:
+    def observe(self, rows):
+        pass
+
+
+def collect_once(files, profiles=None, labels=None):
+    app = Dashboard.__new__(Dashboard)
+    app.proxy = FakeProxy(files, profiles or {})
+    app.policy = Policy()
+    app.labels = labels or {}
+    app.config = {}
+    app.lock = Lock()
+    app.snapshot = {'accounts': [], 'models': {}, 'proxy_ok': False, 'updated_at': None}
+    app.auth_history = History()
+    app.inventory_changed = OnePass()
+    app.ultrafast_auth_ids = None
+    app.speed_lock = Lock()
+    try:
+        app.collect()
+    except Stop:
+        pass
+    return app, {row['label']: row for row in app.snapshot['accounts']}
+
+
+def claude_file(name, index, **fields):
+    return {'name': name, 'id': name, 'provider': 'claude', 'auth_index': index, 'status': 'active', **fields}
+
+
+class InventoryTest(unittest.TestCase):
+    def test_rate_limited_account_is_cooling_not_signed_out(self):
+        app, rows = collect_once(
+            [claude_file('limited.json', 'a', status='error', unavailable=True, requires_sign_in=False,
+                         next_retry_after='2026-11-04T22:20:00Z'),
+             claude_file('expired.json', 'b', status='error', unavailable=True, requires_sign_in=True)],
+            {'a': {'organization_type': 'claude_pro'}, 'b': {'organization_type': 'claude_pro'}},
+            {'limited.json': {'label': 'Limited'}, 'expired.json': {'label': 'Expired'}})
+        limited, expired = rows['Limited'], rows['Expired']
+        self.assertEqual((limited['available'], limited['status'], limited['requires_sign_in']),
+                         (False, 'Cooling down', False))
+        self.assertEqual(limited['cooldown_until'], '2026-11-04T22:20:00Z')
+        self.assertEqual(limited['quota']['Session']['used'], 100.0)
+        self.assertEqual((expired['status'], expired['cooldown_until']), ('Sign-in required', None))
+        # A signed-out account is not probed: the proxy cannot use its token.
+        self.assertEqual(app.proxy.quota_calls, ['a'])
+        self.assertEqual(app.proxy.profile_calls, ['a'])
+
+    def test_claude_plan_sets_account_weight(self):
+        _, rows = collect_once(
+            [claude_file('max.json', 'a'), claude_file('five.json', 'b'), claude_file('pro.json', 'c'),
+             claude_file('down.json', 'd')],
+            {'a': {'organization_type': 'claude_max', 'rate_limit_tier': 'default_claude_max_20x'},
+             'b': {'organization_type': 'claude_max', 'rate_limit_tier': 'default_claude_max_5x'},
+             'c': {'organization_type': 'claude_pro'}, 'd': ValueError('profile unavailable')},
+            {'max.json': {'label': 'Max'}, 'five.json': {'label': 'Five'}, 'pro.json': {'label': 'Pro'},
+             'down.json': {'label': 'Down'}})
+        self.assertEqual({label: (row['plan'], row['weight'], row['capacity_known']) for label, row in rows.items()}, {
+            'Max': ('ultra', 10, True), 'Five': ('max', 5, True), 'Pro': ('pro', 1, True),
+            'Down': ('', None, False)})
+
+    def test_codex_plan_sets_account_weight(self):
+        # After OpenAI's 2026-10-29 change: Pro $100 10x, Pro $200 20x, Pro $500 50x Plus.
+        plans = {'plus': 'plus', 'pro100': 'prolite', 'pro200': 'pro', 'pro500': 'promax',
+                 'premium': 'self_serve_business_prolite'}
+        _, rows = collect_once([{'name': name, 'id': name, 'provider': 'codex', 'status': 'active',
+                                 'id_token': {'chatgpt_plan_type': plan}} for name, plan in plans.items()],
+                               labels={name: {'label': name} for name in plans})
+        self.assertEqual({label: row['weight'] for label, row in rows.items()},
+                         {'plus': 1, 'pro100': 10, 'pro200': 20, 'pro500': 50, 'premium': 10})
+
+    def test_operator_plan_and_weight_win(self):
+        _, rows = collect_once([claude_file('max.json', 'a')],
+                               {'a': {'organization_type': 'claude_max', 'rate_limit_tier': 'default_claude_max_20x'}},
+                               {'max.json': {'label': 'Max', 'plan': 'team', 'weight': 3}})
+        self.assertEqual((rows['Max']['plan'], rows['Max']['weight']), ('team', 3))
+
+    def test_claude_plan_names(self):
+        # An unknown Max tier stays unsized rather than guessing between Max and Ultra.
+        self.assertEqual(claude_plan({'organization_type': 'claude_max', 'rate_limit_tier': 'other'}), '')
+        self.assertEqual(claude_plan({'organization_type': 'claude_team'}), 'team')
+        self.assertEqual(claude_plan({}), '')
+
+
+if __name__ == '__main__':
+    unittest.main()

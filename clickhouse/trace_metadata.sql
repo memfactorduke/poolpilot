@@ -1,0 +1,42 @@
+-- Narrow copy of every trace without its bodies. The dashboard's lists, charts and event feed read this table,
+-- so they never open the multi-gigabyte `traces` parts and stay inside ClickHouse's memory cap.
+-- Run once as a ClickHouse admin (the dashboard's user can't create views), then backfill existing rows:
+--   INSERT INTO poolpilot.trace_metadata SELECT <same columns> FROM poolpilot.traces
+-- in batches of partitions or parts if the server has little memory.
+
+CREATE TABLE IF NOT EXISTS poolpilot.trace_metadata
+(
+    `trace_id` String,
+    `started_at` DateTime64(3, 'UTC'),
+    `ingested_at` DateTime64(3, 'UTC'),
+    `request_id` String,
+    `source_file` String,
+    `method` LowCardinality(String),
+    `path` String,
+    `status` UInt16,
+    `model` String,
+    `provider` LowCardinality(String),
+    `account` String,
+    `requested_tier` LowCardinality(String),
+    `effective_tier` LowCardinality(String),
+    `response_tier` LowCardinality(String),
+    `downstream_transport` LowCardinality(String),
+    `upstream_transport` LowCardinality(String),
+    `size_bytes` UInt64,
+    `client_ip` String,
+    `user_agent` String
+)
+ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(started_at)
+ORDER BY (started_at, trace_id);
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS poolpilot.trace_metadata_mv TO poolpilot.trace_metadata AS
+SELECT trace_id, started_at, ingested_at, request_id, source_file, method, path, status, model, provider, account,
+       requested_tier, effective_tier, response_tier, downstream_transport, upstream_transport, size_bytes,
+       client_ip, user_agent
+FROM poolpilot.traces;
+
+-- Large trace bodies make merges expensive. Merge few parts at a time in small blocks, and leave parts that would
+-- grow past 2 GiB alone, so background merges fit inside a small server's memory cap.
+ALTER TABLE poolpilot.traces MODIFY SETTING
+    max_parts_to_merge_at_once = 4, merge_max_block_size = 128, max_bytes_to_merge_at_max_space_in_pool = 2147483648;

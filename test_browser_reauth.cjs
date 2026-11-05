@@ -92,7 +92,42 @@ async function close() {
   assert.equal(vm.runInContext("signInSession", context), null);
   assert.equal(element("signin").dataset.stage, "error");
   assert.equal(element("signin-retry").hidden, false);
-  console.log("Browser sign-in passed cancellation, retries, stale polls, native progress, completion, and lost-session recovery");
+
+  // A busy helper port or a helper that never opens reveals the browser path in the same session.
+  const helper = context.openSignIn({id:"account",label:"Work"});
+  await settle();
+  requests.shift()(session("helper"));
+  await helper;
+  element("signin-manual").hidden = true;
+  element("signin-native").handlers.click();
+  const busy = context.pollSignIn();
+  requests.shift()({status:"wait", native_error:"port_busy", expires_in:120});
+  await busy;
+  assert.equal(element("signin-manual").hidden, false);
+  assert.match(element("signin-state").textContent, /port is in use/);
+  element("signin-manual").hidden = true;
+  element("signin-native").handlers.click();
+  vm.runInContext("signInSession.nativeOpenedAt = Date.now() - 7000", context);
+  const silent = context.pollSignIn();
+  requests.shift()({status:"wait", expires_in:110});
+  await silent;
+  assert.equal(element("signin-manual").hidden, false);
+  assert.match(element("signin-state").textContent, /did not open/);
+
+  // A duplicate add and a wrong-account reauth explain what happened.
+  const duplicate = context.pollSignIn();
+  requests.shift()({status:"ok", duplicate:true, label:"Work"});
+  await duplicate;
+  assert.match(element("signin-state").textContent, /already in the pool as Work/);
+  const wrong = context.openSignIn({id:"account",label:"Work"});
+  await settle();
+  requests.shift()(session("wrong"));
+  await wrong;
+  const rejected = context.pollSignIn();
+  requests.shift()({status:"error", reason:"wrong_account"});
+  await rejected;
+  assert.match(element("signin-state").textContent, /different account or workspace/);
+  console.log("Browser sign-in passed cancellation, retries, stale polls, native progress, completion, lost-session recovery, helper fallback, and outcome reasons");
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

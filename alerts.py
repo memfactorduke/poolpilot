@@ -8,7 +8,9 @@ errors is one alert with a count. `claim()` returns what is due and marks it tol
 - recurred: acknowledged, then it happened again; told at most once a day.
 - resolved: an open issue cleared before anyone acknowledged it; told once, then closed.
 """
+from contextlib import contextmanager
 import hashlib
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -49,6 +51,8 @@ class Alerts:
 
     def __init__(self, state):
         self.path = Path(state) / "alerts.sqlite3"
+        os.close(os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600))
+        self.path.chmod(0o600)
         with self.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS alerts (
@@ -59,10 +63,19 @@ class Alerts:
                 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             """)
 
+    @contextmanager
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        return db
+        db = None
+        try:
+            db = sqlite3.connect(self.path, timeout=10)
+            db.row_factory = sqlite3.Row
+            with db:
+                yield db
+        except sqlite3.Error as error:
+            raise OSError("Alert storage is temporarily unavailable.") from error
+        finally:
+            if db is not None:
+                db.close()
 
     def cursor(self):
         with self.connect() as db:
@@ -139,6 +152,7 @@ class Alerts:
         now = time.time() if now is None else now
         due = []
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             for row in db.execute("SELECT * FROM alerts WHERE closed = 0 ORDER BY severity = 'error' DESC, last_seen DESC").fetchall():
                 reason = self._reason(row, now)
                 if reason is None:

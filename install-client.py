@@ -49,6 +49,10 @@ def main():
         candidate = staging / 'PoolPilot.app'
         subprocess.run([str(ROOT / 'menu/build.sh'), str(candidate), hub], check=True,
                        env={**os.environ, 'POOLPILOT_PYTHON': sys.executable})
+        # Configure clients before stopping the running menu, so a config error leaves it running.
+        if not args.menu_only:
+            subprocess.run([sys.executable, str(ROOT / 'install-clients.py'), str(args.key_file.resolve()),
+                            '--defaults', '--catalog', hub + '/codex/models', '--inference', inference], check=True)
         subprocess.run(['launchctl', 'bootout', f'gui/{os.getuid()}/local.poolpilot.menu'], capture_output=True)
         subprocess.run(['pkill', '-TERM', '-f', str(destination / 'Contents/MacOS/PoolPilot')], capture_output=True)
         deadline = time.monotonic() + 5
@@ -65,15 +69,26 @@ def main():
             if previous.exists():
                 previous.rename(destination)
             raise
-        if not args.menu_only:
-            subprocess.run([sys.executable, str(ROOT / 'install-clients.py'), str(args.key_file.resolve()),
-                            '--defaults', '--catalog', hub + '/codex/models', '--inference', inference], check=True)
         agents = home / 'Library/LaunchAgents'
         agents.mkdir(parents=True, exist_ok=True)
         agent = agents / 'local.poolpilot.menu.plist'
         agent.write_bytes(plistlib.dumps({'Label': 'local.poolpilot.menu',
             'ProgramArguments': ['/usr/bin/open', str(destination)], 'RunAtLoad': True}))
         subprocess.run(['launchctl', 'bootstrap', f'gui/{os.getuid()}', str(agent)], check=True)
+        # Launch Services can refuse the first open of a freshly replaced bundle; retry once.
+        executable = str(destination / 'Contents/MacOS/PoolPilot')
+        for attempt in range(2):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if subprocess.run(['pgrep', '-f', executable], capture_output=True).returncode == 0:
+                    break
+                time.sleep(0.25)
+            else:
+                if attempt == 0:
+                    subprocess.run(['/usr/bin/open', str(destination)], capture_output=True)
+                    continue
+                raise RuntimeError(f'PoolPilot was installed but did not start. Open {destination} to start it.')
+            break
         print('PoolPilot installed and configured to start at login.')
     finally:
         shutil.rmtree(staging)

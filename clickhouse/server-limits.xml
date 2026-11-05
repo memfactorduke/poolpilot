@@ -1,0 +1,22 @@
+<clickhouse>
+  <max_server_memory_usage>805306368</max_server_memory_usage>
+  <mark_cache_size>67108864</mark_cache_size>
+  <uncompressed_cache_size>33554432</uncompressed_cache_size>
+  <!-- A 768 MiB server cannot afford ClickHouse's own diagnostics tables: their merges ran out of memory
+       and starved trace ingestion. crash_log stays for troubleshooting; errors still reach clickhouse-server.err.log. -->
+  <asynchronous_insert_log remove="1"/>
+  <asynchronous_metric_log remove="1"/>
+  <background_schedule_pool_log remove="1"/>
+  <blob_storage_log remove="1"/>
+  <error_log remove="1"/>
+  <metric_log remove="1"/>
+  <opentelemetry_span_log remove="1"/>
+  <part_log remove="1"/>
+  <processors_profile_log remove="1"/>
+  <query_metric_log remove="1"/>
+  <query_thread_log remove="1"/>
+  <query_views_log remove="1"/>
+  <text_log remove="1"/>
+  <trace_log remove="1"/>
+  <query_log remove="1"/>
+</clickhouse>

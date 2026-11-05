@@ -65,18 +65,36 @@ def seat_record(row):
     week = quota_window(row, 'Weekly', 10080)
     short = quota_window(row, 'Session', 300)
     exhausted = any((window['used'] or 0) >= 100 for window in (week, short))
+    # Only a lost sign-in needs a re-login. An unavailable account that is still signed in is
+    # rate-limited or backing off, and comes back on its own.
+    signed_out = row.get('requires_sign_in') is True or row.get('status') == 'Sign-in required'
     state = ('disabled' if not row.get('enabled', True) else
-             'blocked' if not row.get('available') else
+             'blocked' if signed_out else
+             'cooldown' if not row.get('available') else
              'exhausted' if exhausted else 'ready')
+    until = next((w['reset_at'] for w in (short, week) if (w['used'] or 0) >= 100), None)
+    if state == 'cooldown':
+        until = reset_time(row.get('cooldown_until')) or until
     plan, weight = row.get('plan', ''), row.get('weight')
     return {'name': row['id'], 'label': row['label'], 'provider': row['provider'],
             'state': state, 'detail': row.get('status', '') if state == 'blocked' else '',
             'priority': row.get('priority', 0), 'reserve': row.get('reserve', False),
             'plan': plan, 'weight': weight, 'capacity_known': row.get('capacity_known', False),
             'week': week, 'short': short,
-            'until': next((w['reset_at'] for w in (short, week) if (w['used'] or 0) >= 100), None),
+            'until': until,
             'scoped': [{'name': key, 'used': value.get('used'), 'reset_at': reset_time(value.get('reset'))}
                        for key, value in row.get('quota', {}).items() if key not in ('Session', 'Weekly')]}
+
+
+def estimate_capacity(seats):
+    """Give accounts of unknown size a typical weight so the pool percentage always shows."""
+    known = sorted(seat['weight'] for seat in seats
+                   if seat['capacity_known'] and isinstance(seat['weight'], (int, float)) and seat['weight'] > 0)
+    typical = known[len(known) // 2] if known else 1
+    for seat in seats:
+        if not seat['capacity_known'] or not isinstance(seat['weight'], (int, float)) or seat['weight'] <= 0:
+            seat.update(capacity_known=True, weight=typical, capacity_estimated=True)
+    return seats
 
 
 class Hub:
@@ -93,11 +111,8 @@ class Hub:
             if not isinstance(snapshot.get('accounts'), list) or not isinstance(snapshot.get('updated_at'), (int, float)):
                 raise ValueError('Invalid hub status')
             for provider in ('codex', 'claude'):
-                seats = [seat_record(row) for row in snapshot['accounts'] if row['provider'] == provider]
-                if provider == 'claude' and len(seats) == 1:
-                    # A single account's percentage needs no cross-plan capacity comparison.
-                    seats[0]['capacity_known'] = True
-                    seats[0]['weight'] = 1
+                seats = estimate_capacity([seat_record(row) for row in snapshot['accounts']
+                                           if row['provider'] == provider])
                 seats.sort(key=lambda seat: -seat['priority'])
                 regular = [seat for seat in seats if not seat['reserve']]
                 ready = lambda seat: seat['state'] == 'ready'
@@ -166,6 +181,9 @@ class ClaudeUI(claude.PoolUI):
 
     @staticmethod
     def parse_seat(data, seat, now=None):
+        if data.get('capacity_estimated'):
+            # The weight is only a stand-in for the headline, so the badge does not claim a size.
+            seat.plan = mb.plan_badge(data.get('plan', ''), None, claude.PLAN_NAMES)
         seat.scoped = [mb.Scoped(item['name'], item['used'], mb.parse_time(item['reset_at']))
                        for item in data.get('scoped', [])]
 
@@ -200,6 +218,33 @@ def pool_line(model):
 
 
 mb.pool_line = pool_line
+
+
+def seat_right_text(seat, now):
+    """Both resets on one line: '5h resets in 2h 31m · week in 1d 8h', or 'Back in 41m · week resets in 5d 9h'."""
+    def upcoming(window):
+        return window.reset_at if window is not None and window.reset_at and window.reset_at > now else None
+
+    def span(at):
+        return mb.fmt_span((at - now).total_seconds())
+
+    week, short = upcoming(seat.week), upcoming(seat.short)
+    hours = f'{int(seat.short.minutes or 300) // 60}h' if seat.short is not None else '5h'
+    if seat.state in mb.OUT_STATES + ('parked',):
+        back = seat.until if seat.until and seat.until > now else week
+        if back is None:
+            return 'Back soon'
+        # The weekly reset is worth showing only when the account returns before it.
+        later = f' · week resets in {span(week)}' if week and (week - back).total_seconds() > 60 else ''
+        return f'Back in {span(back)}{later}'
+    if short and week:
+        return f'{hours} resets in {span(short)} · week in {span(week)}'
+    if short:
+        return f'{hours} resets in {span(short)}'
+    return f'Resets in {span(week)}' if week else ''
+
+
+mb.seat_right_text = seat_right_text
 
 
 class PoolLayout(mb.PopoverLayout):

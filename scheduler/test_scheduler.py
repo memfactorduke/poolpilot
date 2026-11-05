@@ -114,6 +114,18 @@ class RoutingTest(unittest.TestCase):
         self.assertTrue(self.intercept("ultrafast", "reserve-special", to_format="claude")["Terminate"])
         self.assertTrue(self.intercept(None, "ordinary", initial_tier="ultrafast")["Terminate"])
 
+    def test_detected_ultrafast_list_prefers_priority_then_list_order(self):
+        self.policy.write_text(json.dumps({"ultrafast_auth_ids": ["second", "first"], "ultrafast_auth_id": "second", "ultrafast_fallback": False}))
+        candidates = [("ordinary", "codex", 0), ("first", "codex", -100), ("second", "codex", -100)]
+        self.assertEqual(self.select("ultrafast", candidates)["auth_id"], "second")
+        self.assertEqual(self.select("ultrafast", candidates[:2])["auth_id"], "first")
+        self.assertEqual(self.select("ultrafast", [("first", "codex", 5), ("second", "codex", 0)])["auth_id"], "first")
+        self.assertTrue(self.select("ultrafast", candidates[:1])["reject"])
+        self.assertEqual(self.intercept("ultrafast", "first"), {})
+        self.assertEqual(self.intercept("ultrafast", "ordinary")["StatusCode"], 409)
+        self.policy.write_text('{"ultrafast_auth_ids": []}')
+        self.assertTrue(self.select("ultrafast", candidates)["reject"])
+
     def test_ultrafast_falls_back_to_fast_when_the_entitled_credential_is_missing(self):
         candidates = [("ordinary", "codex", 0), ("reserve-special", "codex", -100)]
         self.assertEqual(self.select("ultrafast", candidates)["auth_id"], "reserve-special")

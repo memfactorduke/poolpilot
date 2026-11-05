@@ -6,6 +6,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -29,6 +30,9 @@ MANAGEMENT = "/v8/management"
 RESERVE_PRIORITY = -100
 # An Ultrafast request that an account served at another speed: the plugin's graceful fallback.
 FALLBACK_SQL = "requested_tier = 'ultrafast' AND effective_tier != 'ultrafast' AND account != ''"
+# Errors that aren't worth an alert: the client hung up (499), or something probed a path that isn't an API
+# (404 with no model or provider, such as a local app polling /api/hello). They still show in Traces.
+NOISE_SQL = "status = 499 OR (status = 404 AND model = '' AND provider = '')"
 TIER_NAMES = {"priority": "Fast", "fast": "Fast", "ultrafast": "Ultrafast", "flex": "Flex"}
 EVENT_WINDOW = 7 * 86400
 
@@ -37,8 +41,56 @@ def tier_name(tier):
     return TIER_NAMES.get(tier, "Standard")
 
 
+def policy_has_ultrafast(policy):
+    """Whether a scheduler policy names any Ultrafast credential, in either the list or the legacy key."""
+    ids = policy.get("ultrafast_auth_ids")
+    listed = isinstance(ids, list) and any(isinstance(item, str) and item.strip() for item in ids)
+    return listed or bool(str(policy.get("ultrafast_auth_id") or "").strip())
+
+
 def is_fallback(row):
     return row.get("requested_tier") == "ultrafast" and row.get("effective_tier") != "ultrafast" and bool(row.get("account"))
+
+
+CODEX_CLIENT_VERSION = "0.166.0"
+# ChatGPT plans whose subscription includes Ultrafast, matching the Codex app's own plan picker.
+ULTRAFAST_PLANS = {"promax"}
+ULTRAFAST_TIER = {"id": "ultrafast", "name": "Ultrafast",
+                  "description": "The fastest available responses for latency-sensitive work"}
+NATIVE_CATALOG_SECONDS = 1800
+CLAUDE_PLAN_SECONDS = 6 * 3600
+# Weekly allowance relative to the smallest plan, which the menu's weekly pool percentage weighs.
+# Codex (OpenAI publishes no multiples): Plus and standard Business 1x. On 2026-10-29 OpenAI doubled
+# Pro $100 (5x to 10x), Pro $500 (25x to 50x) and premium Business (5x to 10x), and cancelled the
+# planned Pro $200 cut from 20x to 10x, so Pro $200 stays 20x.
+PLAN_WEIGHTS = {'plus': 1, 'team': 1, 'business': 1, 'prolite': 10, 'self_serve_business_prolite': 10,
+                'pro': 20, 'promax': 50}
+# Claude (claude.com/pricing since 2026-10-30): Pro 1x, Max 5x, Ultra 10x a week. Ultra's old
+# "Max 20x" name described its five-hour window, which verified Ultra accounts no longer have.
+CLAUDE_WEIGHTS = {'pro': 1, 'max': 5, 'ultra': 10}
+CAPABILITY_ORDER = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
+
+
+def ultrafast_entitlement(seat, plan, native_tiers, account_models, configured_models):
+    """Return the models an account may serve at Ultrafast and the evidence used.
+
+    Evidence, strongest first: an explicit operator setting in the account metadata, the
+    account's own upstream Codex catalog advertising an `ultrafast` service tier, then a plan
+    that includes Ultrafast. Plan evidence applies to the hub's configured Ultrafast models.
+    """
+    native = sorted(slug for slug, tiers in native_tiers.items()
+                    if any(tier.get('id') == 'ultrafast' for tier in tiers))
+    planned = sorted(set(configured_models) & set(account_models))
+    override = seat.get('ultrafast')
+    if override is False:
+        return [], 'operator'
+    if override is True:
+        return native or planned, 'operator'
+    if native:
+        return native, 'catalog'
+    if plan in ULTRAFAST_PLANS and planned:
+        return planned, 'plan'
+    return [], None
 
 
 def http(url, headers=None, method="GET", data=None, timeout=12):
@@ -51,6 +103,8 @@ class ClickHouse:
     def __init__(self, config):
         self.url = config["url"].rstrip("/") + "/"
         self.database = config.get("database", "poolpilot")
+        self.lock = Lock()
+
         self.headers = {
             "X-ClickHouse-User": config["user"],
             "X-ClickHouse-Key": Path(config["password_file"]).read_text().strip(),
@@ -60,11 +114,24 @@ class ClickHouse:
     def query(self, sql, params=None, data=None):
         query = {"database": self.database, "query": sql}
         query.update({f"param_{key}": value for key, value in (params or {}).items()})
-        return http(self.url + "?" + urlencode(query), self.headers, "POST", data or b"", timeout=35)
+        with self.lock:
+            return http(self.url + "?" + urlencode(query), self.headers, "POST", data or b"", timeout=35)
+
 
     def rows(self, sql, params=None):
-        raw = self.query(sql + " FORMAT JSONEachRow", params)
-        return [json.loads(line) for line in raw.splitlines() if line]
+        # ClickHouse can briefly cancel a read at its server-wide cap while another
+        # task releases memory. Retry only that error, without holding the query lock.
+        for delay in (0.2, 0.5, 1, 2, None):
+            try:
+                raw = self.query(sql + " FORMAT JSONEachRow", params)
+                return [json.loads(line) for line in raw.splitlines() if line]
+            except HTTPError as error:
+                if delay is None or error.code != 500:
+                    raise
+                with error:
+                    if b"MEMORY_LIMIT_EXCEEDED" not in error.read(8192):
+                        raise
+                time.sleep(delay)
 
 
 class Proxy:
@@ -73,7 +140,7 @@ class Proxy:
         self.client_key = Path(config["client_key_file"]).read_text().strip()
         self.admin_key = Path(config["management_key_file"]).read_text().strip()
 
-    def get_models(self, provider, client_version="0.166.0"):
+    def get_models(self, provider, client_version=CODEX_CLIENT_VERSION):
         headers = {"Authorization": f"Bearer {self.client_key}"}
         path = "/v1/models"
         if provider == "codex":
@@ -114,6 +181,36 @@ class Proxy:
             if error.code == 412:
                 raise ReauthError(409, 'Proxy configuration changed. Refresh and try again.') from error
             raise
+
+    def native_catalog(self, auth_index, account_id, client_version=CODEX_CLIENT_VERSION):
+        """Read one Codex account's own upstream catalog: {slug: [service tier, ...]}."""
+        headers = {"Authorization": "Bearer $TOKEN$", "Accept": "application/json",
+                   "User-Agent": f"codex_cli_rs/{client_version}", "originator": "codex_cli_rs"}
+        if account_id:
+            headers["ChatGPT-Account-ID"] = account_id
+        response = self.manage("/requests/api-call", "POST", {
+            "auth_index": auth_index, "method": "GET", "header": headers,
+            "url": "https://chatgpt.com/backend-api/codex/models?" + urlencode({"client_version": client_version}),
+        }, timeout=16)
+        if response.get("status_code") != 200:
+            raise ValueError("Native catalog unavailable")
+        return {model["slug"]: [tier for tier in model.get("service_tiers") or [] if isinstance(tier, dict)]
+                for model in json.loads(response["body"]).get("models", [])
+                if isinstance(model, dict) and isinstance(model.get("slug"), str)}
+
+    def claude_profile(self, auth_index):
+        """Read one Claude account's organization from the profile Claude Code itself uses."""
+        response = self.manage("/requests/api-call", "POST", {
+            "auth_index": auth_index, "method": "GET", "url": "https://api.anthropic.com/api/oauth/profile",
+            "header": {"Authorization": "Bearer $TOKEN$", "Accept": "application/json",
+                       "Content-Type": "application/json"},
+        }, timeout=16)
+        if response.get("status_code") != 200:
+            raise ValueError("Claude profile unavailable")
+        organization = json.loads(response["body"]).get("organization")
+        if not isinstance(organization, dict):
+            raise ValueError("Claude profile has no organization")
+        return organization
 
     def quota(self, provider, auth_index, account_id):
         headers = {"Authorization": "Bearer $TOKEN$", "Accept": "application/json"}
@@ -169,6 +266,19 @@ def client_app(agent):
     return re.split(r"[/ (;]", agent, maxsplit=1)[0][:40] or "Other client"
 
 
+def claude_plan(organization):
+    """Name a Claude plan from its organization type and usage tier, as Claude Code reads them.
+
+    Claude Code still reports the tiers by their old names: "max_5x" is Max and "max_20x" is Ultra.
+    """
+    kind = {"claude_pro": "pro", "claude_max": "max", "claude_team": "team",
+            "claude_enterprise": "enterprise"}.get(organization.get("organization_type"), "")
+    if kind == "max":
+        kind = {"default_claude_max_5x": "max", "default_claude_max_20x": "ultra"}.get(
+            organization.get("rate_limit_tier"), "")
+    return kind
+
+
 def account_id(row):
     # Names and account identities stay on the Mini. Only an opaque UI handle leaves it.
     return hashlib.sha256(row["name"].encode()).hexdigest()[:24]
@@ -200,18 +310,40 @@ class Dashboard:
         self.tailnet_names = {}
         self.tailnet_checked = float("-inf")
         self.policy = ModelPolicy(self.proxy, self.state)
+        self.catalog_lock = Lock()
+        self.catalog_file = self.state / 'codex-catalog.json'
+        self.catalogs = {}
+        if self.catalog_file.exists():
+            try:
+                self.catalogs = json.loads(self.catalog_file.read_text())
+            except ValueError:
+                self.catalogs = {}
+        # None forces the first inventory pass to reconcile a policy file left by an earlier run.
+        self.ultrafast_auth_ids = None
         self.auth_history = AuthHistory(self.state)
         self.alerts = Alerts(self.state)
-        self.reauth = Reauth(self.proxy, self.resolve_account, self.refresh.set, self.adopt_account, self.auth_history.record)
+        self.inventory_changed = Event()
+        self.reauth = Reauth(self.proxy, self.resolve_account, self.signed_in, self.adopt_account,
+                             self.auth_history.record, self.known_accounts)
 
-    def adopt_account(self, auth_id, provider, label):
+    def signed_in(self):
+        # Refresh the model catalog and the account roster right away after a sign-in.
+        self.refresh.set()
+        self.inventory_changed.set()
+
+    def known_accounts(self, provider):
+        with self.lock:
+            return frozenset(account['id'] for account in self.snapshot['accounts']
+                             if account['provider'] == provider)
+
+    def adopt_account(self, auth_id, provider, label, known=frozenset()):
         records = self.proxy.manage('/credentials')['files']
         target = next((row for row in records if row.get('id', row.get('name')) == auth_id
                        and (row.get('provider') or row.get('type')) == provider), None)
         if target is None or target.get('requires_sign_in'):
             raise ReauthError(502, 'The new credential is not active on the proxy host.')
         with self.label_lock:
-            if target['name'] not in self.labels:
+            if target['name'] not in self.labels and account_id(target) not in known:
                 labels = {**self.labels, target['name']: {'label': label}}
                 temporary = self.labels_file.with_suffix('.tmp')
                 with open(temporary, 'w', opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
@@ -246,8 +378,95 @@ class Dashboard:
                 print(f"Alert update failed: {type(error).__name__}", file=sys.stderr, flush=True)
             time.sleep(60)
 
+    def probe_native_catalogs(self, files, cache, now):
+        """Refresh each signed-in Codex account's own upstream catalog at a slow cadence."""
+        jobs = []
+        for file in files:
+            if not file.get("name") or (file.get("provider") or file.get("type")) != "codex":
+                continue
+            identifier = account_id(file)
+            if (not file.get("auth_index") or file.get("disabled") or file.get("requires_sign_in")
+                    or now - cache.get(identifier, (float("-inf"), {}))[0] < NATIVE_CATALOG_SECONDS):
+                continue
+            seat = self.labels.get(file["name"], {})
+            jobs.append((identifier, file["auth_index"],
+                         (file.get("id_token") or {}).get("chatgpt_account_id") or seat.get("account_id")))
+
+        def fetch(job):
+            identifier, auth_index, upstream_id = job
+            try:
+                return identifier, self.proxy.native_catalog(auth_index, upstream_id)
+            except Exception:  # One malformed upstream reply must not stop the inventory thread.
+                return identifier, None
+
+        if jobs:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                for identifier, tiers in pool.map(fetch, jobs):
+                    previous = cache.get(identifier, (float("-inf"), {}))[1]
+                    # A failed probe keeps earlier evidence and retries after a short delay.
+                    cache[identifier] = (now if tiers is not None else now - NATIVE_CATALOG_SECONDS + 120,
+                                         previous if tiers is None else tiers)
+
+    def probe_claude_plans(self, files, cache, now):
+        """Refresh each signed-in Claude account's plan, which sets its share of the pool."""
+        jobs = []
+        for file in files:
+            if not file.get("name") or (file.get("provider") or file.get("type")) != "claude":
+                continue
+            identifier = account_id(file)
+            if (file.get("auth_index") and not file.get("disabled") and not file.get("requires_sign_in")
+                    and now - cache.get(identifier, (float("-inf"), ""))[0] >= CLAUDE_PLAN_SECONDS):
+                jobs.append((identifier, file["auth_index"]))
+
+        def fetch(job):
+            identifier, auth_index = job
+            try:
+                return identifier, claude_plan(self.proxy.claude_profile(auth_index))
+            except Exception:  # A failed probe keeps the earlier plan.
+                return identifier, None
+
+        if jobs:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                for identifier, plan in pool.map(fetch, jobs):
+                    previous = cache.get(identifier, (float("-inf"), ""))[1]
+                    cache[identifier] = (now if plan is not None else now - CLAUDE_PLAN_SECONDS + 600,
+                                         previous if plan is None else plan)
+
+    def policy_path(self):
+        """The scheduler plugin's policy file. `tier_policy_file` is the older name for the same setting."""
+        path = self.config.get("tier_policy_path") or self.config.get("tier_policy_file")
+        return Path(path) if path else None
+
+    def publish_tier_policy(self, auth_ids):
+        """Write the scheduler's Ultrafast credential list when the hub config names the policy file."""
+        with self.speed_lock:
+            self._publish_tier_policy(auth_ids)
+
+    def _publish_tier_policy(self, auth_ids):
+        path = self.policy_path()
+        if not path or auth_ids == self.ultrafast_auth_ids:
+            return
+        try:
+            current = json.loads(path.read_text()) if path.exists() else {}
+        except ValueError:
+            current = {}
+        policy = {key: value for key, value in (current if isinstance(current, dict) else {}).items()
+                  if key not in ("ultrafast_auth_id", "ultrafast_auth_ids")}
+        if auth_ids:
+            # The single-ID key keeps an older scheduler build routing to the preferred credential.
+            policy.update({"ultrafast_auth_ids": auth_ids, "ultrafast_auth_id": auth_ids[0]})
+        temporary = path.with_name(path.name + ".tmp")
+        with open(temporary, "w", opener=lambda name, flags: os.open(name, flags, 0o600)) as output:
+            json.dump(policy, output, indent=2)
+            output.flush()
+            os.fsync(output.fileno())
+        temporary.replace(path)
+        self.ultrafast_auth_ids = auth_ids
+
     def collect(self):
         quota_cache = {}
+        native_cache = {}
+        plan_cache = {}
         while True:
             try:
                 self.policy.initialize()
@@ -258,48 +477,75 @@ class Dashboard:
                 }
                 rows = []
                 quota_jobs = []
+                ultrafast_ids = []
                 now = time.monotonic()
+                self.probe_native_catalogs(files, native_cache, now)
+                self.probe_claude_plans(files, plan_cache, now)
                 for index, file in enumerate(files, 1):
                     if not file.get("name"):
                         continue
                     seat = self.labels.get(file["name"], {})
                     provider = file.get("provider") or file.get("type") or "unknown"
                     enabled = not bool(file.get("disabled"))
-                    available = enabled and not bool(file.get("unavailable")) and not bool(file.get("requires_sign_in"))
+                    requires_sign_in = bool(file.get("requires_sign_in"))
+                    available = enabled and not bool(file.get("unavailable")) and not requires_sign_in
+                    # The proxy marks a rate-limited or backing-off credential unavailable with status
+                    # "error"; only requires_sign_in means the account needs a new sign-in.
+                    cooling = enabled and not requires_sign_in and bool(file.get("unavailable"))
                     record_models = self.proxy.manage("/credentials/models?" + urlencode({"name": file["name"]})).get("models", [])
                     identifier = account_id(file)
                     old = quota_cache.get(identifier, (float("-inf"), {}))
+                    # Cooling accounts keep refreshing usage so their reset time stays accurate.
                     if (provider in ("codex", "claude") and file.get("auth_index")
-                            and available and now - old[0] >= 300):
+                            and enabled and not requires_sign_in and now - old[0] >= 300):
                         claims = file.get("id_token") or {}
                         quota_jobs.append((identifier, provider, file["auth_index"],
                                            claims.get("chatgpt_account_id") or seat.get("account_id")))
                     priority = int(file.get("priority") or 0)
                     claims = file.get('id_token') or {}
-                    plan = seat.get('plan') or claims.get('chatgpt_plan_type') or file.get('plan_type') or ''
+                    detected = plan_cache.get(identifier, (0, ''))[1] if provider == 'claude' else ''
+                    plan = seat.get('plan') or claims.get('chatgpt_plan_type') or detected or file.get('plan_type') or ''
                     weight = seat.get('weight')
                     if weight is None:
-                        weight = {'plus': 1, 'team': 1, 'prolite': 5, 'self_serve_business_prolite': 5, 'promax': 25}.get(plan)
+                        weight = (CLAUDE_WEIGHTS if provider == 'claude' else PLAN_WEIGHTS).get(plan)
+                    model_ids = [item["id"] for item in record_models]
+                    ultra_models, ultra_source = ([], None)
+                    if provider == "codex":
+                        ultra_models, ultra_source = ultrafast_entitlement(
+                            seat, plan, native_cache.get(identifier, (0, {}))[1], model_ids,
+                            self.config.get("ultrafast_models", []))
+                        if ultra_models and enabled:
+                            ultrafast_ids.append((-priority, file.get("id") or file["name"]))
                     rows.append({"id": identifier, "label": seat.get("label", f"{provider.title()} {index}"),
                                  'plan': plan, 'weight': weight, 'capacity_known': weight is not None,
                                  "provider": provider, "enabled": enabled, "available": available,
                                  "reserve": priority < 0, "priority": priority,
-                                 "status": "Sign-in required" if file.get("requires_sign_in") else file.get("status", "unknown"),
-                                 "ultrafast": bool(seat.get("ultrafast")), "models": [item["id"] for item in record_models],
+                                 "status": ("Sign-in required" if requires_sign_in else "Cooling down" if cooling
+                                            else file.get("status", "unknown")),
+                                 "cooldown_until": file.get("next_retry_after") if cooling else None,
+                                 "ultrafast": bool(ultra_models), "ultrafast_models": ultra_models,
+                                 "ultrafast_source": ultra_source,
+                                 "ultrafast_tiers": {slug: tier for slug, tiers in native_cache.get(identifier, (0, {}))[1].items()
+                                                     for tier in tiers if tier.get('id') == 'ultrafast'},
+                                 "models": model_ids,
                                  "quota": old[1],
-                                 'requires_sign_in': bool(file.get('requires_sign_in')),
+                                 'requires_sign_in': requires_sign_in,
                                  'access_token_expires_at': file.get('access_token_expires_at'),
                                  'last_refresh': file.get('last_refresh'),
                                  'sign_in_required_at': (file.get('renewal_event') or {}).get('occurred_at')})
                 self.auth_history.observe(rows)
                 with self.lock:
                     self.snapshot = {"accounts": rows, "models": models, "proxy_ok": True, "updated_at": int(time.time())}
+                try:
+                    self.publish_tier_policy([auth for _, auth in sorted(ultrafast_ids)])
+                except OSError as error:
+                    print(f"Tier policy update failed: {type(error).__name__}", file=sys.stderr, flush=True)
                 if quota_jobs:
                     def fetch(job):
                         identifier, provider, auth_index, upstream_id = job
                         try:
                             return identifier, self.proxy.quota(provider, auth_index, upstream_id)
-                        except (OSError, ValueError, KeyError):
+                        except Exception:
                             return identifier, {}
                     with ThreadPoolExecutor(max_workers=3) as pool:
                         for identifier, quota in pool.map(fetch, quota_jobs):
@@ -308,11 +554,12 @@ class Dashboard:
                     with self.lock:
                         for row in rows:
                             row["quota"] = quota_cache.get(row["id"], (0, {}))[1]
-            except (OSError, ValueError, KeyError, TypeError, ReauthError) as error:
+            except Exception as error:  # The thread must survive any bad pass and retry.
                 with self.lock:
                     self.snapshot = {**self.snapshot, "proxy_ok": False}
                 print(f"Inventory unavailable: {type(error).__name__}", file=sys.stderr, flush=True)
-            time.sleep(15)
+            self.inventory_changed.wait(15)
+            self.inventory_changed.clear()
 
     def refresh_catalog(self):
         while True:
@@ -359,24 +606,26 @@ class Dashboard:
 
     def speed_policy(self):
         """The scheduler plugin's live policy file. Fallback is on unless the file says false."""
-        path = self.config.get("tier_policy_file")
+        path = self.policy_path()
         if not path:
             return {"configured": False, "editable": False, "ultrafast_fallback": True}
         try:
-            data = json.loads(Path(path).read_text())
+            data = json.loads(path.read_text())
         except (OSError, ValueError):
             return {"configured": False, "editable": False, "ultrafast_fallback": True}
-        configured = isinstance(data, dict) and bool(str(data.get("ultrafast_auth_id") or "").strip())
+        configured = isinstance(data, dict) and policy_has_ultrafast(data)
         return {"configured": configured, "editable": configured,
                 "ultrafast_fallback": configured and data.get("ultrafast_fallback") is not False}
 
     def set_ultrafast_fallback(self, enabled):
         if not isinstance(enabled, bool):
             raise ValueError("invalid fallback setting")
-        path = Path(self.config["tier_policy_file"])
+        path = self.policy_path()
+        if path is None:
+            raise ValueError("no policy file configured")
         with self.speed_lock:
             data = json.loads(path.read_text())
-            if not isinstance(data, dict) or not str(data.get("ultrafast_auth_id") or "").strip():
+            if not isinstance(data, dict) or not policy_has_ultrafast(data):
                 raise ValueError("no Ultrafast credential in the policy")
             data["ultrafast_fallback"] = enabled
             # The plugin reads the file on every request, so an atomic replace takes effect immediately.
@@ -389,33 +638,78 @@ class Dashboard:
         return self.speed_policy()
 
     def codex_catalog(self, version):
+        """Serve the shared Codex picker catalog.
+
+        Codex clients with `model_catalog_url` have no bundled fallback, so a failed or empty
+        response leaves the picker empty. A transient hub or proxy failure therefore serves the
+        last catalog built from a loaded inventory instead of an error.
+        """
         if not re.fullmatch(r"\d{1,3}\.\d{1,4}\.\d{1,4}", version):
             raise ValueError("invalid client version")
+        try:
+            catalog = self.build_codex_catalog(version)
+        except (OSError, ValueError, KeyError, TypeError, ReauthError):
+            with self.catalog_lock:
+                cached = self.catalogs.get(version) or next(iter(self.catalogs.values()), None)
+            if cached is None:
+                raise OSError("Codex catalog is not available yet")
+            return cached
+        self.remember_catalog(version, catalog)
+        return catalog
+
+    def remember_catalog(self, version, catalog):
+        with self.catalog_lock:
+            if self.catalogs.get(version) == catalog:
+                return
+            # Keep the newest client version first; older clients rarely coexist for long.
+            self.catalogs = {version: catalog, **{key: value for key, value in self.catalogs.items()
+                                                   if key != version}}
+            self.catalogs = dict(list(self.catalogs.items())[:4])
+            temporary = self.catalog_file.with_suffix('.tmp')
+            try:
+                with open(temporary, 'w', opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
+                    json.dump(self.catalogs, output)
+                temporary.replace(self.catalog_file)
+            except OSError as error:
+                print(f"Catalog cache write failed: {type(error).__name__}", file=sys.stderr, flush=True)
+
+    def build_codex_catalog(self, version):
         with self.lock:
             if self.snapshot["updated_at"] is None:
                 raise OSError("Account inventory is still loading")
             seats = [account for account in self.snapshot["accounts"]
                      if account["provider"] == "codex" and account["enabled"]]
         eligible = {model for account in seats for model in account["models"]}
-        ultra_models = set(self.config.get("ultrafast_models", []))
-        # Cooldowns keep Ultrafast listed so the picker stays stable; a lost sign-in lasts until someone acts.
-        ultra_models &= {model for account in seats if account["ultrafast"] and not account.get("requires_sign_in")
-                         for model in account["models"]}
+        # Ultrafast follows each account's detected entitlement, so it appears only when an
+        # enabled account in the pool can actually serve it. Cooldowns keep it listed so the picker stays
+        # stable; a lost sign-in withdraws it until someone signs in again.
+        ultra_tiers = {}
+        for account in seats:
+            if account.get("requires_sign_in"):
+                continue
+            for slug in account.get("ultrafast_models", []):
+                native = (account.get("ultrafast_tiers") or {}).get(slug)
+                if native or slug not in ultra_tiers:
+                    ultra_tiers[slug] = {**ULTRAFAST_TIER, **(native or {}), "id": "ultrafast"}
         rules, _ = self.policy.read()
         models = []
         for model in self.proxy.get_models("codex", version):
             slug = model.get("slug")
             if slug not in eligible or excluded(slug, rules.get('codex', [])):
                 continue
-            if slug in ultra_models:
-                tiers = [tier for tier in model.get("service_tiers", []) if tier.get("id") != "ultrafast"]
-                tiers.append({"id": "ultrafast", "name": "Ultrafast", "description": "Routed only to the entitled seat"})
-                model = {**model, "service_tiers": tiers}
-            models.append(model)
-        capability_order = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
-        rank = {slug: i for i, slug in enumerate(capability_order)}
+            tiers = [tier for tier in model.get("service_tiers") or [] if tier.get("id") != "ultrafast"]
+            if slug in ultra_tiers:
+                tiers.append(ultra_tiers[slug])
+            models.append({**model, "service_tiers": tiers})
+        rank = {slug: i for i, slug in enumerate(CAPABILITY_ORDER)}
         models.sort(key=lambda model: (rank.get(model.get('slug'), len(rank)), model.get('priority', 100)))
         models = [{**model, 'priority': i} for i, model in enumerate(models)]
+        allowed = [slug for slug in eligible if not excluded(slug, rules.get('codex', []))]
+        if not models and (allowed or not eligible):
+            # Only an operator turning every model off makes an empty picker intentional. No usable
+            # seat, or seat models missing from the proxy catalog, is an outage: the caller then
+            # serves the last good catalog instead of caching an empty one.
+            raise OSError("No Codex models are available right now")
         return {"models": models}
 
     def reserve(self, identifier, reserve):
@@ -438,20 +732,21 @@ class Dashboard:
             raise ValueError("invalid cursor")
         cursor = """
               AND (started_at, trace_id) < (
-                  SELECT tuple(started_at, trace_id) FROM traces
+                  SELECT tuple(started_at, trace_id) FROM trace_metadata
                   WHERE trace_id = {before:String} LIMIT 1)
         """ if before else ""
         rows = self.db.rows("""
-            SELECT trace_id, started_at, method, path, status, model, provider,
+            SELECT DISTINCT trace_id, started_at, method, path, status, model, provider,
                    requested_tier, effective_tier, response_tier, account,
                    downstream_transport, upstream_transport, size_bytes, client_ip, user_agent
-            FROM traces FINAL
+            FROM trace_metadata
             WHERE ({model:String} = '' OR model = {model:String})
               AND ({provider:String} = '' OR provider = {provider:String})
               AND ({tier:String} = '' OR requested_tier = {tier:String})
             """ + cursor + """
             ORDER BY started_at DESC, trace_id DESC LIMIT 50
-            SETTINGS max_threads = 1, max_final_threads = 1, max_block_size = 512""",
+            SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096,
+                     optimize_read_in_order = 0, optimize_distinct_in_order = 0""",
             {"model": model, "provider": provider, "tier": tier, "before": before})
         for row in rows:
             self.describe_trace(row)
@@ -468,7 +763,16 @@ class Dashboard:
     def trace(self, identifier):
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,110}", identifier):
             raise ValueError("invalid trace")
-        rows = self.db.rows("SELECT * FROM traces FINAL WHERE trace_id = {id:String} LIMIT 1", {"id": identifier})
+        metadata = self.db.rows("SELECT started_at FROM trace_metadata WHERE trace_id = {id:String} LIMIT 1",
+                                {"id": identifier})
+        if not metadata:
+            return None
+        # The time and ID together match the raw table's primary key.
+        rows = self.db.rows("""
+            SELECT * FROM traces
+            WHERE started_at = parseDateTime64BestEffort({started:String}, 3, 'UTC') AND trace_id = {id:String}
+            ORDER BY ingested_at DESC LIMIT 1 SETTINGS max_threads = 1
+            """, {"id": identifier, "started": metadata[0]["started_at"]})
         return self.describe_trace(rows[0]) if rows else None
 
     def tailnet(self):
@@ -480,7 +784,8 @@ class Dashboard:
             binary = self.config.get("tailscale_cli") or shutil.which("tailscale") or TAILSCALE_APP
             try:
                 status = json.loads(subprocess.run([binary, "status", "--json"], capture_output=True,
-                                                   timeout=4, check=True).stdout)
+                                                   timeout=4, check=True,
+                                                   env={**os.environ, "TAILSCALE_BE_CLI": "1"}).stdout)
                 names = {}
                 peers = [(status.get("Self") or {}, True)] + [(peer, False) for peer in (status.get("Peer") or {}).values()]
                 for peer, is_self in peers:
@@ -506,22 +811,26 @@ class Dashboard:
         seconds, bucket = ROUTING_WINDOWS.get(window, ROUTING_WINDOWS["1h"])
         # Both values come from the fixed window table, so they are safe to place in the SQL text.
         since = f"started_at >= now() - INTERVAL {int(seconds)} SECOND"
-        settings = "SETTINGS max_threads = 1, max_final_threads = 1"
+        # Trace metadata is immutable for a given trace ID; deduplicate the narrow projection
+        # without opening all trace parts together under FINAL.
+        metadata = f"""(SELECT DISTINCT trace_id, started_at, account, provider, client_ip, user_agent, status, model
+                         FROM trace_metadata WHERE {since})"""
+        settings = "SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096, optimize_read_in_order = 0, read_in_order_use_buffering = 0, optimize_distinct_in_order = 0, optimize_aggregation_in_order = 0"
         grouped = self.db.rows(f"""
             SELECT account, provider, client_ip, user_agent,
                    count() AS requests, countIf(status >= 400) AS errors,
                    toUInt32(toUnixTimestamp(max(started_at))) AS last_at,
                    argMax(model, started_at) AS last_model
-            FROM traces FINAL WHERE {since}
+            FROM {metadata}
             GROUP BY account, provider, client_ip, user_agent {settings}""")
         buckets = self.db.rows(f"""
             SELECT intDiv(toUInt32(toUnixTimestamp(started_at)), {int(bucket)}) * {int(bucket)} AS t,
                    count() AS requests, countIf(status >= 400) AS errors
-            FROM traces FINAL WHERE {since}
+            FROM {metadata}
             GROUP BY t ORDER BY t {settings}""")
         current = self.db.rows(f"""
-            SELECT provider, argMax(account, started_at) AS account
-            FROM traces FINAL WHERE {since} AND status < 400 AND account != ''
+            SELECT provider, argMax(account, started_at) AS current_account
+            FROM {metadata} WHERE status < 400 AND account != ''
             GROUP BY provider {settings}""")
         accounts, clients, edges = {}, {}, {}
         for row in grouped:
@@ -552,7 +861,7 @@ class Dashboard:
                 "total": sum(int(row["requests"]) for row in grouped),
                 "accounts": list(accounts.values()), "clients": sorted(clients.values(), key=lambda c: -c["requests"]),
                 "edges": list(edges.values()), "buckets": [{key: int(value) for key, value in row.items()} for row in buckets],
-                "current": {row["provider"]: account_id({"name": row["account"]}) for row in current if row["provider"]}}
+                "current": {row["provider"]: account_id({"name": row["current_account"]}) for row in current if row["provider"]}}
 
     def stats(self):
         return self.db.rows("""
@@ -560,7 +869,12 @@ class Dashboard:
                    countIf(requested_tier = 'ultrafast') AS ultrafast,
                    countIf(""" + FALLBACK_SQL + """) AS fallbacks,
                    sum(size_bytes) AS bytes
-            FROM traces FINAL WHERE started_at >= now() - INTERVAL 24 HOUR""")[0]
+            FROM (
+                SELECT DISTINCT trace_id, started_at, status, requested_tier, effective_tier, account, size_bytes
+                FROM trace_metadata WHERE started_at >= now() - INTERVAL 24 HOUR
+            )
+            SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096,
+                     optimize_read_in_order = 0, optimize_distinct_in_order = 0""")[0]
 
     def open_issues(self, snapshot):
         """What is wrong right now, worst first, in sentences a person or a bot can relay as is."""
@@ -604,7 +918,9 @@ class Dashboard:
         Poll with the returned cursor. Trace events use ingestion time, so long requests that finish late are
         still delivered. Ids are stable; drop any id already seen."""
         now = time.time()
-        since = max(float(since), now - EVENT_WINDOW)
+        if not math.isfinite(since):
+            raise ValueError("Invalid event cursor")
+        since = min(now, max(float(since), now - EVENT_WINDOW))
         limit = max(1, min(int(limit), 500))
         with self.lock:
             snapshot = json.loads(json.dumps(self.snapshot))
@@ -615,13 +931,14 @@ class Dashboard:
         try:
             rows = self.db.rows("""
                 SELECT trace_id, toUnixTimestamp64Milli(started_at) AS started_ms,
-                       toUnixTimestamp64Milli(ingested_at) AS ingested_ms, status, method, path, model, provider,
+                       toUnixTimestamp64Milli(max(ingested_at)) AS ingested_ms, status, method, path, model, provider,
                        account, requested_tier, effective_tier, client_ip, user_agent
-                FROM traces FINAL
+                FROM trace_metadata
                 WHERE ingested_at > fromUnixTimestamp64Milli({since:Int64})
-                  AND (status >= 400 OR (""" + FALLBACK_SQL + """))
-                ORDER BY ingested_at DESC, trace_id DESC LIMIT {limit:UInt32}
-                SETTINGS max_threads = 1, max_final_threads = 1""", {"since": int(since * 1000), "limit": limit})
+                  AND ((status >= 400 AND NOT (""" + NOISE_SQL + """)) OR (""" + FALLBACK_SQL + """))
+                GROUP BY ALL
+                ORDER BY ingested_ms DESC, trace_id DESC LIMIT {limit:UInt32}
+                SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096, optimize_read_in_order = 0, read_in_order_use_buffering = 0, optimize_distinct_in_order = 0, optimize_aggregation_in_order = 0""", {"since": int(since * 1000), "limit": limit})
         except (OSError, ValueError, KeyError):
             rows, traces_ok = [], False
         for row in rows:
@@ -810,7 +1127,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             body = json.loads(self.rfile.read(length))
             if self.path == "/api/refresh":
-                self.app.refresh.set()
+                self.app.signed_in()
                 self.respond(202, {"queued": True})
                 return
             if self.path == '/api/models':
@@ -828,7 +1145,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == "/api/speed-policy":
                 if not self.app.speed_policy()["editable"]:
-                    self.respond(409, {"error": "Set tier_policy_file in the hub config to change this."})
+                    self.respond(409, {"error": "Set tier_policy_path in the hub config to change this."})
                     return
                 self.respond(200, self.app.set_ultrafast_fallback(body.get("ultrafast_fallback")))
                 return
@@ -844,12 +1161,14 @@ class Handler(BaseHTTPRequestHandler):
             if match:
                 self.respond(200, self.app.reauth.start(match[1], owner, source=body.get('source', 'web')))
                 return
-            match = re.fullmatch(r'/api/reauth/([A-Za-z0-9_-]{43})/(callback|cancel|attach)', self.path)
+            match = re.fullmatch(r'/api/reauth/([A-Za-z0-9_-]{43})/(callback|cancel|attach|detach)', self.path)
             if match:
                 if match[2] == 'callback':
                     result = self.app.reauth.callback(match[1], owner, body.get('redirect_url'))
                 elif match[2] == 'attach':
                     result = self.app.reauth.attach(match[1], owner)
+                elif match[2] == 'detach':
+                    result = self.app.reauth.detach(match[1], owner, body.get('reason'))
                 else:
                     result = self.app.reauth.cancel(match[1], owner)
                 self.respond(200, result)

@@ -4,7 +4,7 @@ import secrets
 from threading import Lock
 import sys
 import time
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 
 class ReauthError(Exception):
@@ -15,6 +15,36 @@ class ReauthError(Exception):
 
 CALLBACKS = {'codex': (1455, '/auth/callback'), 'claude': (54545, '/callback')}
 PROVIDER_HOSTS = {'codex': {'auth.openai.com'}, 'claude': {'claude.ai', 'platform.claude.com', 'console.anthropic.com'}}
+# A reused session needs enough time left for provider sign-in and two-factor prompts.
+MIN_REUSE_SECONDS = 90
+NATIVE_FAILURES = {'port_busy', 'helper_busy'}
+
+
+def pin_authorize_url(url, provider, target):
+    """Steer provider sign-in to the intended account, as native Codex login does.
+
+    Reauthentication passes the account's email and workspace like Codex's workspace login.
+    Adding an account asks the provider for a fresh sign-in, so a browser that is already
+    signed in to a pool account cannot silently reuse it.
+    """
+    if provider != 'codex':
+        return url
+    parsed = urlsplit(url)
+    query = parse_qsl(parsed.query, keep_blank_values=True)
+    names = {name for name, _ in query}
+    extra = []
+    if target:
+        claims = target.get('id_token') if isinstance(target.get('id_token'), dict) else {}
+        email = target.get('email') or claims.get('email')
+        workspace = claims.get('chatgpt_account_id')
+        if isinstance(workspace, str) and 0 < len(workspace) <= 200:
+            extra.append(('current_workspace_id', workspace))
+        if isinstance(email, str) and '@' in email and len(email) <= 320:
+            extra.append(('login_hint', email))
+    else:
+        extra.append(('prompt', 'login'))
+    query += [(name, value) for name, value in extra if name not in names]
+    return urlunsplit(parsed._replace(query=urlencode(query)))
 
 
 @dataclass
@@ -29,6 +59,10 @@ class Session:
     expires_at: float
     status: str = 'wait'
     finished_at: float = 0
+    reason: str = ''
+    duplicate: bool = False
+    native_error: str = ''
+    known: frozenset = frozenset()
 
     callback_received: bool = False
     label: str = ''
@@ -59,12 +93,14 @@ def callback_url(value, provider, state):
 
 
 class Reauth:
-    def __init__(self, proxy, resolve, changed, adopt=None, record=None):
+    def __init__(self, proxy, resolve, changed, adopt=None, record=None, known=None):
         self.proxy = proxy
         self.resolve = resolve
         self.changed = changed
         self.adopt = adopt
         self.record = record
+        # Returns the opaque handles of accounts already in the pool for one provider.
+        self.known = known or (lambda provider: frozenset())
         self.sessions = {}
         self.lock = Lock()
 
@@ -84,8 +120,12 @@ class Reauth:
     def _view(self, identifier, session):
         return {'id': identifier, 'status': session.status, 'provider': session.provider,
                 'expires_at': session.expires_at, 'account_id': session.account,
+                # Relative time lets clients with a different clock keep the same deadline.
+                'expires_in': max(0, round(session.expires_at - time.time(), 1)),
                 'action': 'reauth' if session.name else 'add', 'label': session.label,
-                'callback_received': session.callback_received, 'native_attached': session.native_attached}
+                'callback_received': session.callback_received, 'native_attached': session.native_attached,
+                'native_error': session.native_error, 'reason': session.reason,
+                'duplicate': session.duplicate}
 
     def create(self, provider, label, owner, source='web'):
         if not isinstance(provider, str) or provider not in CALLBACKS or not isinstance(label, str) or not 1 <= len(label.strip()) <= 80:
@@ -100,13 +140,30 @@ class Reauth:
         with self.lock:
             now = time.time()
             for identifier, session in list(self.sessions.items()):
-                self._expire(session, now)
+                try:
+                    self._expire(session, now)
+                except (OSError, ValueError, KeyError, TypeError, ReauthError):
+                    pass  # Another sign-in's proxy trouble must not block this one.
                 if session.status != 'wait' and now > max(session.expires_at, session.finished_at) + 60:
                     del self.sessions[identifier]
-                elif (session.account == account and session.status == 'wait'
-                      and (account is not None or session.provider == provider)):
-                    if session.owner == owner:
-                        return {**self._view(identifier, session), 'url': session.url}
+                    continue
+                if session.status != 'wait':
+                    continue
+                if account is not None and session.account == account:
+                    if session.owner != owner:
+                        raise ReauthError(409, 'This account already has a sign-in in progress.')
+                elif not (account is None and session.account is None and session.owner == owner
+                          and session.provider == provider and session.label == label
+                          and not session.callback_received):
+                    continue
+                # Reuse a matching sign-in only when the user still has time to finish it.
+                if session.expires_at - now >= MIN_REUSE_SECONDS or session.callback_received:
+                    # Tell the caller it joined a sign-in that someone else may be driving.
+                    return {**self._view(identifier, session), 'url': session.url, 'reused': True}
+                result = self._cancel(session)
+                if result is not None and result.get('cancelled') is True:
+                    self._transition(session, 'cancelled')
+                else:
                     raise ReauthError(409, 'This account already has a sign-in in progress.')
             target = self.resolve(account) if account is not None else {}
             provider = (target.get('provider') or target.get('type')) if target else provider
@@ -136,15 +193,16 @@ class Reauth:
                 raise ReauthError(502, 'The proxy returned an invalid sign-in session.')
             identifier = secrets.token_urlsafe(32)
             session = Session(owner, account, target.get('name', ''), target.get('id', target.get('name', '')),
-                              provider, state, url, now + 290,
-                              label=label or target.get('label') or provider.title() + ' account', source=source)
+                              provider, state, pin_authorize_url(url, provider, target), now + 290,
+                              label=label or target.get('label') or provider.title() + ' account', source=source,
+                              known=frozenset() if target else frozenset(self.known(provider)))
             try:
                 self._record(session, 'started')
             except OSError:
                 self._cancel(session)
                 raise
             self.sessions[identifier] = session
-            return {**self._view(identifier, session), 'url': url}
+            return {**self._view(identifier, session), 'url': session.url}
 
     def _expire(self, session, now):
         if session.status != 'wait' or now < session.expires_at:
@@ -154,8 +212,14 @@ class Reauth:
             self._transition(session, 'expired')
             return
         # The proxy refuses cancellation once the credential commit has begun.
-        self._poll(session)
+        try:
+            self._poll(session)
+        except (OSError, ValueError, KeyError, TypeError, ReauthError):
+            if now <= session.expires_at + 60:
+                raise
         if session.status == 'wait' and now > session.expires_at + 60:
+            # Give up after the grace period even if the proxy or adoption keeps failing.
+            session.reason = session.reason or 'not_saved'
             self._transition(session, 'error')
 
     def _poll(self, session):
@@ -163,21 +227,30 @@ class Reauth:
         state = result.get('status')
         if state == 'ok':
             if result.get('saved') is not True or result.get('adopted') is not True:
-                outcome = 'error'
+                outcome, session.reason = 'error', 'not_saved'
             elif session.name:
                 target = self.resolve(session.account)
-                outcome = ('ok' if result.get('auth_id') == session.auth_id
-                                  and target['name'] == session.name
-                                  and not target.get('requires_sign_in') else 'error')
+                if result.get('auth_id') != session.auth_id or target['name'] != session.name:
+                    outcome, session.reason = 'error', 'wrong_account'
+                elif target.get('requires_sign_in'):
+                    outcome, session.reason = 'error', 'not_saved'
+                else:
+                    outcome = 'ok'
             elif isinstance(result.get('auth_id'), str) and result['auth_id'] and self.adopt:
-                session.account = self.adopt(result['auth_id'], session.provider, session.label)
+                # Adoption leaves an already-pooled account's name untouched.
+                session.account = self.adopt(result['auth_id'], session.provider, session.label, session.known)
+                session.duplicate = session.account in session.known
+                if session.duplicate:
+                    # The provider signed in an account that was already pooled; it was refreshed instead.
+                    session.label = self.resolve(session.account).get('label', session.label)
                 outcome = 'ok'
             else:
-                outcome = 'error'
+                outcome, session.reason = 'error', 'not_saved'
             self._transition(session, outcome)
             if session.status == 'ok':
                 self.changed()
         elif state == 'error':
+            session.reason = session.reason or 'proxy_rejected'
             self._transition(session, 'error')
 
     def status(self, identifier, owner):
@@ -193,9 +266,12 @@ class Reauth:
             if session.status != 'wait' or session.callback_received:
                 return self._view(identifier, session)
             redirect = callback_url(redirect, session.provider, session.state)
+            if parse_qs(urlsplit(redirect).query).get('error'):
+                session.reason = 'provider_declined'
             self.proxy.manage('/oauth/callback', 'POST', {'provider': session.provider, 'redirect_url': redirect})
-            self._record(session, 'callback_received')
+            # Mark receipt before recording so a history failure cannot misreport the outcome.
             session.callback_received = True
+            self._record(session, 'callback_received')
             return self._view(identifier, session)
 
     def cancel(self, identifier, owner):
@@ -215,9 +291,13 @@ class Reauth:
     def _transition(self, session, status):
         if session.status == status:
             return
-        self._record(session, {'ok': 'completed', 'error': 'failed'}.get(status, status))
         session.status = status
         session.finished_at = time.time()
+        try:
+            self._record(session, {'ok': 'completed', 'error': 'failed'}.get(status, status))
+        except OSError as error:
+            # History is advisory; a write failure must not leave the session stuck waiting.
+            print(f'Sign-in history unavailable: {type(error).__name__}', file=sys.stderr, flush=True)
 
 
     def attach(self, identifier, owner):
@@ -226,9 +306,21 @@ class Reauth:
             if session.status != 'wait' or time.time() >= session.expires_at:
                 raise ReauthError(409, 'This sign-in is no longer accepting new connections.')
             session.source = 'native'
+            session.native_error = ''
             self._record(session, 'native_opened')
             session.native_attached = True
             return {**self._view(identifier, session), 'url': session.url}
+
+    def detach(self, identifier, owner, reason):
+        """Let the native helper report that it cannot complete this sign-in."""
+        if reason not in NATIVE_FAILURES:
+            raise ReauthError(400, 'Invalid helper status.')
+        with self.lock:
+            session = self._session(identifier, owner)
+            if session.status == 'wait' and not session.callback_received:
+                session.native_attached = False
+                session.native_error = reason
+            return self._view(identifier, session)
 
     def watch(self):
         while True:

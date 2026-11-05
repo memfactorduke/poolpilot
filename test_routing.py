@@ -47,7 +47,7 @@ class RoutingTest(unittest.TestCase):
         ]
         names = {"100.77.42.88": {"name": "Mem's Mac Studio", "os": "macOS", "self": False},
                  "100.80.31.98": {"name": "OpenClaw's Mac mini", "os": "macOS", "self": True}}
-        db = FakeDB(grouped, [{"t": "60", "requests": "4", "errors": "0"}], [{"provider": "codex", "account": seat}])
+        db = FakeDB(grouped, [{"t": "60", "requests": "4", "errors": "0"}], [{"provider": "codex", "current_account": seat}])
         result = dashboard(db, names, {"device_names": {"local": "The Mini"}}).routing("24h")
 
         handle = account_id({"name": seat})
