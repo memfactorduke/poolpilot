@@ -72,6 +72,16 @@ When FD_MF (the Ultrafast credential) is in a cooldown or unavailable, an Ultraf
 
 Fallbacks aren't silent. Each one is tagged in Traces, raised as a Pool issue, and published on the event feed. To make Ultrafast fail instead, set the Models page control "If FD_MF can't take it" to **Reject**. That writes `"ultrafast_fallback": false` to the plugin's policy file, and the plugin reads the file on every request. The dashboard needs `tier_policy_path` set to the policy path from the plugin configuration (the same setting that publishes detected Ultrafast accounts), and write access to that file. A missing or incomplete policy still rejects every Ultrafast request.
 
+Keep the proxy's transient-error cooldown short. After a 408, 5xx or "servers are currently overloaded" response, CLIProxyAPI rests the account for 60 seconds by default. FD_MF is the only Ultrafast account, so a single upstream overload would send every Ultrafast request to Fast for that full minute. The hub's proxy configuration sets this under `routing`:
+
+```yaml
+routing:
+    cooldown:
+        transient-error-cooldown-seconds: 5
+```
+
+The proxy reloads this setting without a restart. A `Retry-After` hint from upstream still takes precedence, and quota limits keep their own backoff.
+
 ## Event feed
 
 `GET /api/events?since=<unix seconds>&limit=<1-500>` returns:
