@@ -140,6 +140,14 @@ def main():
                 assert Upstream.calls[-1][0] == "Bearer " + token, (tier, Upstream.calls)
                 if tier == "ultrafast":
                     assert Upstream.calls[-1][1] == tier, Upstream.calls
+            # Graceful fallback: with the entitled credential absent, Ultrafast is served as Fast elsewhere.
+            policy.write_text(json.dumps({"ultrafast_auth_id": "codex:apikey:absent"}))
+            status, reply = request(base + "/v1/responses", "fixture-client", {
+                "model": MODEL, "input": "fixture", "service_tier": "ultrafast"})
+            assert status == 200, (status, reply)
+            assert Upstream.calls[-1][1] == "priority", Upstream.calls
+            print("With the entitled credential absent, Ultrafast fell back to Fast on another credential.")
+            policy.write_text(json.dumps({"ultrafast_auth_id": "codex:apikey:" + digest, "ultrafast_fallback": False}))
             if shutil.which("node"):
                 count = len(Upstream.calls)
                 subprocess.run(["node", HERE / "smoke-websocket.js", f"ws://127.0.0.1:{port}/v1/responses", MODEL],

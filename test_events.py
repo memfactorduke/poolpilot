@@ -1,0 +1,172 @@
+import json
+import os
+import stat
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from threading import Lock
+
+from dashboard import FALLBACK_SQL, NOISE_SQL, Dashboard, is_fallback
+
+
+class FakeDB:
+    def __init__(self, rows):
+        self.result = rows
+        self.calls = []
+
+    def rows(self, sql, params=None):
+        self.calls.append((sql, params))
+        return self.result
+
+
+class FakeHistory:
+    def __init__(self, alerts=()):
+        self.items = list(alerts)
+
+    def alerts(self, since):
+        return [item for item in self.items if item["observed_at"] > since]
+
+
+def account(label, **fields):
+    return {"id": label.lower() * 3, "label": label, "provider": "codex", "enabled": True, "available": True,
+            "reserve": False, "requires_sign_in": False, "ultrafast": False, "status": "active", **fields}
+
+
+def dashboard(rows=(), accounts=(), alerts=(), config=None):
+    app = object.__new__(Dashboard)
+    app.config = {"public_url": "https://hub.example:8319", **(config or {})}
+    app.db = FakeDB(list(rows))
+    app.labels = {"fd.json": {"label": "FD_MF", "ultrafast": True}, "ib.json": {"label": "IB-AI"}}
+    app.lock = Lock()
+    app.speed_lock = Lock()
+    app.tailnet_lock = Lock()
+    app.tailnet_names = {"100.77.42.88": {"name": "Studio", "os": "macOS", "self": False}}
+    app.tailnet_checked = float("inf")
+    app.ingest_ok = True
+    app.auth_history = FakeHistory(alerts)
+    app.snapshot = {"proxy_ok": True, "updated_at": 1, "accounts": list(accounts), "models": {}}
+    return app
+
+
+def trace(trace_id, status=200, requested="ultrafast", effective="priority", account_name="ib.json", ingested=None):
+    now = ingested or time.time()
+    return {"trace_id": trace_id, "started_ms": int((now - 30) * 1000), "ingested_ms": int(now * 1000), "status": status,
+            "method": "POST", "path": "/v1/responses", "model": "gpt-6.1-sol", "provider": "codex",
+            "account": account_name, "requested_tier": requested, "effective_tier": effective,
+            "client_ip": "100.77.42.88", "user_agent": "codex-tui/0.154.0"}
+
+
+class SpeedPolicyTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / "tier-policy.json"
+
+    def test_fallback_defaults_on_and_toggle_preserves_the_rest_of_the_policy(self):
+        self.path.write_text(json.dumps({"ultrafast_auth_id": "fd", "fast_auth_ids": ["a"]}))
+        app = dashboard(config={"tier_policy_file": str(self.path)})
+        self.assertEqual(app.speed_policy(), {"configured": True, "editable": True, "ultrafast_fallback": True})
+        self.assertFalse(app.set_ultrafast_fallback(False)["ultrafast_fallback"])
+        self.assertEqual(json.loads(self.path.read_text()),
+                         {"ultrafast_auth_id": "fd", "fast_auth_ids": ["a"], "ultrafast_fallback": False})
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        self.assertTrue(app.set_ultrafast_fallback(True)["ultrafast_fallback"])
+        with self.assertRaises(ValueError):
+            app.set_ultrafast_fallback("yes")
+
+    def test_missing_or_incomplete_policy_is_not_editable(self):
+        self.assertFalse(dashboard().speed_policy()["editable"])
+        self.path.write_text("{}")
+        app = dashboard(config={"tier_policy_file": str(self.path)})
+        self.assertEqual(app.speed_policy(), {"configured": False, "editable": False, "ultrafast_fallback": False})
+        with self.assertRaises(ValueError):
+            app.set_ultrafast_fallback(True)
+
+
+class EventsTest(unittest.TestCase):
+    def test_fallback_detection(self):
+        self.assertTrue(is_fallback({"requested_tier": "ultrafast", "effective_tier": "priority", "account": "x"}))
+        self.assertTrue(is_fallback({"requested_tier": "ultrafast", "effective_tier": "", "account": "x"}))
+        self.assertFalse(is_fallback({"requested_tier": "ultrafast", "effective_tier": "ultrafast", "account": "x"}))
+        self.assertFalse(is_fallback({"requested_tier": "ultrafast", "effective_tier": "", "account": ""}))
+        self.assertFalse(is_fallback({"requested_tier": "priority", "effective_tier": "priority", "account": "x"}))
+
+    def test_feed_explains_fallbacks_errors_and_sign_ins_in_plain_sentences(self):
+        now = time.time()
+        rows = [trace("a" * 64, ingested=now - 5), trace("b" * 64, status=429, requested="", effective="", ingested=now - 10)]
+        alerts = [{"id": 7, "occurred_at": now - 60, "observed_at": now - 20, "provider": "codex",
+                   "label": "FD_MF", "event": "sign_in_required"}]
+        accounts = [account("FD_MF", ultrafast=True, available=False, requires_sign_in=True), account("IB-AI")]
+        feed = dashboard(rows, accounts, alerts).events(now - 3600)
+        fallback, error, signin = feed["events"]
+        self.assertEqual((fallback["kind"], fallback["severity"], fallback["served_speed"]), ("speed_fallback", "warning", "Fast"))
+        self.assertEqual(fallback["message"], "Ultrafast request for gpt-6.1-sol ran as Fast on IB-AI because FD_MF "
+                                              "couldn't take it. It still succeeded (Codex CLI on Studio).")
+        self.assertEqual(fallback["url"], "https://hub.example:8319/#traces/" + "a" * 64)
+        self.assertEqual((error["kind"], error["status"], error["fallback"]), ("request_error", 429, False))
+        self.assertIn("failed with HTTP 429 on IB-AI", error["message"])
+        self.assertEqual((signin["id"], signin["message"]), ("auth:7", "FD_MF (Codex) needs to sign in again."))
+        self.assertAlmostEqual(feed["cursor"], now - 5, places=2)
+        kinds = [issue["kind"] for issue in feed["open_issues"]]
+        self.assertEqual(kinds, ["sign_in_required", "ultrafast_degraded"])
+        self.assertIn("running as Fast", feed["open_issues"][1]["message"])
+        self.assertNotIn(".json", json.dumps(feed))
+
+    def test_cursor_is_bounded_to_a_week_and_queries_ingestion_time(self):
+        app = dashboard()
+        feed = app.events(0, 100000)
+        sql, params = app.db.calls[0]
+        self.assertIn("ingested_at > fromUnixTimestamp64Milli({since:Int64})", sql)
+        self.assertGreater(params["since"], (time.time() - 7 * 86400 - 5) * 1000)
+        self.assertEqual(params["limit"], 500)
+        self.assertEqual(feed["events"], [])
+
+    def test_hang_ups_and_path_probes_are_not_alerts(self):
+        import sqlite3
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE t (name, status, model, provider, account, requested_tier, effective_tier)")
+        db.executemany("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?, ?)", [
+            ("probe", 404, "", "", "", "", ""), ("hang-up", 499, "claude-opus-5-5", "claude", "fb.json", "", ""),
+            ("model 404", 404, "gpt-6.1-sol", "codex", "ib.json", "", ""), ("rate limit", 429, "gpt-6.1-sol", "codex", "ib.json", "", ""),
+            ("fallback", 200, "gpt-6.1-sol", "codex", "ib.json", "ultrafast", "priority"), ("fine", 200, "x", "codex", "ib.json", "", "")])
+        reported = [row[0] for row in db.execute(
+            f"SELECT name FROM t WHERE ((status >= 400 AND NOT ({NOISE_SQL})) OR ({FALLBACK_SQL})) ORDER BY rowid")]
+        self.assertEqual(reported, ["model 404", "rate limit", "fallback"])
+        app = dashboard()
+        app.events(0, 10)
+        self.assertIn(f"(status >= 400 AND NOT ({NOISE_SQL}))", app.db.calls[0][0])
+
+    def test_failed_fallback_is_reported_as_an_error_that_mentions_the_fallback(self):
+        feed = dashboard([trace("c" * 64, status=500)], [account("IB-AI")]).events(0)
+        self.assertEqual(feed["events"][0]["kind"], "request_error")
+        self.assertIn("after falling back from Ultrafast to Fast", feed["events"][0]["message"])
+
+    def test_storage_outage_is_reported_not_hidden(self):
+        app = dashboard()
+        app.ingest_ok = False
+        app.db.rows = lambda *args: (_ for _ in ()).throw(OSError("down"))
+        feed = app.events(0)
+        self.assertFalse(feed["traces_ok"])
+        self.assertEqual(feed["open_issues"][0]["kind"], "traces_unavailable")
+
+    def test_strict_mode_says_requests_are_rejected(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "policy.json"
+        path.write_text(json.dumps({"ultrafast_auth_id": "fd", "ultrafast_fallback": False}))
+        app = dashboard(accounts=[account("FD_MF", ultrafast=True, available=False), account("IB-AI")],
+                        config={"tier_policy_file": str(path)})
+        issue = app.open_issues(app.snapshot)[-1]
+        self.assertEqual((issue["kind"], issue["fallback"]), ("ultrafast_degraded", False))
+        self.assertIn("being rejected", issue["message"])
+
+    def test_trace_rows_carry_the_served_speed_of_a_fallback(self):
+        app = dashboard()
+        row = app.describe_trace({**trace("d" * 64), "account": "ib.json"})
+        self.assertEqual(row["fallback"], "Fast")
+        self.assertEqual(app.describe_trace({**trace("e" * 64, effective="ultrafast")})["fallback"], "")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -21,6 +21,8 @@ Timestamp: 2026-11-04T00:01:02.123456789-05:00
 Authorization: Bearer secret-client
 Cookie: secret-cookie
 X-Request-ID: test-request
+User-Agent: codex-tui/0.154.0 (Mac OS 26.5.2; arm64)
+X-Forwarded-For: 100.77.42.88, 127.0.0.1
 
 === REQUEST BODY ===
 {"model":"gpt-test","service_tier":"ultrafast","input":"literal secret-shaped body text"}
@@ -111,6 +113,8 @@ class TracesTest(unittest.TestCase):
         self.assertEqual(row["model"], "gpt-test")
         self.assertEqual(row["provider"], "codex")
         self.assertEqual(row["account"], "seat-id")
+        self.assertEqual(row["client_ip"], "100.77.42.88")
+        self.assertEqual(row["user_agent"], "codex-tui/0.154.0 (Mac OS 26.5.2; arm64)")
         for field in ("requested_tier", "effective_tier", "response_tier"):
             self.assertEqual(row[field], "ultrafast")
         for value in (
@@ -129,6 +133,7 @@ class TracesTest(unittest.TestCase):
         self.assertEqual(row["effective_tier"], "ultrafast")
         self.assertEqual(row["response_tier"], "ultrafast")
         self.assertEqual(row["downstream_transport"], "websocket")
+        self.assertEqual((row["client_ip"], row["user_agent"]), ("", ""))
         self.assertIn(b"Event: websocket.response", row["trace"])
         self.assertNotIn(b"secret-websocket-cookie", row["trace"])
 
@@ -150,9 +155,11 @@ class TracesTest(unittest.TestCase):
             db.fail = False
             self.assertEqual(ingest_logs(db, logs, state), (1, 0))
             self.assertEqual(ingest_logs(db, logs, state), (0, 0))
-            self.assertIn("FORMAT TabSeparated", db.calls[1][0])
-            self.assertEqual(len(db.calls[1][2].split(b"\t")), len(COLUMNS))
-            self.assertIn(b"\xff\\0\n", db.calls[1][2])
+            self.assertTrue(all("ADD COLUMN IF NOT EXISTS" in call[0] for call in db.calls[2:4]))
+            inserts = [call for call in db.calls if call[0].startswith("INSERT INTO ")]
+            self.assertEqual(len(inserts), 1)
+            self.assertEqual(len(inserts[0][2].split(b"\t")), len(COLUMNS))
+            self.assertIn(b"\xff\\0\n", inserts[0][2])
             self.assertEqual((state / "trace-ingest.sqlite3").stat().st_mode & 0o777, 0o600)
 
     def test_non_trace_logs_are_read_once_until_they_change(self):

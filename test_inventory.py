@@ -70,6 +70,7 @@ def collect_once(files, profiles=None, labels=None):
     app.auth_history = History()
     app.inventory_changed = OnePass()
     app.ultrafast_auth_ids = None
+    app.speed_lock = Lock()
     try:
         app.collect()
     except Stop:

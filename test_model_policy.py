@@ -89,6 +89,7 @@ class ModelPolicyTest(unittest.TestCase):
         app.proxy = self.proxy
         app.policy = self.policy
         app.ultrafast_auth_ids = None
+        app.speed_lock = Lock()
         app.snapshot = {'updated_at': updated_at, 'accounts': accounts}
         return app
 
@@ -118,6 +119,17 @@ class ModelPolicyTest(unittest.TestCase):
         models = app.codex_catalog('0.166.0')['models']
         self.assertEqual([model['slug'] for model in models], ['gpt-6.1-sol'])
         self.assertIn('ultrafast', [tier['id'] for tier in models[0]['service_tiers']])
+
+    def test_ultrafast_leaves_catalog_while_its_seat_needs_sign_in(self):
+        app = self.app({'ultrafast_models': ['gpt-6.1-sol']}, [
+            {'provider': 'codex', 'enabled': True, 'available': False, 'requires_sign_in': True,
+             'ultrafast': True, 'ultrafast_models': ['gpt-6.1-sol'], 'models': ['gpt-6.1-sol']},
+            {'provider': 'codex', 'enabled': True, 'available': True,
+             'ultrafast': False, 'models': ['gpt-6.1-sol']},
+        ])
+        models = app.codex_catalog('0.166.0')['models']
+        self.assertEqual([model['slug'] for model in models], ['gpt-6.1-sol'])
+        self.assertNotIn('ultrafast', [tier['id'] for tier in models[0].get('service_tiers', [])])
 
     def test_catalog_capability_order_and_speed_metadata(self):
         order = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']

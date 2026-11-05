@@ -133,6 +133,14 @@ class AuthHistory:
             started = db.execute("SELECT value FROM metadata WHERE key = 'tracking_started_at'").fetchone()[0]
         return summary, started
 
+    def alerts(self, since):
+        """Sign-in changes worth telling someone about, recorded after `since`."""
+        with self.connect() as db:
+            rows = db.execute('''SELECT id, occurred_at, observed_at, provider, label, event FROM events
+                WHERE observed_at > ? AND event IN ('sign_in_required', 'sign_in_restored', 'failed')
+                ORDER BY id DESC LIMIT 100''', (since,)).fetchall()
+            return [dict(row) for row in rows]
+
     def events(self, account='', before=0):
         with self.connect() as db:
             rows = db.execute('''SELECT id, occurred_at, observed_at, account_id, provider, label,

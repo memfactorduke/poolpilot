@@ -79,7 +79,14 @@ class RoutingTest(unittest.TestCase):
         for tier in ["auto", "default", "standard", "priority", "fast"]:
             self.assertEqual(self.select(tier, [("ordinary", "codex", 0)]), {"handled": False})
 
+    def strict(self, **extra):
+        self.policy.write_text(json.dumps({"ultrafast_auth_id": "reserve-special", "ultrafast_fallback": False, **extra}))
+
+    def body(self, result):
+        return json.loads(base64.b64decode(result["Body"]))
+
     def test_ultrafast_can_select_only_exact_eligible_reserved_credential(self):
+        self.strict()
         candidates = [("ordinary", "codex", 0), ("reserve-special", "codex", -100)]
         self.assertEqual(self.select(" ULTRAFAST ", candidates),
                          {"auth_id": "reserve-special", "handled": True})
@@ -99,6 +106,7 @@ class RoutingTest(unittest.TestCase):
         self.assertTrue(self.select("ultrafast", candidates)["reject"])
 
     def test_duplex_guard_checks_each_body_not_the_initial_turn_tier(self):
+        self.strict()
         self.assertEqual(self.intercept("ultrafast", "reserve-special"), {})
         self.assertEqual(self.intercept("default", "ordinary", initial_tier="ultrafast"), {})
         self.assertEqual(self.intercept("priority", "ordinary"), {})
@@ -107,7 +115,7 @@ class RoutingTest(unittest.TestCase):
         self.assertTrue(self.intercept(None, "ordinary", initial_tier="ultrafast")["Terminate"])
 
     def test_detected_ultrafast_list_prefers_priority_then_list_order(self):
-        self.policy.write_text(json.dumps({"ultrafast_auth_ids": ["second", "first"], "ultrafast_auth_id": "second"}))
+        self.policy.write_text(json.dumps({"ultrafast_auth_ids": ["second", "first"], "ultrafast_auth_id": "second", "ultrafast_fallback": False}))
         candidates = [("ordinary", "codex", 0), ("first", "codex", -100), ("second", "codex", -100)]
         self.assertEqual(self.select("ultrafast", candidates)["auth_id"], "second")
         self.assertEqual(self.select("ultrafast", candidates[:2])["auth_id"], "first")
@@ -117,6 +125,34 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(self.intercept("ultrafast", "ordinary")["StatusCode"], 409)
         self.policy.write_text('{"ultrafast_auth_ids": []}')
         self.assertTrue(self.select("ultrafast", candidates)["reject"])
+
+    def test_ultrafast_falls_back_to_fast_when_the_entitled_credential_is_missing(self):
+        candidates = [("ordinary", "codex", 0), ("reserve-special", "codex", -100)]
+        self.assertEqual(self.select("ultrafast", candidates)["auth_id"], "reserve-special")
+        self.assertEqual(self.select("ultrafast", candidates[:1]), {"handled": False})
+        self.assertTrue(self.select("ultrafast", [("other", "claude", 0)])["handled"] is False)
+        rewritten = self.intercept("ultrafast", "ordinary")
+        self.assertNotIn("Terminate", rewritten)
+        self.assertEqual(self.body(rewritten), {"service_tier": "priority"})
+        self.assertEqual(self.body(self.intercept(None, "ordinary", initial_tier="ultrafast")), {"service_tier": "priority"})
+        self.assertEqual(self.intercept("ultrafast", "reserve-special"), {})
+        self.assertTrue(self.intercept("ultrafast", "ordinary", to_format="claude")["Terminate"])
+
+    def test_fallback_respects_a_restricted_fast_list(self):
+        self.policy.write_text(json.dumps({"ultrafast_auth_id": "reserve-special", "fast_auth_ids": ["fast-one"]}))
+        candidates = [("ordinary", "codex", 0), ("fast-one", "codex", 0)]
+        self.assertEqual(self.select("ultrafast", candidates)["auth_id"], "fast-one")
+        self.assertTrue(self.select("ultrafast", candidates[:1])["reject"])
+        self.assertEqual(self.body(self.intercept("ultrafast", "fast-one")), {"service_tier": "priority"})
+        self.assertEqual(self.body(self.intercept("ultrafast", "ordinary")), {})
+
+    def test_fallback_keeps_the_rest_of_the_body(self):
+        result = self.call("request.intercept_after", {
+            "ToFormat": "codex", "Metadata": {"selected_auth_id": "ordinary"},
+            "Body": base64.b64encode(json.dumps({"model": "gpt-6.1-sol", "service_tier": "ultrafast", "stream": True,
+                                                 "input": [{"role": "user", "content": "a/b"}]}).encode()).decode()})
+        self.assertEqual(self.body(result), {"model": "gpt-6.1-sol", "service_tier": "priority", "stream": True,
+                                             "input": [{"role": "user", "content": "a/b"}]})
 
     def test_missing_policy_fails_closed_for_ultrafast(self):
         self.policy.unlink()

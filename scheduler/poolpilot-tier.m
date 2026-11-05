@@ -129,20 +129,20 @@ static BOOL isPremium(NSString *tier) {
     return [tier isEqualToString:@"ultrafast"] || [tier isEqualToString:@"priority"];
 }
 
+// Graceful by default: when the entitled credential can't take an Ultrafast request, serve it as Fast on
+// another credential. `"ultrafast_fallback": false` restores strict rejection. A missing policy still fails closed.
+static BOOL ultrafastFallback(NSDictionary *currentPolicy) {
+    if (allowedIDs(@"ultrafast", currentPolicy).count == 0) {
+        return NO;
+    }
+    id value = currentPolicy[@"ultrafast_fallback"];
+    return ![value isKindOfClass:[NSNumber class]] || [value boolValue];
+}
+
 static NSString *const unavailableCode = @"poolpilot_tier_unavailable";
 static NSString *const unavailableMessage = @"No eligible credential can serve the requested Codex speed. If you changed speed in a WebSocket chat, start a new chat or reconnect with full context.";
 
-static NSDictionary *pick(NSDictionary *request) {
-    NSDictionary *options = dictionary(request[@"Options"] ?: request[@"options"]);
-    NSDictionary *metadata = dictionary(options[@"Metadata"] ?: options[@"metadata"]);
-    NSString *tier = normalizeTier(metadata[@"service_tier"]);
-    if (!isPremium(tier)) {
-        return @{@"handled": @NO};
-    }
-    NSArray<NSString *> *ids = allowedIDs(tier, policy());
-    if (ids == nil) {
-        return @{@"handled": @NO};
-    }
+static NSString *bestCandidate(NSArray<NSString *> *ids, NSDictionary *request) {
     NSString *winner = nil;
     NSInteger bestPriority = NSIntegerMin;
     for (id value in array(request[@"Candidates"] ?: request[@"candidates"])) {
@@ -162,10 +162,57 @@ static NSDictionary *pick(NSDictionary *request) {
             bestPriority = priority;
         }
     }
+    return winner;
+}
+
+static NSDictionary *pick(NSDictionary *request) {
+    NSDictionary *options = dictionary(request[@"Options"] ?: request[@"options"]);
+    NSDictionary *metadata = dictionary(options[@"Metadata"] ?: options[@"metadata"]);
+    NSString *tier = normalizeTier(metadata[@"service_tier"]);
+    if (!isPremium(tier)) {
+        return @{@"handled": @NO};
+    }
+    NSDictionary *currentPolicy = policy();
+    NSArray<NSString *> *ids = allowedIDs(tier, currentPolicy);
+    if (ids == nil) {
+        return @{@"handled": @NO};
+    }
+    NSString *winner = bestCandidate(ids, request);
     if (winner != nil) {
         return @{@"handled": @YES, @"auth_id": winner};
     }
+    if ([tier isEqualToString:@"ultrafast"] && ultrafastFallback(currentPolicy)) {
+        // The after-auth guard rewrites the body to Fast for whichever credential is chosen here.
+        NSArray<NSString *> *fastIDs = allowedIDs(@"priority", currentPolicy);
+        if (fastIDs == nil) {
+            return @{@"handled": @NO};
+        }
+        NSString *fast = bestCandidate(fastIDs, request);
+        if (fast != nil) {
+            return @{@"handled": @YES, @"auth_id": fast};
+        }
+    }
     return nil;
+}
+
+// Rewrites an Ultrafast body for a credential that can't serve it: Fast when that credential may use Fast,
+// Standard otherwise. Returns nil when the body can't be rewritten safely.
+static NSDictionary *downgrade(NSDictionary *request, NSDictionary *currentPolicy, NSString *selected) {
+    NSData *raw = decodeBase64(request[@"Body"] ?: request[@"body"]);
+    id parsed = raw.length == 0 ? [NSMutableDictionary dictionary]
+        : [NSJSONSerialization JSONObjectWithData:raw options:NSJSONReadingMutableContainers error:nil];
+    if (![parsed isKindOfClass:[NSMutableDictionary class]]) {
+        return nil;
+    }
+    NSMutableDictionary *body = parsed;
+    NSArray<NSString *> *fastIDs = allowedIDs(@"priority", currentPolicy);
+    if (fastIDs == nil || [fastIDs containsObject:selected]) {
+        body[@"service_tier"] = @"priority";
+    } else {
+        [body removeObjectForKey:@"service_tier"];
+    }
+    NSData *rewritten = [NSJSONSerialization dataWithJSONObject:body options:NSJSONWritingWithoutEscapingSlashes error:nil];
+    return rewritten == nil ? nil : @{@"Body": [rewritten base64EncodedStringWithOptions:0]};
 }
 
 static NSDictionary *guard(NSDictionary *request) {
@@ -178,13 +225,21 @@ static NSDictionary *guard(NSDictionary *request) {
     if (!isPremium(tier)) {
         return @{};
     }
-    NSArray<NSString *> *ids = allowedIDs(tier, policy());
+    NSDictionary *currentPolicy = policy();
+    NSArray<NSString *> *ids = allowedIDs(tier, currentPolicy);
     if (ids == nil) {
         return @{};
     }
     NSString *format = string(request[@"ToFormat"] ?: request[@"to_format"]).lowercaseString;
-    if ([format isEqualToString:@"codex"] && [ids containsObject:string(metadata[@"selected_auth_id"])]) {
+    NSString *selected = string(metadata[@"selected_auth_id"]);
+    if ([format isEqualToString:@"codex"] && [ids containsObject:selected]) {
         return @{};
+    }
+    if ([format isEqualToString:@"codex"] && [tier isEqualToString:@"ultrafast"] && ultrafastFallback(currentPolicy)) {
+        NSDictionary *rewritten = downgrade(request, currentPolicy, selected);
+        if (rewritten != nil) {
+            return rewritten;
+        }
     }
     NSDictionary *error = @{@"error": @{
         @"message": @"This request is pinned to a credential that cannot serve the requested Codex speed. Start a new chat or reconnect with full context.",
@@ -205,7 +260,7 @@ static NSDictionary *registration(void) {
         @"schema_version": @10,
         @"metadata": @{
             @"name": @"poolpilot-tier",
-            @"version": @"0.1.0",
+            @"version": @"0.2.0",
             @"Author": @"PoolPilot",
             @"GitHubRepository": @"https://github.com/router-for-me/CLIProxyAPI",
             @"ConfigFields": @[@{
