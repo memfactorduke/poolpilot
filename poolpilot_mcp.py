@@ -52,7 +52,8 @@ TOOLS = [
     {
         "name": "poolpilot_status",
         "description": ("What's wrong with the PoolPilot hub right now (open issues), recent errors and fallbacks, and the share of "
-                        "requests in the last 7 and 30 days that ran at a different speed, model or effort than asked."),
+                        "requests in the last 7 and 30 days that ran at a different speed, model or effort than asked, and "
+                        "tokens per second by model and by the speed asked for versus the speed the provider served."),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
 ]
@@ -111,8 +112,10 @@ def run_tool(name, arguments):
         recent = [f"- {event['message']}" for event in result["events"][:20]]
         windows = (result.get("request_fidelity") or {}).get("windows") or {}
         served = [f"- {window['message']}" for window in windows.values()]
+        speeds = [f"- {group['message']}" for group in ((result.get("speeds") or {}).get("groups") or [])]
         return "\n".join(["Open issues:", *issues, *(["Recent events:", *recent] if recent else []),
-                          *(["Served as requested:", *served] if served else [])]), result
+                          *(["Served as requested:", *served] if served else []),
+                          *(["Speed by model, asked vs. served by the provider:", *speeds] if speeds else [])]), result
     raise KeyError(name)
 
 

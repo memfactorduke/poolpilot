@@ -65,3 +65,6 @@ ALTER TABLE poolpilot.traces MODIFY TTL toDateTime(started_at) + INTERVAL 14 DAY
 
 -- The dashboard warns before the data disk fills.
 GRANT SELECT ON system.disks TO poolpilot_traces;
+
+-- Per-turn speeds (speeds.py). The dashboard creates and fills the table.
+GRANT SELECT, INSERT, CREATE TABLE ON poolpilot.turn_speeds TO poolpilot_traces;

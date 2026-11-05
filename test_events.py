@@ -52,6 +52,8 @@ def dashboard(rows=(), accounts=(), alerts=(), config=None):
     app.auth_history = FakeHistory(alerts)
     app.snapshot = {"proxy_ok": True, "updated_at": 1, "accounts": list(accounts), "models": {}}
     app.request_fidelity = lambda force=False: None  # RequestFidelityTest covers the real query
+    app.speeds_ready = False
+    app.speed_report_cache = (0.0, None)
     return app
 
 
@@ -237,6 +239,40 @@ class RequestFidelityTest(unittest.TestCase):
         self.assertIsNone(empty["since"])
         self.assertIsNone(empty["windows"]["30d"]["percent"])
         self.assertEqual(empty["windows"]["30d"]["message"], "No requests reached a provider in the last 30 days.")
+
+
+class SpeedReportTest(unittest.TestCase):
+    def row(self, requested, served, **windows):
+        row = {"provider": "codex", "model": "gpt-6.1-sol", "requested_speed": requested, "served_speed": served}
+        for key in ("24h", "7d"):
+            values = windows.get(key, {})
+            for column in ("turns", "gen_tokens", "gen_ms", "tokens", "total_ms"):
+                row[f"{column}_{key}"] = str(values.get(column, 0))
+            row[f"ttft_{key}"] = values.get("ttft", "nan")
+        return row
+
+    def test_rates_are_token_weighted_and_say_what_was_served(self):
+        week = {"turns": 120, "gen_tokens": 30000, "gen_ms": 1000000, "tokens": 30000, "total_ms": 2000000, "ttft": 9034.0}
+        app = dashboard([self.row("ultrafast", "standard", **{"7d": week}),
+                         self.row("standard", "standard", **{"24h": {"turns": 3}}),
+                         self.row("fast", "fast", **{"24h": {"turns": 2, "tokens": 900, "total_ms": 9000},
+                                                     "7d": {"turns": 2, "tokens": 900, "total_ms": 9000}})])
+        app.speeds_ready = True
+        groups = app.optional_speed_report()["groups"]
+        self.assertEqual(len(groups), 2, "groups with no turns in 7 days are left out")
+        slow, fast = groups
+        self.assertEqual(slow["windows"]["7d"], {"turns": 120, "tps": 30.0, "end_to_end_tps": 15.0, "ttft_ms": 9034})
+        self.assertIsNone(slow["windows"]["24h"]["tps"])
+        self.assertEqual(slow["message"], "gpt-6.1-sol (asked Ultrafast, served Standard): 30.0 tokens/s over 120 turns in the last 7 days.")
+        self.assertEqual(fast["message"], "gpt-6.1-sol (Fast): 100.0 tokens/s end to end over 2 turns in the last 7 days.")
+        self.assertIsNone(fast["windows"]["7d"]["ttft_ms"])
+        self.assertIn("FINAL", app.db.calls[0][0])
+        app.optional_speed_report()
+        self.assertEqual(len(app.db.calls), 1, "cached")
+
+    def test_no_table_yet_means_no_report(self):
+        self.assertIsNone(dashboard().optional_speed_report())
+
 
 
 if __name__ == "__main__":

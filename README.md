@@ -96,12 +96,25 @@ docker exec poolpilot-clickhouse clickhouse-client --query "OPTIMIZE TABLE poolp
 
 The backfill rewrites only the narrow `trace_metadata` rows, keeping each row's ingestion time, so the event feed doesn't deliver old events again. Rerun it after any backfill of `trace_metadata` from `traces`.
 
+## Speed by model
+
+The Traces page has a "Speed by model" table: output tokens per second for each model, by the speed the client asked for and the speed the provider says it served. OpenAI reports the served speed as `service_tier` and Anthropic as `usage.speed`. So an Ultrafast request that reached the Ultrafast account but ran at Standard speed shows up as "asked Ultrafast, served Standard". The hub-side counts in [Served as requested](#served-as-requested) can't see that.
+
+Every completed turn is saved to `turn_speeds`, one row per turn: model, account, asked and served speed, output and reasoning tokens, time to first output, generation time and total time. WebSocket traces timestamp every event, so their rate is output tokens over the time from first output to completion. HTTP traces record only when the request started and when its trace file was written, so their rate is end to end, marked `*`. Rates are token-weighted over turns of at least 50 tokens. `GET /api/stats` and the event feed return them as `speeds`, each group with a relayable `message`. The MCP `poolpilot_status` tool reads them out.
+
+The dashboard creates `turn_speeds` itself once its ClickHouse user has the grant in `clickhouse/trace_metadata.sql`. A turn speed that fails to save never holds up its trace. To measure WebSocket traces stored before the table existed:
+
+```sh
+python3 dashboard.py /absolute/private/path/dashboard.json --speed-backfill
+```
+
 ## Event feed
 
 `GET /api/events?since=<unix seconds>&limit=<1-500>` returns:
 - `open_issues`: what is wrong right now, worst first.
 - `events`: request errors, speed fallbacks and sign-in changes recorded after `since`, newest first.
 - `request_fidelity`: the share of requests that didn't run as asked in the last 7 and 30 days; see [Served as requested](#served-as-requested).
+- `speeds`: tokens per second by model and speed, asked versus served, over 24 hours and 7 days; see [Speed by model](#speed-by-model).
 
 Every item has a `message` sentence written to be relayed as is, for example: "Ultrafast request for gpt-6.1-sol ran as Fast on IB-AI because FD_MF couldn't take it. It still succeeded (Codex CLI on Mem’s Mac Studio)." Each event also has:
 - `kind`: `request_error`, `speed_fallback`, `sign_in_required`, `sign_in_restored` or `failed`

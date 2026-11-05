@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
+import speeds
 import traces
 from reauth import Reauth, ReauthError
 from model_policy import ModelPolicy, excluded
@@ -47,6 +48,11 @@ EVENT_WINDOW = 7 * 86400
 # "Served as requested" windows, in days, and how long one ClickHouse read of them is reused.
 FIDELITY_WINDOWS = {"7d": 7, "30d": 30}
 FIDELITY_CACHE_SECONDS = 300
+SPEED_WINDOWS = {"24h": 1, "7d": 7}
+SPEED_CACHE_SECONDS = 120
+# Turns shorter than this are mostly fixed overhead, so they say little about generation speed.
+SPEED_MIN_TOKENS = 50
+SPEED_LABELS = {"standard": "Standard", "fast": "Fast", "ultrafast": "Ultrafast", "flex": "Flex", "": "Not reported"}
 
 
 def percent_of(part, whole):
@@ -68,6 +74,16 @@ def fidelity_message(window):
         text += (f" {window['ultrafast_percent']}% of Ultrafast requests ({window['ultrafast_fell_back']:,} of "
                  f"{window['ultrafast']:,}) ran as Fast.")
     return text
+
+
+def speed_message(group):
+    """One relayable sentence for a speed group's last 7 days."""
+    window = group["windows"]["7d"]
+    asked, served = SPEED_LABELS.get(group["requested"], group["requested"]), SPEED_LABELS.get(group["served"], group["served"])
+    how = f"asked {asked}, served {served}" if served != asked else asked
+    rate = window["tps"] if window["tps"] is not None else window["end_to_end_tps"]
+    kind = "tokens/s" if window["tps"] is not None else "tokens/s end to end"
+    return f"{group['model']} ({how}): {rate} {kind} over {window['turns']:,} turns in the last 7 days."
 
 
 def tier_name(tier):
@@ -344,6 +360,9 @@ class Dashboard:
             self.labels = {**json.loads(self.labels_file.read_text()), **self.labels}
         self.speed_lock = Lock()
         self.fidelity_cache = (0.0, None)
+        self.speeds_ready = False
+        self.speed_report_cache = (0.0, None)
+        self.speed_failures = 0
         self.tailnet_lock = Lock()
         self.tailnet_names = {}
         self.tailnet_checked = float("-inf")
@@ -615,7 +634,14 @@ class Dashboard:
                 if not self.db_ready:
                     traces.init_schema(self.db)
                     self.db_ready = True
-                imported, self.deferred_oversize_traces = traces.ingest_logs(self.db, self.logs, self.state)
+                if not self.speeds_ready:
+                    try:
+                        speeds.init_schema(self.db)
+                        self.speeds_ready = True
+                    except OSError as error:
+                        print(f"Turn speed table unavailable: {type(error).__name__}", file=sys.stderr, flush=True)
+                imported, self.deferred_oversize_traces = traces.ingest_logs(
+                    self.db, self.logs, self.state, self.record_speeds if self.speeds_ready else None)
                 if imported:
                     self.last_import = int(time.time())
                 self.record_ingest(True)
@@ -624,6 +650,15 @@ class Dashboard:
                 print(f"Trace ingestion failed: {type(error).__name__}", file=sys.stderr, flush=True)
             self.check_storage_space()
             time.sleep(3)
+
+    def record_speeds(self, trace, raw, modified_ns):
+        """Save a trace's per-turn speeds. A failure here never holds up the trace itself."""
+        try:
+            speeds.insert(self.db, speeds.turn_rows(trace, raw, modified_ns))
+        except Exception as error:
+            self.speed_failures += 1
+            if self.speed_failures in (1, 10) or self.speed_failures % 1000 == 0:
+                print(f"Turn speed not saved ({self.speed_failures}): {type(error).__name__}", file=sys.stderr, flush=True)
 
     def record_ingest(self, ok, now=None):
         now = time.time() if now is None else now
@@ -976,6 +1011,59 @@ class Dashboard:
         self.fidelity_cache = (time.time(), result)
         return result
 
+    def optional_speed_report(self):
+        try:
+            return self.speed_report() if self.speeds_ready else None
+        except (OSError, ValueError, KeyError):
+            return None
+
+    def speed_report(self, force=False):
+        """Output tokens per second by provider, model, the speed asked for and the speed the provider served.
+
+        `tps` is generation speed: output tokens over the time from first output to completion, which only
+        WebSocket traces can measure. `end_to_end_tps` divides by the whole turn, queueing and prompt included,
+        and covers HTTP traces too. Both are token-weighted, over turns with at least SPEED_MIN_TOKENS tokens."""
+        cached_at, cached = self.speed_report_cache
+        if cached is not None and not force and time.time() - cached_at < SPEED_CACHE_SECONDS:
+            return cached
+        columns = []
+        for key, days in SPEED_WINDOWS.items():
+            window = f"started_at >= now() - INTERVAL {days} DAY"
+            columns += [f"countIf({window}) AS turns_{key}",
+                        f"sumIf(output_tokens, {window} AND generation_ms > 0) AS gen_tokens_{key}",
+                        f"sumIf(generation_ms, {window} AND generation_ms > 0) AS gen_ms_{key}",
+                        f"sumIf(output_tokens, {window}) AS tokens_{key}",
+                        f"sumIf(total_ms, {window}) AS total_ms_{key}",
+                        f"quantileIf(0.5)(ttft_ms, {window} AND ttft_ms > 0) AS ttft_{key}"]
+        rows = self.db.rows(f"""
+            SELECT provider, model, requested_speed, served_speed, {', '.join(columns)}
+            FROM {speeds.SPEED_TABLE} FINAL
+            WHERE started_at >= now() - INTERVAL {max(SPEED_WINDOWS.values())} DAY
+              AND output_tokens >= {SPEED_MIN_TOKENS} AND model != ''
+            GROUP BY provider, model, requested_speed, served_speed
+            ORDER BY provider, model, requested_speed, served_speed
+            SETTINGS max_threads = 1, max_block_size = 4096""")
+        groups = []
+        for row in rows:
+            group = {"provider": row["provider"], "model": row["model"], "requested": row["requested_speed"],
+                     "served": row["served_speed"], "windows": {}}
+            for key in SPEED_WINDOWS:
+                turns = int(row[f"turns_{key}"])
+                gen_ms, total_ms = int(row[f"gen_ms_{key}"]), int(row[f"total_ms_{key}"])
+                ttft = float(row[f"ttft_{key}"] or 0)
+                group["windows"][key] = {
+                    "turns": turns,
+                    "tps": round(int(row[f"gen_tokens_{key}"]) * 1000 / gen_ms, 1) if gen_ms else None,
+                    "end_to_end_tps": round(int(row[f"tokens_{key}"]) * 1000 / total_ms, 1) if total_ms else None,
+                    "ttft_ms": round(ttft) if turns and math.isfinite(ttft) and ttft > 0 else None,
+                }
+            if group["windows"]["7d"]["turns"]:
+                group["message"] = speed_message(group)
+                groups.append(group)
+        result = {"min_tokens": SPEED_MIN_TOKENS, "groups": groups}
+        self.speed_report_cache = (time.time(), result)
+        return result
+
     def open_issues(self, snapshot):
         """What is wrong right now, worst first, in sentences a person or a bot can relay as is."""
         issues = []
@@ -1094,8 +1182,13 @@ class Dashboard:
             fidelity = self.request_fidelity() if traces_ok else None
         except (OSError, ValueError, KeyError):
             fidelity = None
+        try:
+            speed_report = self.speed_report() if traces_ok and self.speeds_ready else None
+        except (OSError, ValueError, KeyError):
+            speed_report = None
         return {"generated_at": now, "cursor": cursor, "traces_ok": traces_ok,
-                "open_issues": self.open_issues(snapshot), "events": items[:limit], "request_fidelity": fidelity}
+                "open_issues": self.open_issues(snapshot), "events": items[:limit], "request_fidelity": fidelity,
+                "speeds": speed_report}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1188,7 +1281,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('Invalid history filter')
                 self.respond(200, self.app.auth_history.events(account, int(before)))
             elif path.path == "/api/stats":
-                self.respond(200, {**self.app.stats(), "request_fidelity": self.app.request_fidelity()})
+                self.respond(200, {**self.app.stats(), "request_fidelity": self.app.request_fidelity(),
+                                   "speeds": self.app.optional_speed_report()})
             elif path.path == "/api/routing":
                 self.respond(200, self.app.routing(parse_qs(path.query).get("window", ["1h"])[0]))
             elif re.fullmatch(r'/api/reauth/[A-Za-z0-9_-]{43}', path.path):
@@ -1302,10 +1396,15 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("config", type=Path)
+    parser.add_argument("--speed-backfill", action="store_true",
+                        help="save per-turn speeds for WebSocket traces ingested before they were measured, then exit")
     parser.add_argument("--fidelity-backfill", action="store_true",
                         help="print trace_metadata rows with turn counts for older traces, then exit")
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
+    if args.speed_backfill:
+        print(f"Saved {speeds.backfill(ClickHouse(config['clickhouse']), traces.trace_row):,} turns.")
+        return
     if args.fidelity_backfill:
         for row in traces.fidelity_backfill_rows(ClickHouse(config["clickhouse"])):
             print(json.dumps(row))

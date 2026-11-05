@@ -400,8 +400,10 @@ def _state_connection(state_dir):
     return connection
 
 
-def ingest_logs(db, logs_dir, state_dir):
+def ingest_logs(db, logs_dir, state_dir, on_trace=None):
     """Insert complete new trace files, acknowledging each only after a successful insert.
+
+    `on_trace(row, raw, modified_ns)` runs before each insert, for data derived from the trace; it must not raise.
 
     Use `FROM traces FINAL` in read queries to collapse a duplicate that can follow
     an ambiguous HTTP success or a crash before the SQLite commit.
@@ -451,6 +453,8 @@ def ingest_logs(db, logs_dir, state_dir):
                     connection.execute(
                         "INSERT OR REPLACE INTO acknowledged VALUES (?, ?, ?, ?, ?, ?)", (key, *identity, ""))
                     continue
+                if on_trace is not None:
+                    on_trace(row, raw, meta.st_mtime_ns)
                 payload = b"\t".join(_tsv(row[column]) for column in COLUMNS) + b"\n"
                 db.query(_INSERT, data=payload)
                 connection.execute(
@@ -461,6 +465,11 @@ def ingest_logs(db, logs_dir, state_dir):
     finally:
         connection.close()
     return imported, deferred
+
+
+def trace_row(raw):
+    """Metadata for a trace read back from ClickHouse. Its `trace_id` is not the stored one: the body was redacted."""
+    return _row("backfill.log", raw, 0)
 
 
 def fidelity_backfill_rows(db):

@@ -224,6 +224,13 @@
     <label class="search push"><svg class="i sm" aria-hidden="true"><use href="#i-search"/></svg><input id="trace-model" type="search" placeholder="Exact model ID, then Enter" aria-label="Filter by exact model ID" autocomplete="off" spellcheck="false"></label>
   </div>
   <div class="tiles" id="fidelity-tiles" hidden></div>
+  <div class="card gap-below" id="speed-card" hidden>
+    <div class="cardh"><h2>Speed by model</h2><span class="muted small" id="speed-meta"></span></div>
+    <div class="tbl-wrap"><table class="tbl">
+      <thead><tr><th>Model</th><th>Asked for</th><th>Served as</th><th class="num">Tokens/s · 24 h</th><th class="num">Tokens/s · 7 days</th><th class="num">First output · 7 days</th><th class="num">Turns · 7 days</th></tr></thead>
+      <tbody id="speed-rows"></tbody>
+    </table></div>
+  </div>
   <div class="card gap-below">
     <div class="strip">
       <div class="strip-h"><b>Requests per minute</b><span class="muted" id="strip-meta"></span>

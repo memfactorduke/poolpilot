@@ -1474,6 +1474,34 @@ function renderFidelityTiles() {
     tile("Ultrafast ran as Fast · 7 days", share(week.ultrafast_percent), `${formatCount(week.ultrafast_fell_back)} of ${formatCount(week.ultrafast)} Ultrafast`, week.message));
 }
 
+// Generation speed by model and speed, from /api/stats. "Served as" is what the provider reported, so an
+// Ultrafast request that ran at Standard speed shows up here even when the hub sent it to the right account.
+const SPEED_NAME = {standard: "Standard", fast: "Fast", ultrafast: "Ultrafast", flex: "Flex", "": "Not reported"};
+
+function renderSpeeds() {
+  const card = element("speed-card");
+  const report = stats?.speeds;
+  card.hidden = !report?.groups?.length;
+  if (card.hidden) return;
+  const rate = (window) => window.tps !== null ? h("span", {text: window.tps.toFixed(1)})
+    : window.end_to_end_tps !== null ? h("span", {title: "End to end, including time before the first token. HTTP traces don't time the first token.", text: `${window.end_to_end_tps.toFixed(1)}*`})
+    : h("span", {class: "muted", text: "—"});
+  const seconds = (ms) => ms === null ? h("span", {class: "muted", text: "—"}) : h("span", {text: `${(ms / 1000).toFixed(1)} s`});
+  element("speed-meta").textContent = `Output tokens per second, from first output to completion, on turns of at least ${report.min_tokens} tokens. * end to end`;
+  element("speed-rows").replaceChildren(...report.groups.map((group) => {
+    const day = group.windows["24h"], week = group.windows["7d"];
+    const off = group.served && group.served !== group.requested;
+    return h("tr", {title: group.message},
+      h("td", {}, h("span", {class: "mono", text: group.model})),
+      h("td", {text: SPEED_NAME[group.requested] ?? group.requested}),
+      h("td", {}, h("span", {class: off ? "served-off" : "", text: SPEED_NAME[group.served] ?? group.served})),
+      h("td", {class: "num"}, day.turns ? rate(day) : h("span", {class: "muted", text: "—"})),
+      h("td", {class: "num"}, rate(week)),
+      h("td", {class: "num"}, seconds(week.ttft_ms)),
+      h("td", {class: "num", text: formatCount(week.turns)}));
+  }));
+}
+
 function renderTraceChrome() {
   if (!snapshot) return;
   const [size, unit] = gigabytes(stats?.bytes);
@@ -1487,6 +1515,7 @@ function renderTraceChrome() {
   toggle.replaceChildren(icon(traceLive ? "pause" : "play", "i sm"));
   for (const button of element("trace-provider").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.dataset.provider === traceProvider));
   renderFidelityTiles();
+  renderSpeeds();
   renderStrip();
 }
 
