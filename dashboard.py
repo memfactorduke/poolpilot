@@ -79,8 +79,7 @@ def fidelity_message(window):
 def speed_message(group):
     """One relayable sentence for a speed group's last 7 days."""
     window = group["windows"]["7d"]
-    asked, served = SPEED_LABELS.get(group["requested"], group["requested"]), SPEED_LABELS.get(group["served"], group["served"])
-    how = f"asked {asked}, served {served}" if served != asked else asked
+    how = SPEED_LABELS.get(group["requested"], group["requested"])
     rate = window["tps"] if window["tps"] is not None else window["end_to_end_tps"]
     kind = "tokens/s" if window["tps"] is not None else "tokens/s end to end"
     return f"{group['model']} ({how}): {rate} {kind} over {window['turns']:,} turns in the last 7 days."
@@ -1018,7 +1017,10 @@ class Dashboard:
             return None
 
     def speed_report(self, force=False):
-        """Output tokens per second by provider, model, the speed asked for and the speed the provider served.
+        """Output tokens per second by provider, model and the speed asked for.
+
+        The measured rate is the only reliable sign of the speed actually delivered: OpenAI reports
+        `service_tier: "default"` even for Ultrafast responses that streamed at 300+ tokens/s.
 
         `tps` is generation speed: output tokens over the time from first output to completion, which only
         WebSocket traces can measure. `end_to_end_tps` divides by the whole turn, queueing and prompt included,
@@ -1036,17 +1038,17 @@ class Dashboard:
                         f"sumIf(total_ms, {window}) AS total_ms_{key}",
                         f"quantileIf(0.5)(ttft_ms, {window} AND ttft_ms > 0) AS ttft_{key}"]
         rows = self.db.rows(f"""
-            SELECT provider, model, requested_speed, served_speed, {', '.join(columns)}
+            SELECT provider, model, requested_speed, {', '.join(columns)}
             FROM {speeds.SPEED_TABLE} FINAL
             WHERE started_at >= now() - INTERVAL {max(SPEED_WINDOWS.values())} DAY
               AND output_tokens >= {SPEED_MIN_TOKENS} AND model != ''
-            GROUP BY provider, model, requested_speed, served_speed
-            ORDER BY provider, model, requested_speed, served_speed
+            GROUP BY provider, model, requested_speed
+            ORDER BY provider, model, requested_speed
             SETTINGS max_threads = 1, max_block_size = 4096""")
         groups = []
         for row in rows:
             group = {"provider": row["provider"], "model": row["model"], "requested": row["requested_speed"],
-                     "served": row["served_speed"], "windows": {}}
+                     "windows": {}}
             for key in SPEED_WINDOWS:
                 turns = int(row[f"turns_{key}"])
                 gen_ms, total_ms = int(row[f"gen_ms_{key}"]), int(row[f"total_ms_{key}"])

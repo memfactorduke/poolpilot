@@ -1474,8 +1474,8 @@ function renderFidelityTiles() {
     tile("Ultrafast ran as Fast · 7 days", share(week.ultrafast_percent), `${formatCount(week.ultrafast_fell_back)} of ${formatCount(week.ultrafast)} Ultrafast`, week.message));
 }
 
-// Generation speed by model and speed, from /api/stats. "Served as" is what the provider reported, so an
-// Ultrafast request that ran at Standard speed shows up here even when the hub sent it to the right account.
+// Generation speed by model and requested speed, from /api/stats. The measured rate is what shows whether a speed
+// was delivered: OpenAI reports "default" as the served tier even for Ultrafast responses that ran at full speed.
 const SPEED_NAME = {standard: "Standard", fast: "Fast", ultrafast: "Ultrafast", flex: "Flex", "": "Not reported"};
 
 function renderSpeeds() {
@@ -1490,11 +1490,9 @@ function renderSpeeds() {
   element("speed-meta").textContent = `Output tokens per second, from first output to completion, on turns of at least ${report.min_tokens} tokens. * end to end`;
   element("speed-rows").replaceChildren(...report.groups.map((group) => {
     const day = group.windows["24h"], week = group.windows["7d"];
-    const off = group.served && group.served !== group.requested;
     return h("tr", {title: group.message},
       h("td", {}, h("span", {class: "mono", text: group.model})),
       h("td", {text: SPEED_NAME[group.requested] ?? group.requested}),
-      h("td", {}, h("span", {class: off ? "served-off" : "", text: SPEED_NAME[group.served] ?? group.served})),
       h("td", {class: "num"}, day.turns ? rate(day) : h("span", {class: "muted", text: "—"})),
       h("td", {class: "num"}, rate(week)),
       h("td", {class: "num"}, seconds(week.ttft_ms)),

@@ -53,7 +53,7 @@ TOOLS = [
         "name": "poolpilot_status",
         "description": ("What's wrong with the PoolPilot hub right now (open issues), recent errors and fallbacks, and the share of "
                         "requests in the last 7 and 30 days that ran at a different speed, model or effort than asked, and "
-                        "tokens per second by model and by the speed asked for versus the speed the provider served."),
+                        "measured tokens per second by model and requested speed."),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
 ]
@@ -115,7 +115,7 @@ def run_tool(name, arguments):
         speeds = [f"- {group['message']}" for group in ((result.get("speeds") or {}).get("groups") or [])]
         return "\n".join(["Open issues:", *issues, *(["Recent events:", *recent] if recent else []),
                           *(["Served as requested:", *served] if served else []),
-                          *(["Speed by model, asked vs. served by the provider:", *speeds] if speeds else [])]), result
+                          *(["Measured speed by model and requested speed:", *speeds] if speeds else [])]), result
     raise KeyError(name)
 
 

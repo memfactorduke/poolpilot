@@ -243,7 +243,7 @@ class RequestFidelityTest(unittest.TestCase):
 
 class SpeedReportTest(unittest.TestCase):
     def row(self, requested, served, **windows):
-        row = {"provider": "codex", "model": "gpt-6.1-sol", "requested_speed": requested, "served_speed": served}
+        row = {"provider": "codex", "model": "gpt-6.1-sol", "requested_speed": requested}
         for key in ("24h", "7d"):
             values = windows.get(key, {})
             for column in ("turns", "gen_tokens", "gen_ms", "tokens", "total_ms"):
@@ -263,7 +263,7 @@ class SpeedReportTest(unittest.TestCase):
         slow, fast = groups
         self.assertEqual(slow["windows"]["7d"], {"turns": 120, "tps": 30.0, "end_to_end_tps": 15.0, "ttft_ms": 9034})
         self.assertIsNone(slow["windows"]["24h"]["tps"])
-        self.assertEqual(slow["message"], "gpt-6.1-sol (asked Ultrafast, served Standard): 30.0 tokens/s over 120 turns in the last 7 days.")
+        self.assertEqual(slow["message"], "gpt-6.1-sol (Ultrafast): 30.0 tokens/s over 120 turns in the last 7 days.")
         self.assertEqual(fast["message"], "gpt-6.1-sol (Fast): 100.0 tokens/s end to end over 2 turns in the last 7 days.")
         self.assertIsNone(fast["windows"]["7d"]["ttft_ms"])
         self.assertIn("FINAL", app.db.calls[0][0])
