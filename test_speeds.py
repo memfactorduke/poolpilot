@@ -82,6 +82,9 @@ class SpeedTest(unittest.TestCase):
                          (900, 100, 10000, 0))
         self.assertEqual((turn["input_tokens"], turn["cached_input_tokens"]), (9512, 9000))
         self.assertEqual(speeds.turn_rows(row, raw, 0), [], "no finish time, no speed")
+        [untimed] = speeds.turn_rows(row, raw, 0, untimed=True)
+        self.assertEqual((untimed["input_tokens"], untimed["output_tokens"], untimed["total_ms"], untimed["started_at"]),
+                         (9512, 900, 0, "2026-11-05 02:44:40.000"))
 
     def test_failed_traces_have_no_turns(self):
         raw = websocket_trace()
@@ -109,9 +112,8 @@ class BackfillTest(unittest.TestCase):
                 if "FROM turn_speeds" in sql:
                     return [{"trace_id": "aa", "input_tokens": "0", "done_ms": str(started_ms + 10000)},
                             {"trace_id": "bb", "input_tokens": "7", "done_ms": "1"}]
-                if "websocket" in sql:
-                    return [{"trace_id": "cc", "size_bytes": "10"}, {"trace_id": "bb", "size_bytes": "10"}]
-                return [{"trace_id": "aa", "size_bytes": "10"}, {"trace_id": "bb", "size_bytes": "10"}]
+                return [{"trace_id": "cc", "size_bytes": "10"}, {"trace_id": "bb", "size_bytes": "10"},
+                        {"trace_id": "aa", "size_bytes": "10"}]
 
             def query(self, sql, params=None, data=None):
                 if data is not None:
@@ -128,8 +130,8 @@ class BackfillTest(unittest.TestCase):
         original = speeds.turn_rows
         seen = {}
 
-        def fake_turn_rows(trace, raw, modified_ns):
-            seen[trace["trace_id"]] = modified_ns
+        def fake_turn_rows(trace, raw, modified_ns, untimed=False):
+            seen[trace["trace_id"]] = (modified_ns, untimed)
             return [{"trace_id": trace["trace_id"]}]
         speeds.turn_rows = fake_turn_rows
         try:
@@ -138,8 +140,8 @@ class BackfillTest(unittest.TestCase):
         finally:
             speeds.turn_rows = original
         self.assertEqual(db.asked, ["['cc','aa']"], "bb already has input; one batch for the rest")
-        self.assertEqual(seen, {"cc": 0, "aa": (started_ms + 10000) * 1_000_000},
-                         "a recorded HTTP turn keeps the finish time it was first saved with")
+        self.assertEqual(seen, {"cc": (0, True), "aa": ((started_ms + 10000) * 1_000_000, False)},
+                         "a new trace is saved untimed; a recorded HTTP turn keeps the finish time it was saved with")
 
 
 if __name__ == "__main__":

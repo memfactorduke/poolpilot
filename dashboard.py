@@ -1089,6 +1089,7 @@ class Dashboard:
             FROM {speeds.SPEED_TABLE} FINAL
             WHERE started_at >= now() - INTERVAL {max(SPEED_WINDOWS.values())} DAY
               AND output_tokens >= {SPEED_MIN_TOKENS} AND model != ''
+              AND total_ms > 0
             GROUP BY provider, model, requested_speed
             ORDER BY provider, model, requested_speed
             SETTINGS max_threads = 1, max_block_size = 4096""")

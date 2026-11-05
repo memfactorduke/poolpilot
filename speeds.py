@@ -223,19 +223,22 @@ def _http_turn(raw, sections, modified_ns):
                 if prompt:  # Anthropic counts input at message_start; later events may repeat it or report 0
                     used, cached = prompt, hit
                 served, upstream_model = speed or served, model or upstream_model
-    if not output or not modified_ns:
+    if not output:
         return []
     first_request = next((_TIMESTAMP.search(section) for label, section in sections
                           if label.startswith(b"API REQUEST") and _TIMESTAMP.search(section)), None)
     asked = _parse_time(first_request.group(1)) if first_request else None
-    done = datetime.fromtimestamp(modified_ns / 1e9, timezone.utc)
+    done = datetime.fromtimestamp(modified_ns / 1e9, timezone.utc) if modified_ns else None
     model = body.get("model") if isinstance(body.get("model"), str) else ""
     return [{"asked": asked, "first": None, "done": done, "model": model or upstream_model, "requested": requested,
              "output": output, "reasoning": reasoning, "served": served, "input": used, "cached": cached}]
 
 
-def turn_rows(trace, raw, modified_ns):
-    """`turn_speeds` rows for a successful trace. `trace` is the row traces.py built for it."""
+def turn_rows(trace, raw, modified_ns, untimed=False):
+    """`turn_speeds` rows for a successful trace. `trace` is the row traces.py built for it.
+
+    A turn without a finish time is skipped unless `untimed`, which saves it with its token counts and every
+    duration 0, for token totals only (the speed report ignores turns with no total time)."""
     if trace["status"] not in (101, 200):
         return []
     sections = _sections(raw)
@@ -244,7 +247,7 @@ def turn_rows(trace, raw, modified_ns):
     attempts = _attempts(raw)
     rows = []
     for index, turn in enumerate(turns):
-        if turn["asked"] is None or turn["done"] is None:
+        if turn["asked"] is None or (turn["done"] is None and not untimed):
             continue
         provider, account = _account_at(attempts, turn["done"], (trace["provider"], trace["account"]))
         rows.append({
@@ -268,24 +271,22 @@ _BACKFILL_BATCH_BYTES = 8 * 1024 * 1024  # trace bytes per read; ClickHouse is c
 
 
 def backfill(db, trace_row):
-    """Save turns for WebSocket traces stored before turns were recorded, and add input token counts to turns
-    recorded before those were. Returns the number of turns saved.
+    """Save turns for traces stored before turns were recorded, and add input token counts to turns recorded
+    before those were. Returns the number of turns saved.
 
-    A new turn needs per-event times, so only WebSocket traces can be added. A recorded HTTP turn is rewritten with
-    the finish time it was first saved with (its trace file's, which is gone)."""
+    WebSocket traces time every event. An HTTP trace's finish time was its file's, which is gone, so a new HTTP turn
+    is saved untimed (token counts only), and a recorded one is rewritten with the finish time it was saved with."""
     known = {row["trace_id"]: row for row in db.rows(
         f"SELECT trace_id, max(input_tokens) AS input_tokens, "
         f"max(toUnixTimestamp64Milli(started_at) + total_ms) AS done_ms FROM {SPEED_TABLE} FINAL GROUP BY trace_id")}
-    pending = [(row["trace_id"], int(row["size_bytes"]), 0) for row in db.rows(
-        "SELECT trace_id, any(size_bytes) AS size_bytes FROM traces "
-        "WHERE downstream_transport = 'websocket' AND status = 101 GROUP BY trace_id")
-        if row["trace_id"] not in known]
-    missing_input = {trace_id: int(row["done_ms"]) for trace_id, row in known.items() if not int(row["input_tokens"])}
-    if missing_input:
-        pending += [(row["trace_id"], int(row["size_bytes"]), missing_input[row["trace_id"]] * 1_000_000)
-                    for row in db.rows("SELECT trace_id, any(size_bytes) AS size_bytes FROM traces "
-                                       "WHERE status IN (101, 200) GROUP BY trace_id")
-                    if row["trace_id"] in missing_input]
+    pending = []
+    for row in db.rows("SELECT trace_id, any(size_bytes) AS size_bytes, any(downstream_transport) AS transport "
+                       "FROM traces WHERE status IN (101, 200) GROUP BY trace_id"):
+        done = known.get(row["trace_id"])
+        if done is None:
+            pending.append((row["trace_id"], int(row["size_bytes"]), 0))
+        elif not int(done["input_tokens"]):
+            pending.append((row["trace_id"], int(row["size_bytes"]), int(done["done_ms"]) * 1_000_000))
     saved, batch, size = 0, {}, 0
     for index, (trace_id, bytes_, finished_ns) in enumerate(pending):
         batch[trace_id] = finished_ns
@@ -309,6 +310,7 @@ def _backfill_batch(db, trace_row, finished):
         trace = trace_row(body) if body else None
         if trace:
             trace_id = trace_id.decode()
-            rows += turn_rows({**trace, "trace_id": trace_id}, body, finished.get(trace_id, 0))
+            finished_ns = finished.get(trace_id, 0)
+            rows += turn_rows({**trace, "trace_id": trace_id}, body, finished_ns, untimed=not finished_ns)
     insert(db, rows)
     return len(rows)
