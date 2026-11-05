@@ -1,0 +1,1274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>PoolPilot · Mini</title>
+<style>
+:root{
+  --app:#fafafa; --surface:#fff; --surface-2:#f7f7f8; --hover:#f3f3f4; --sunk:#f4f4f5;
+  --line:#ebebed; --line-2:#e1e1e4; --line-3:#cdcdd2;
+  --text:#0b0b0d; --text-2:#55555d; --text-3:#8a8a93; --text-4:#b4b4bb;
+  --accent:#2a5bff; --accent-hi:#1d47e0; --accent-soft:rgba(42,91,255,.08); --accent-ring:rgba(42,91,255,.22); --accent-flow:rgba(255,255,255,.75);
+  --green:#17a34a; --green-text:#15803d; --green-soft:rgba(23,163,74,.10);
+  --amber:#e08a00; --amber-text:#a85d00; --amber-soft:rgba(224,138,0,.10);
+  --red:#e5383b; --red-text:#c42126; --red-soft:rgba(229,56,59,.07); --red-line:rgba(229,56,59,.28);
+  --wire:#bdbdc4; --wire-flow:rgba(255,255,255,.85); --dotgrid:#e3e3e6;
+  --shadow-sm:0 1px 2px rgba(10,10,15,.04);
+  --shadow:0 1px 2px rgba(10,10,15,.04),0 2px 8px rgba(10,10,15,.04);
+  --shadow-lg:0 24px 64px rgba(10,10,15,.16),0 4px 12px rgba(10,10,15,.06);
+  --btn:#0b0b0d; --btn-text:#fff; --btn-hover:#2b2b31;
+  --sans:Inter,-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;
+  --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;
+  --ease:cubic-bezier(.2,.8,.2,1);
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --app:#09090b; --surface:#111113; --surface-2:#161618; --hover:#1b1b1e; --sunk:#18181b;
+    --line:#232327; --line-2:#2c2c31; --line-3:#3c3c43;
+    --text:#ededef; --text-2:#a3a3ac; --text-3:#72727b; --text-4:#4f4f57;
+    --accent:#5b83ff; --accent-hi:#7a9aff; --accent-soft:rgba(91,131,255,.12); --accent-ring:rgba(91,131,255,.3); --accent-flow:rgba(255,255,255,.55);
+    --green:#2fc463; --green-text:#4ade80; --green-soft:rgba(47,196,99,.12);
+    --amber:#f0a020; --amber-text:#fbbf24; --amber-soft:rgba(240,160,32,.12);
+    --red:#ff5a5d; --red-text:#ff7b7d; --red-soft:rgba(255,90,93,.09); --red-line:rgba(255,90,93,.35);
+    --wire:#4a4a52; --wire-flow:rgba(255,255,255,.35); --dotgrid:#222226;
+    --shadow-sm:none; --shadow:0 1px 0 rgba(255,255,255,.02); --shadow-lg:0 24px 64px rgba(0,0,0,.6),0 0 0 1px var(--line-2);
+    --btn:#ededef; --btn-text:#0b0b0d; --btn-hover:#d4d4d8;
+  }
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--app);color:var(--text);font:13px/1.45 var(--sans);font-feature-settings:"tnum" 1,"cv11" 1;-webkit-font-smoothing:antialiased;letter-spacing:-.003em}
+h1,h2,h3,h4,p{margin:0}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:0;padding:0}
+a{color:inherit;text-decoration:none}
+[hidden]{display:none!important}
+.mono{font-family:var(--mono);font-size:.94em;letter-spacing:0}
+.num{font-variant-numeric:tabular-nums}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
+svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+svg.i.sm{width:14px;height:14px}
+svg.i.xs{width:12px;height:12px}
+
+/* ---------- top bar ---------- */
+.top{position:sticky;top:0;z-index:30;height:52px;display:flex;align-items:center;gap:20px;padding:0 24px;background:color-mix(in srgb,var(--surface) 88%,transparent);backdrop-filter:saturate(1.6) blur(12px);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:9px;font-weight:600;font-size:14px;letter-spacing:-.01em}
+.brand-mark{width:22px;height:22px;border-radius:6px;background:var(--text);color:var(--surface);display:grid;place-items:center}
+.brand-mark svg{width:16px;height:16px}
+.crumb-sep{color:var(--text-4);font-weight:300;font-size:18px;margin:0 -6px}
+.hubpick{display:flex;align-items:center;gap:7px;padding:4px 8px;border-radius:7px;color:var(--text);font-weight:500}
+.hubpick:hover{background:var(--hover)}
+.hubpick .mono{color:var(--text-3);font-size:11.5px}
+.tabs{display:flex;align-self:stretch;gap:2px;margin-left:8px}
+.tab{position:relative;display:flex;align-items:center;gap:6px;padding:0 10px;color:var(--text-2);font-weight:500}
+.tab:hover{color:var(--text)}
+.tab[aria-current=page]{color:var(--text)}
+.tab[aria-current=page]::after{content:"";position:absolute;left:8px;right:8px;bottom:-1px;height:2px;border-radius:2px;background:var(--text)}
+.tab .count{min-width:16px;height:16px;padding:0 4px;border-radius:8px;background:var(--red);color:#fff;font-size:10.5px;font-weight:600;display:grid;place-items:center}
+.top-right{margin-left:auto;display:flex;align-items:center;gap:10px}
+.pill{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border:1px solid var(--line-2);border-radius:999px;font-size:12px;font-weight:500;color:var(--text-2);background:var(--surface);white-space:nowrap}
+.clock{color:var(--text-3);font-size:12px}
+.sdot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--text-4)}
+.sdot.ready,.sdot.ok{background:var(--green);box-shadow:0 0 0 3px var(--green-soft)}
+.sdot.limit{background:var(--amber);box-shadow:0 0 0 3px var(--amber-soft)}
+.sdot.signin{background:var(--red);box-shadow:0 0 0 3px var(--red-soft)}
+.sdot.reserve{background:transparent;border:1.5px solid var(--text-3)}
+.sdot.pulse{animation:pulse 2.4s var(--ease) infinite}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 3px var(--green-soft)}50%{box-shadow:0 0 0 5px rgba(23,163,74,.04)}}
+.dirtag{font:500 10.5px/1 var(--mono);color:var(--text-3);background:var(--surface);border:1px solid var(--line-2);border-radius:6px;padding:5px 7px;letter-spacing:.02em}
+
+/* ---------- buttons ---------- */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 11px;border-radius:7px;font-weight:500;font-size:12.5px;white-space:nowrap;border:1px solid var(--line-2);background:var(--surface);color:var(--text);box-shadow:var(--shadow-sm);transition:background .15s,border-color .15s}
+.btn:hover{background:var(--hover);border-color:var(--line-3)}
+.btn.primary{background:var(--btn);color:var(--btn-text);border-color:var(--btn)}
+.btn.primary:hover{background:var(--btn-hover)}
+.btn.danger{background:var(--red);border-color:var(--red);color:#fff}
+.btn.danger:hover{filter:brightness(.95)}
+.btn.ghost{border-color:transparent;background:transparent;box-shadow:none;color:var(--text-2)}
+.btn.ghost:hover{background:var(--hover);color:var(--text)}
+.btn.sm{height:26px;padding:0 9px;font-size:12px;border-radius:6px}
+.btn.lg{height:36px;padding:0 14px;font-size:13px;border-radius:8px}
+.btn.icon{width:30px;padding:0}
+.btn.sm.icon{width:26px}
+.kbd{font:500 10.5px var(--mono);color:var(--text-3);border:1px solid var(--line-2);border-radius:4px;padding:1px 4px;margin-left:2px}
+
+/* ---------- layout ---------- */
+.shell{transition:margin-right .28s var(--ease)}
+.page{max-width:1520px;margin:0 auto;padding:18px 24px 56px;container-type:inline-size}
+.view.anim{animation:viewin .28s var(--ease)}
+@keyframes viewin{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.phead{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:14px}
+.phead h1{font-size:20px;font-weight:600;letter-spacing:-.02em;line-height:1.2}
+.phead p{color:var(--text-2);margin-top:3px}
+.phead .actions{display:flex;gap:8px;align-items:center}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow)}
+.eyebrow{font-size:11px;font-weight:500;color:var(--text-3);letter-spacing:.01em}
+.muted{color:var(--text-3)}
+.sub{color:var(--text-2)}
+
+/* ---------- attention ---------- */
+.attn{display:flex;align-items:center;gap:12px;padding:7px 8px 7px 12px;border-radius:10px;background:var(--surface);border:1px solid var(--red-line);box-shadow:var(--shadow);margin-bottom:12px;position:relative;overflow:hidden}
+.attn::before{content:"";position:absolute;inset:0;background:var(--red-soft);pointer-events:none}
+.attn > *{position:relative}
+.attn-ic{width:24px;height:24px;border-radius:6px;background:var(--red);color:#fff;display:grid;place-items:center;flex:none}
+.attn-ic svg{width:14px;height:14px;stroke-width:2}
+.attn-txt{flex:1;min-width:0;color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.attn-txt b{color:var(--text);font-weight:600}
+.attn-meta{color:var(--text-3);font-size:12px;white-space:nowrap}
+
+/* ---------- summary ---------- */
+.summary{display:grid;grid-template-columns:minmax(220px,.82fr) 1.2fr 1.2fr;gap:12px;margin-bottom:12px}
+.sum{padding:12px 16px 13px;min-width:0}
+.sum-h{display:flex;align-items:center;gap:8px;margin-bottom:9px;min-height:20px}
+.sum-h h3{font-size:13px;font-weight:600}
+.sum-h .right{margin-left:auto;font-size:12px;color:var(--text-3);white-space:nowrap}
+.sum-h .right.bad{color:var(--red-text)}
+.health{display:grid;gap:6px}
+.health div{display:flex;align-items:center;gap:8px;color:var(--text-2)}
+.health div span:last-child{margin-left:auto;color:var(--text-3);font-size:12px}
+.chk{width:14px;height:14px;border-radius:50%;background:var(--green-soft);color:var(--green-text);display:grid;place-items:center;flex:none}
+.chk svg{width:9px;height:9px;stroke-width:2.6}
+.health-big{display:flex;align-items:center;gap:8px;font-weight:600;font-size:13px}
+.windows{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px}
+.win{min-width:0}
+.win .k{font-size:11.5px;color:var(--text-3);display:flex;justify-content:space-between}
+.win .v{font-size:22px;font-weight:600;letter-spacing:-.025em;line-height:1.15;margin:1px 0 6px;display:flex;align-items:baseline;gap:5px}
+.win .v small{font-size:12px;font-weight:500;color:var(--text-3);letter-spacing:0}
+.bar{height:6px;border-radius:3px;background:var(--sunk);overflow:hidden;position:relative;box-shadow:inset 0 0 0 1px var(--line)}
+.bar i{display:block;height:100%;border-radius:3px;background:var(--text);transform-origin:left;animation:grow .9s var(--ease) both}
+.bar i.low{background:var(--amber)}
+@keyframes grow{from{transform:scaleX(0)}}
+.win .r{margin-top:7px;font-size:12px;color:var(--text-2);display:flex;align-items:center;gap:5px;white-space:nowrap}
+.win .r svg{color:var(--text-3)}
+.win .r .rt{overflow:hidden;text-overflow:ellipsis;min-width:0}
+.caps{display:flex;gap:14px;margin-top:10px;padding-top:9px;border-top:1px dashed var(--line-2);font-size:12px;color:var(--text-3)}
+.caps b{color:var(--text);font-weight:500}
+
+/* provider glyph */
+.pg{width:18px;height:18px;border-radius:5px;display:grid;place-items:center;flex:none;border:1px solid var(--line-2);background:var(--surface);color:var(--text)}
+.pg svg{width:11px;height:11px}
+
+/* ---------- routing canvas ---------- */
+.routing{position:relative;overflow:hidden}
+.rhead{display:flex;align-items:center;gap:12px;padding:8px 10px 8px 16px;border-bottom:1px solid var(--line)}
+.rhead h3{font-size:13px;font-weight:600}
+.rhead .meta{color:var(--text-3);font-size:12px}
+.legend{margin-left:auto;display:flex;gap:14px;align-items:center;color:var(--text-3);font-size:11.5px;white-space:nowrap}
+.legend span{display:flex;align-items:center;gap:6px}
+.legend svg{width:22px;height:8px}
+.seg{display:inline-flex;padding:2px;border-radius:7px;background:var(--sunk);border:1px solid var(--line)}
+.seg button{height:22px;padding:0 8px;border-radius:5px;font-size:11.5px;color:var(--text-2);font-weight:500}
+.seg button[aria-pressed=true]{background:var(--surface);color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.08),0 0 0 1px var(--line-2)}
+.canvas{position:relative;padding:16px 20px 16px;display:grid;grid-template-columns:minmax(222px,256px) minmax(96px,1fr) minmax(264px,312px) minmax(96px,1fr) minmax(196px,232px);align-items:center;background-image:radial-gradient(var(--dotgrid) 1px,transparent 1.2px);background-size:16px 16px;background-position:-4px -4px}
+.wires{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:2;overflow:visible}
+.labels{position:absolute;inset:0;pointer-events:none;z-index:3}
+.col{position:relative;z-index:1;display:flex;flex-direction:column}
+.col.accts{grid-column:1;gap:6px}
+.col.hub{grid-column:3}
+.col.devs{grid-column:5;gap:12px}
+.colcap{display:flex;align-items:center;gap:7px;font-size:11px;font-weight:500;color:var(--text-3);text-transform:uppercase;letter-spacing:.06em;padding:0 2px;margin:2px 0 2px}
+.colcap .pg{width:16px;height:16px;border-radius:4px}
+.colcap .pg svg{width:10px;height:10px}
+.colcap .n{margin-left:auto;text-transform:none;letter-spacing:0;font-family:var(--mono);font-size:11px}
+.group + .group{margin-top:12px}
+.group{display:flex;flex-direction:column;gap:5px}
+.rsv{margin:5px 0 1px;padding-top:6px;border-top:1px dashed var(--line-3);font-size:11px;color:var(--text-3);line-height:1.3}
+.rsv b{font-weight:500;color:var(--text-2);margin-right:3px}
+.rsv{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+.acct{position:relative;display:block;width:100%;text-align:left;background:var(--surface);border:1px solid var(--line-2);border-radius:9px;padding:7px 10px 8px;box-shadow:var(--shadow-sm);transition:border-color .15s,box-shadow .15s,opacity .2s}
+.acct:hover{border-color:var(--line-3);box-shadow:0 1px 2px rgba(0,0,0,.05),0 4px 10px rgba(0,0,0,.04)}
+.acct[aria-pressed=true]{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-ring)}
+.acct.reserve{background:color-mix(in srgb,var(--surface) 55%,transparent);border-style:dashed;box-shadow:none}
+.acct.signin{border-color:var(--red-line)}
+.acct.signin[aria-pressed=true]{border-color:var(--red);box-shadow:0 0 0 3px var(--red-soft)}
+.acct-top{display:flex;align-items:center;gap:7px;min-width:0}
+.acct-name{font-weight:600;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.acct-plan{margin-left:auto;font:11px var(--mono);color:var(--text-3);white-space:nowrap}
+.uf{display:inline-flex;align-items:center;gap:2px;height:16px;padding:0 5px 0 3px;border-radius:4px;background:var(--accent-soft);color:var(--accent);font-size:10px;font-weight:600;letter-spacing:.01em;flex:none}
+.uf svg{width:10px;height:10px;fill:currentColor;stroke:none}
+.chip{display:inline-flex;align-items:center;height:16px;padding:0 5px;border-radius:4px;font-size:10.5px;font-weight:500;flex:none;white-space:nowrap}
+.chip.limit{background:var(--amber-soft);color:var(--amber-text)}
+.chip.reserve{background:var(--sunk);color:var(--text-2);box-shadow:inset 0 0 0 1px var(--line-2)}
+.chip.signin{background:var(--red-soft);color:var(--red-text);box-shadow:inset 0 0 0 1px var(--red-line)}
+.chip.ready{background:var(--green-soft);color:var(--green-text)}
+.chip.off{background:var(--sunk);color:var(--text-3)}
+.mms{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:6px}
+.mm{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:5px;font-size:10.5px;color:var(--text-3)}
+.mm .t{font-weight:500}
+.mm .b{height:4px;border-radius:2px;background:var(--sunk);overflow:hidden;box-shadow:inset 0 0 0 1px var(--line)}
+.mm .b i{display:block;height:100%;background:var(--text-2);border-radius:2px;transform-origin:left;animation:grow .9s var(--ease) both}
+.mm .b i.low{background:var(--amber)}
+.mm .v{font:500 10.5px var(--mono);color:var(--text);min-width:26px;text-align:right}
+.mm .v.low{color:var(--amber-text)}
+.mm .v.zero{color:var(--amber-text)}
+.acct.reserve .mm .b i{background:var(--text-4)}
+.acct-alert{margin-top:6px;display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--red-text);height:15px}
+.acct-alert .muted{margin-left:auto;font:10.5px var(--mono)}
+
+/* hub */
+.hubnode{background:var(--surface);border:1px solid var(--line-2);border-radius:14px;box-shadow:0 0 0 4px color-mix(in srgb,var(--surface) 70%,transparent),0 1px 2px rgba(0,0,0,.05),0 12px 32px rgba(10,10,15,.07);overflow:hidden}
+.hub-h{display:flex;align-items:center;gap:10px;padding:13px 14px 12px}
+.hub-ic{width:34px;height:34px;border-radius:9px;background:var(--text);color:var(--surface);display:grid;place-items:center;flex:none}
+.hub-ic svg{width:20px;height:20px}
+.hub-name{font-size:15px;font-weight:600;letter-spacing:-.015em;line-height:1.2;display:flex;align-items:center;gap:8px}
+.hub-host{font:11px var(--mono);color:var(--text-3);margin-top:1px}
+.online{margin-left:auto;display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--green-text);font-weight:500;align-self:flex-start;margin-top:2px}
+.hub-sec{border-top:1px solid var(--line);padding:10px 14px}
+.hub-sec .eyebrow{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+.endpoint{display:flex;align-items:center;gap:8px;background:var(--sunk);border:1px solid var(--line);border-radius:7px;padding:6px 6px 6px 9px}
+.endpoint code{font:11px/1.4 var(--mono);color:var(--text);flex:1;min-width:0;overflow-wrap:anywhere}
+.endpoint code span{color:var(--text-3)}
+.copy{width:22px;height:22px;border-radius:5px;display:grid;place-items:center;color:var(--text-3);flex:none}
+.copy:hover{background:var(--surface);color:var(--text)}
+.route{display:flex;align-items:center;gap:8px;height:34px;padding:0 8px;margin:0 -8px;border-radius:7px}
+.route + .route{margin-top:4px;border-top:1px dashed var(--line)}
+.route .pn{font-weight:500;width:46px}
+.route svg.arrow{color:var(--text-4)}
+.route .to{font-weight:600;color:var(--accent);white-space:nowrap}
+.route .r2{margin-left:auto;font:11px var(--mono);color:var(--text-3);white-space:nowrap}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px}
+.stat .k{font-size:11px;color:var(--text-3)}
+.stat .v{font-size:15px;font-weight:600;letter-spacing:-.015em;margin-top:1px;display:flex;align-items:baseline;gap:5px}
+.stat .v small{font-size:11px;color:var(--text-3);font-weight:500;letter-spacing:0}
+.stat .v .uf{align-self:center}
+.hub-f{display:flex;gap:12px;flex-wrap:wrap;padding:9px 14px;border-top:1px solid var(--line);background:var(--surface-2);font-size:11.5px;color:var(--text-2)}
+.hub-f span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.hub-f .chk{width:12px;height:12px}
+.hub-f .chk svg{width:8px;height:8px}
+
+/* devices */
+.devcap{margin-bottom:-4px}
+.dev{background:var(--surface);border:1px solid var(--line-2);border-radius:10px;box-shadow:var(--shadow-sm);overflow:hidden}
+.dev-h{display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid var(--line)}
+.dev-h svg{color:var(--text-2)}
+.dev-h b{font-weight:600;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dev-h .seen{margin-left:auto;font-size:11px;color:var(--text-3);white-space:nowrap}
+.cli{display:flex;align-items:center;gap:8px;height:30px;padding:0 10px;font-size:12px}
+.cli + .cli{border-top:1px solid var(--line)}
+.cli .ci{width:18px;height:18px;border-radius:5px;background:var(--sunk);display:grid;place-items:center;color:var(--text-2);flex:none;box-shadow:inset 0 0 0 1px var(--line)}
+.cli .ci svg{width:11px;height:11px}
+.cli span.n{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cli .sh{margin-left:auto;font:11px var(--mono);color:var(--text-3)}
+
+/* wires */
+.w{fill:none;stroke-linecap:round;transition:opacity .25s,stroke-width .25s}
+.w.base{stroke:var(--wire)}
+.w.pref{stroke:var(--accent)}
+.w.limit{stroke:var(--amber);stroke-dasharray:5 5}
+.w.broken{stroke:var(--red)}
+.w.broken-tail{stroke:var(--red);opacity:.45;stroke-dasharray:2 5}
+.w.standby{stroke:var(--wire);stroke-dasharray:1.5 5;opacity:.9}
+.w.client{stroke:var(--wire)}
+.flow{fill:none;stroke-linecap:round;stroke-dasharray:2 18;animation:flow 2.8s linear infinite;stroke:var(--wire-flow)}
+.flow.pref{stroke:var(--accent-flow)}
+@keyframes flow{to{stroke-dashoffset:-40}}
+.port{fill:var(--surface);stroke:var(--line-3);stroke-width:1.25}
+.port.pref{stroke:var(--accent);fill:var(--surface)}
+.port.limit{stroke:var(--amber)}
+.port.broken{stroke:var(--red);fill:var(--red)}
+.wires.dim .w,.wires.dim .flow{opacity:.22}
+.wires.dim .hl{opacity:1!important}
+.wlabel{position:absolute;transform:translate(0,-50%);display:inline-flex;align-items:center;gap:4px;height:18px;padding:0 6px;border-radius:5px;font:500 10.5px var(--mono);white-space:nowrap;background:var(--surface);border:1px solid var(--line-2);color:var(--text-2);box-shadow:var(--shadow-sm);transition:opacity .25s}
+.wlabel.pref{color:var(--accent);border-color:var(--accent-ring)}
+.wlabel.limit{color:var(--amber-text);border-color:color-mix(in srgb,var(--amber) 40%,transparent);background:color-mix(in srgb,var(--surface) 92%,var(--amber))}
+.wlabel.standby{color:var(--text-3);border-style:dashed;background:var(--surface-2)}
+.wlabel svg{width:10px;height:10px}
+.reconnect{pointer-events:auto;position:absolute;transform:translate(0,-50%);display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 9px 0 7px;border-radius:6px;background:var(--red);color:#fff;font-size:11.5px;font-weight:600;box-shadow:0 0 0 3px var(--surface),0 2px 8px rgba(229,56,59,.3);white-space:nowrap;transition:transform .15s}
+.reconnect:hover{transform:translate(0,-50%) scale(1.03)}
+.reconnect svg{width:12px;height:12px;stroke-width:2}
+.breakmark{position:absolute;width:16px;height:16px;transform:translate(-50%,-50%);border-radius:50%;background:var(--surface);border:1.25px solid var(--red);color:var(--red);display:grid;place-items:center}
+.breakmark svg{width:8px;height:8px;stroke-width:2.6}
+.wires.dim ~ .labels .wlabel:not(.hl),.wires.dim ~ .labels .breakmark:not(.hl){opacity:.35}
+.cfoot{display:flex;gap:16px;align-items:center;padding:8px 16px;border-top:1px solid var(--line);font-size:11.5px;color:var(--text-3);background:var(--surface-2);border-radius:0 0 12px 12px}
+.cfoot .sep{width:1px;height:12px;background:var(--line-2)}
+
+/* ---------- inspector ---------- */
+.insp{position:fixed;top:52px;right:0;bottom:0;width:392px;z-index:25;background:var(--surface);border-left:1px solid var(--line);display:flex;flex-direction:column;transform:translateX(100%);transition:transform .28s var(--ease),box-shadow .28s;visibility:hidden}
+.insp.open{transform:none;visibility:visible}
+@media (max-width:1279px){.insp.open{box-shadow:-24px 0 48px rgba(10,10,15,.12)}}
+@media (min-width:1280px){body.inspecting .shell{margin-right:392px}}
+.insp-h{padding:16px 18px 14px;border-bottom:1px solid var(--line)}
+.insp-top{display:flex;align-items:center;gap:8px;color:var(--text-3);font-size:12px}
+.insp-top .btn{margin-left:auto}
+.insp-title{display:flex;align-items:center;gap:8px;margin-top:10px}
+.insp-title h2{font-size:18px;font-weight:600;letter-spacing:-.02em}
+.insp-sub{color:var(--text-2);margin-top:4px;font-size:12.5px}
+.insp-b{flex:1;overflow:auto;padding:4px 18px 18px}
+.isec{padding:14px 0;border-bottom:1px solid var(--line)}
+.isec:last-child{border-bottom:0}
+.isec h4{font-size:11.5px;font-weight:500;color:var(--text-3);margin-bottom:10px;display:flex;justify-content:space-between}
+.qw + .qw{margin-top:12px}
+.qw-top{display:flex;align-items:baseline;gap:6px;margin-bottom:6px}
+.qw-top b{font-weight:500}
+.qw-top .val{margin-left:auto;font-weight:600;font-size:13px}
+.qw-top .val small{font-weight:400;color:var(--text-3);font-size:11.5px}
+.qw-r{display:flex;justify-content:space-between;margin-top:5px;font-size:11.5px;color:var(--text-3)}
+.qw-r .mono{color:var(--text-2);font-size:11px}
+.kv{display:grid;grid-template-columns:128px 1fr;gap:8px 12px;font-size:12.5px}
+.kv dt{color:var(--text-3)}
+.kv dd{margin:0;color:var(--text);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.kv dd .muted{font-size:12px}
+.insp-f{padding:12px 18px;border-top:1px solid var(--line);display:flex;gap:8px;background:var(--surface-2)}
+.insp-f .btn{flex:1 1 auto;height:28px;padding:0 9px;font-size:12px}
+.mini-ev{display:grid;gap:9px}
+.mini-ev div{display:grid;grid-template-columns:10px 1fr auto;gap:9px;align-items:center;font-size:12px}
+.mini-ev .muted{font:11px var(--mono)}
+.evd{width:8px;height:8px;border-radius:50%;background:var(--text-4)}
+.evd.good{background:var(--green)}
+.evd.bad{background:var(--red)}
+.evd.acc{background:var(--accent)}
+.evd.warn{background:var(--amber)}
+.evd.hollow{background:transparent;border:1.5px solid var(--text-3)}
+.modelchips{display:flex;flex-wrap:wrap;gap:5px}
+.modelchips span{font:11px var(--mono);padding:2px 6px;border-radius:5px;background:var(--sunk);color:var(--text-2);box-shadow:inset 0 0 0 1px var(--line)}
+.callout{display:flex;gap:9px;padding:10px 11px;border-radius:8px;background:var(--accent-soft);color:var(--text-2);font-size:12px;border:1px solid var(--accent-ring)}
+.callout svg{color:var(--accent);margin-top:1px}
+.callout.bad{background:var(--red-soft);border-color:var(--red-line)}
+.callout.bad svg{color:var(--red)}
+.callout.warn{background:var(--amber-soft);border-color:color-mix(in srgb,var(--amber) 35%,transparent)}
+.callout.warn svg{color:var(--amber)}
+.callout b{color:var(--text);font-weight:600}
+
+/* ---------- models matrix ---------- */
+.mx-wrap{overflow:auto}
+table{border-collapse:separate;border-spacing:0;width:100%}
+.mx th,.mx td{border-bottom:1px solid var(--line);padding:0 10px;height:38px;text-align:left;white-space:nowrap}
+.mx thead th{height:auto;padding-top:10px;padding-bottom:10px;font-weight:500;font-size:11.5px;color:var(--text-3);background:var(--surface-2);vertical-align:bottom}
+.mx thead tr.band th{padding:8px 10px 0;border-bottom:0;font-size:11px;letter-spacing:.06em;text-transform:uppercase}
+.mx thead tr.band th.grp{text-align:center}
+.mx thead tr.band th.grp span{display:flex;align-items:center;gap:6px;justify-content:center;border-bottom:1px solid var(--line-3);padding-bottom:6px}
+.mx th.acc,.mx td.acc{text-align:center;width:92px;padding:0 4px}
+.mx td.na{background:repeating-linear-gradient(135deg,transparent 0 5px,color-mix(in srgb,var(--line) 55%,transparent) 5px 6px)}
+.mx th.acc .an{display:block;color:var(--text);font-weight:500;font-size:11.5px;white-space:normal;line-height:1.25}
+.mx th.acc .as{display:inline-flex;align-items:center;gap:4px;margin-top:4px;font-size:10.5px}
+.mx th.acc .as .sdot{width:6px;height:6px;box-shadow:none}
+.mx td.acc.first,.mx th.acc.first{border-left:1px solid var(--line)}
+.mx tr.gh td{height:32px;background:var(--surface-2);font-weight:600;font-size:12px}
+.mx tr.gh td .gm{font-weight:400;color:var(--text-3);margin-left:8px}
+.mx tbody tr:not(.gh):hover td{background:var(--surface-2)}
+.mx tr.off td.dimmable{opacity:.42}
+.mx tbody tr:last-child td{border-bottom:0}
+.mname{display:flex;flex-direction:column;line-height:1.25}
+.mname b{font-weight:500}
+.mname .mono{color:var(--text-3);font-size:11px;margin-top:1px}
+.speed{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;border-radius:5px;font-size:11.5px;font-weight:500;border:1px solid var(--line-2);color:var(--text-2);background:var(--surface)}
+.speed.uf{background:var(--accent-soft);color:var(--accent);border-color:var(--accent-ring)}
+.speed svg{width:10px;height:10px;fill:currentColor;stroke:none}
+.speed.fast svg{fill:none;stroke:currentColor;stroke-width:2}
+.cell{display:inline-block;width:10px;height:10px;border-radius:50%;vertical-align:middle}
+.cell.on{background:var(--text)}
+.cell.on.pref{background:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.cell.hollow{border:1.5px solid var(--text-3)}
+.served{font-size:12px;color:var(--text-2)}
+.served .muted{font-size:11.5px}
+.switch{position:relative;width:30px;height:18px;border-radius:9px;background:var(--line-3);transition:background .2s;flex:none;display:inline-block;vertical-align:middle}
+.switch::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .2s var(--ease)}
+.switch[aria-checked=true]{background:var(--accent)}
+.switch[aria-checked=true]::after{transform:translateX(12px)}
+.mx-foot{display:flex;align-items:center;gap:18px;padding:11px 16px;border-top:1px solid var(--line);font-size:12px;color:var(--text-3);background:var(--surface-2);border-radius:0 0 12px 12px}
+.mx-foot .lg{display:flex;align-items:center;gap:6px}
+.mx-foot .note{margin-left:auto;display:flex;align-items:center;gap:6px}
+.toolbar{display:flex;align-items:center;gap:8px;margin-bottom:12px}
+.search{display:flex;align-items:center;gap:7px;height:30px;padding:0 10px;border:1px solid var(--line-2);border-radius:7px;background:var(--surface);color:var(--text-3);width:240px}
+.search input{border:0;outline:0;background:transparent;flex:1;min-width:0;color:var(--text);font-size:12.5px}
+.select{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 9px 0 10px;border:1px solid var(--line-2);border-radius:7px;background:var(--surface);font-size:12.5px;color:var(--text-2);white-space:nowrap}
+.select b{color:var(--text);font-weight:500}
+.select svg{color:var(--text-3)}
+
+/* ---------- sign-ins ---------- */
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:12px}
+.tile{padding:13px 16px}
+.tile .k{font-size:12px;color:var(--text-3)}
+.tile .v{white-space:nowrap;font-size:24px;font-weight:600;letter-spacing:-.03em;margin-top:2px;display:flex;align-items:center;gap:10px}
+.tile .v small{font-size:12px;font-weight:400;color:var(--text-3);letter-spacing:0}
+.tile.bad .v{color:var(--red-text)}
+.tl{padding:6px 16px 14px}
+.tl-axis,.lane{display:grid;grid-template-columns:150px 1fr;align-items:center}
+.tl-axis{height:30px;font-size:11px;color:var(--text-3)}
+.tl-axis .ticks{position:relative;height:100%}
+.tl-axis .ticks span{position:absolute;top:50%;transform:translate(-50%,-50%);white-space:nowrap}
+.tl-axis .ticks span.now{color:var(--accent);font-weight:600}
+.lanes{position:relative}
+.lane{height:34px;border-top:1px solid var(--line)}
+.lane:last-child{border-bottom:1px solid var(--line)}
+.lane .ln{display:flex;align-items:center;gap:8px;font-weight:500;font-size:12.5px;white-space:nowrap;overflow:hidden}
+.lane .ln .muted{font-weight:400;font-size:11px}
+.track{position:relative;height:100%}
+.track .ev{position:absolute;top:50%;width:10px;height:10px;border-radius:50%;transform:translate(-50%,-50%);border:2px solid var(--surface);box-sizing:content-box;background:var(--text-3)}
+.track .ev.good{background:var(--green)}
+.track .ev.acc{background:var(--accent)}
+.track .ev.warn{background:var(--amber)}
+.track .ev.hollow{background:var(--surface);box-shadow:inset 0 0 0 1.5px var(--text-3)}
+.track .ev.bad{background:var(--red);width:4px;height:20px;border-radius:2px;border-width:2px}
+.track .need{position:absolute;top:9px;bottom:9px;border-radius:0 4px 4px 0;background:repeating-linear-gradient(135deg,var(--red-soft) 0 4px,transparent 4px 8px);border:1px solid var(--red-line);border-left:0}
+.track .flag{position:absolute;top:50%;transform:translate(10px,-50%);font-size:11px;color:var(--red-text);font-weight:500;white-space:nowrap;background:var(--surface);padding:0 4px;border-radius:4px}
+.track .evlbl{position:absolute;top:50%;transform:translate(10px,-50%);font-size:11px;color:var(--text-3);white-space:nowrap}
+.gridlines{position:absolute;top:0;bottom:0;left:150px;right:0;pointer-events:none}
+.gridlines i{position:absolute;top:0;bottom:0;border-left:1px dashed var(--line)}
+.gridlines i.now{border-left:1.5px solid var(--accent)}
+.tbl th,.tbl td{padding:0 14px;height:38px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+.tbl thead th{height:34px;font-weight:500;font-size:11.5px;color:var(--text-3);background:var(--surface-2)}
+.tbl tbody tr:last-child td{border-bottom:0}
+.tbl tbody tr:hover td{background:var(--surface-2)}
+.tbl td.t{font-family:var(--mono);font-size:11.5px;color:var(--text-2)}
+.tbl .acc-cell{display:flex;align-items:center;gap:7px}
+.evtag{display:inline-flex;align-items:center;gap:7px}
+.evtag b{font-weight:500}
+.evtag.bad b{color:var(--red-text);font-weight:600}
+.src{display:inline-flex;align-items:center;gap:5px;color:var(--text-2)}
+.src svg{color:var(--text-3)}
+.fchips{display:flex;gap:6px;flex-wrap:wrap}
+.fchip{height:26px;padding:0 10px;border-radius:13px;border:1px solid var(--line-2);font-size:12px;color:var(--text-2);background:var(--surface);display:inline-flex;align-items:center;gap:6px}
+.fchip:hover{border-color:var(--line-3)}
+.fchip[aria-pressed=true]{background:var(--text);border-color:var(--text);color:var(--surface)}
+.cardh{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.cardh h3{font-size:13px;font-weight:600}
+.cardh .right{margin-left:auto;display:flex;gap:8px;align-items:center}
+.tl-legend{display:flex;gap:14px;font-size:11.5px;color:var(--text-3)}
+.tl-legend span{display:flex;align-items:center;gap:6px}
+
+/* ---------- traces ---------- */
+.strip{padding:12px 16px 10px}
+.strip-h{display:flex;align-items:baseline;gap:12px;margin-bottom:10px}
+.strip-h b{font-weight:600}
+.strip-h .right{margin-left:auto;display:flex;gap:14px;font-size:11.5px;color:var(--text-3)}
+.strip-h .right span{display:flex;align-items:center;gap:5px}
+.sw{width:8px;height:8px;border-radius:2px;background:var(--text-3)}
+.bars{display:flex;align-items:flex-end;gap:2px;height:56px}
+.bars div{flex:1;display:flex;flex-direction:column-reverse;gap:1px;height:100%}
+.bars i{display:block;border-radius:1.5px;background:var(--line-3);transform-origin:bottom;animation:growy .7s var(--ease) both}
+.bars i.err{background:var(--red)}
+.bars div.last i:not(.err){background:var(--accent)}
+@keyframes growy{from{transform:scaleY(0)}}
+.bars-x{display:flex;justify-content:space-between;margin-top:6px;font:10.5px var(--mono);color:var(--text-3)}
+.tr td{cursor:pointer}
+.tr tr.sel td{background:var(--accent-soft)!important}
+.tr tr.sel td:first-child{box-shadow:inset 2px 0 0 var(--accent)}
+.code{display:inline-flex;align-items:center;gap:6px;font:500 11.5px var(--mono)}
+.code i{width:6px;height:6px;border-radius:50%;background:var(--green)}
+.code.e5 i,.code.e4 i{background:var(--red)}
+.code.e5,.code.e4{color:var(--red-text)}
+.code.e4 i{background:var(--amber)}
+.code.e4{color:var(--amber-text)}
+.mp{display:flex;align-items:center;gap:7px}
+.mp .mono{color:var(--text)}
+.mp .path{color:var(--text-3)}
+.tier{display:inline-flex;align-items:center;gap:5px;font:11.5px var(--mono);color:var(--text-2)}
+.tier .down{color:var(--amber-text)}
+.tier svg{color:var(--text-4)}
+.tport{display:inline-flex;align-items:center;gap:5px;color:var(--text-2)}
+.tport svg{color:var(--text-3)}
+.scrim{position:fixed;inset:52px 0 0 0;background:rgba(10,10,15,.06);z-index:40;opacity:0;pointer-events:none;transition:opacity .2s}
+.scrim.on{opacity:1;pointer-events:auto}
+.drawer{position:fixed;top:52px;right:0;bottom:0;width:560px;max-width:92vw;z-index:41;background:var(--surface);border-left:1px solid var(--line);box-shadow:-24px 0 48px rgba(10,10,15,.10);transform:translateX(100%);transition:transform .3s var(--ease);display:flex;flex-direction:column;visibility:hidden}
+.drawer.open{transform:none;visibility:visible}
+.dr-h{padding:14px 18px;border-bottom:1px solid var(--line)}
+.dr-h .row{display:flex;align-items:center;gap:8px}
+.dr-h h2{font:600 14px var(--mono);letter-spacing:-.01em}
+.dr-meta{display:grid;grid-template-columns:.9fr 1.45fr 1fr 1.15fr;gap:1px;background:var(--line);border-bottom:1px solid var(--line)}
+.dr-meta > div{background:var(--surface);padding:9px 18px;min-width:0}
+.dr-meta .k{font-size:11px;color:var(--text-3)}
+.dr-meta .v{font-weight:500;margin-top:1px;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dr-b{flex:1;overflow:auto;padding:14px 18px 22px;display:grid;gap:14px;align-content:start}
+.pl h4{font-size:11.5px;font-weight:500;color:var(--text-3);margin-bottom:6px;display:flex;align-items:center;gap:8px}
+.pl h4 .btn{margin-left:auto}
+pre{margin:0;background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font:11.5px/1.6 var(--mono);color:var(--text);overflow:auto;white-space:pre}
+pre .k{color:var(--accent)}
+pre .s{color:var(--green-text)}
+pre .n{color:var(--amber-text)}
+pre .c{color:var(--text-3)}
+
+/* ---------- modal ---------- */
+.overlay{position:fixed;inset:0;z-index:80;background:rgba(10,10,15,.38);backdrop-filter:blur(1.5px);display:grid;place-items:center;opacity:0;pointer-events:none;transition:opacity .2s}
+.overlay.on{opacity:1;pointer-events:auto}
+@media (prefers-color-scheme:dark){.overlay{background:rgba(0,0,0,.6)}}
+.modal{outline:none;width:540px;max-width:calc(100vw - 32px);background:var(--surface);border-radius:14px;box-shadow:var(--shadow-lg);border:1px solid var(--line);transform:translateY(8px) scale(.985);transition:transform .28s var(--ease);overflow:hidden}
+.overlay.on .modal{transform:none}
+.m-h{padding:18px 20px 0;display:flex;align-items:flex-start;gap:12px}
+.m-h h2{font-size:16px;font-weight:600;letter-spacing:-.015em}
+.m-h p{color:var(--text-2);margin-top:3px}
+.m-h .btn{margin-left:auto;margin-top:-4px;margin-right:-6px}
+.stepper{display:flex;align-items:flex-start;padding:18px 20px 4px}
+.step{display:flex;flex-direction:column;align-items:center;gap:7px;width:140px;text-align:center;font-size:12px;color:var(--text-3);flex:none}
+.step .sc{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;font:600 11px var(--mono);border:1.5px solid var(--line-3);background:var(--surface);color:var(--text-3)}
+.step.done .sc{background:var(--text);border-color:var(--text);color:var(--surface)}
+.step.done .sc svg{width:12px;height:12px;stroke-width:2.6}
+.step.done{color:var(--text-2)}
+.step.cur{color:var(--text);font-weight:600}
+.step.cur .sc{border-color:var(--accent);color:var(--accent);box-shadow:0 0 0 4px var(--accent-soft);position:relative}
+.step.cur .sc::after{content:"";position:absolute;inset:-5px;border-radius:50%;border:1.5px solid transparent;border-top-color:var(--accent);animation:spin 1.1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.sline{flex:1;height:1.5px;background:var(--line-2);margin-top:12px;margin-left:-52px;margin-right:-52px;position:relative;z-index:0}
+.sline.done{background:var(--text)}
+.step{position:relative;z-index:1}
+.m-b{padding:14px 20px 18px}
+.waiting{display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:10px;background:var(--surface-2);border:1px solid var(--line)}
+.waiting .spin{width:16px;height:16px;border-radius:50%;border:2px solid var(--accent-ring);border-top-color:var(--accent);animation:spin .9s linear infinite;flex:none}
+.waiting b{font-weight:600}
+.waiting p{color:var(--text-2);font-size:12px;margin-top:1px}
+.m-actions{display:grid;gap:8px;margin-top:14px}
+.m-actions .btn{width:100%}
+.fallback{margin-top:12px;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.fb-row{display:grid;grid-template-columns:22px minmax(0,1fr);gap:10px;padding:12px 14px}
+.fb-row + .fb-row{border-top:1px solid var(--line)}
+.fb-n{width:20px;height:20px;border-radius:50%;background:var(--sunk);box-shadow:inset 0 0 0 1px var(--line-2);display:grid;place-items:center;font:600 10.5px var(--mono);color:var(--text-2)}
+.fb-row b{font-weight:500;display:block;margin-bottom:6px}
+.fb-link{display:flex;gap:6px}
+.fb-link code{flex:1;min-width:0;height:30px;display:block;line-height:28px;padding:0 9px;border-radius:7px;background:var(--sunk);border:1px solid var(--line);font:11px/28px var(--mono);color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.field{width:100%;height:32px;border-radius:7px;border:1px solid var(--line-2);background:var(--surface);padding:0 10px;font:11.5px var(--mono);color:var(--text);outline:0;transition:border-color .15s,box-shadow .15s}
+.field:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-ring)}
+.field::placeholder{color:var(--text-4)}
+.fb-row .hint{font-size:11.5px;color:var(--text-3);margin-top:6px}
+.fb-row .go{display:flex;gap:8px;margin-top:8px;align-items:center}
+.m-f{display:flex;align-items:center;gap:12px;padding:12px 20px;border-top:1px solid var(--line);background:var(--surface-2)}
+.cd{display:flex;align-items:center;gap:9px;font-size:12px;color:var(--text-2)}
+.cd b{font:600 12.5px var(--mono);color:var(--text)}
+.ring{width:18px;height:18px;transform:rotate(-90deg)}
+.ring circle{fill:none;stroke-width:2.5}
+.ring .bg{stroke:var(--line-2)}
+.ring .fg{stroke:var(--accent);stroke-linecap:round;transition:stroke-dashoffset 1s linear}
+.m-f .btn{margin-left:auto}
+.formrow{display:grid;gap:6px;margin-bottom:14px}
+.formrow label{font-weight:500;font-size:12.5px}
+.prov-opts{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.prov-opt{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:9px;border:1px solid var(--line-2);text-align:left}
+.prov-opt[aria-checked=true]{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-ring)}
+.prov-opt b{display:block;font-weight:600}
+.prov-opt span{font-size:11.5px;color:var(--text-3)}
+
+/* responsive (container = main column, so it also adapts when the inspector docks) */
+@container (max-width:1180px){
+  .legend .opt{display:none}
+  .summary{grid-template-columns:minmax(180px,.7fr) 1.2fr 1.2fr}
+  .hide-n{display:none}
+  .health div span:last-child{display:none}
+  .canvas{grid-template-columns:minmax(212px,236px) minmax(84px,1fr) minmax(256px,288px) minmax(84px,1fr) minmax(184px,212px);padding:16px 16px 14px}
+  .attn-meta{display:none}
+}
+@container (max-width:1000px){ .hide-md{display:none!important} .cfoot .opt{display:none} }
+@media (max-width:1180px){ .clock{display:none} .hubpick .mono{display:none} }
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation:none!important;transition:none!important}
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-logo" viewBox="0 0 16 16"><circle cx="3" cy="3.5" r="1.4" fill="currentColor"/><circle cx="3" cy="8" r="1.4" fill="currentColor"/><circle cx="3" cy="12.5" r="1.4" fill="currentColor"/><path d="M4.4 3.5C7.5 3.5 7 8 10.5 8M4.4 12.5C7.5 12.5 7 8 10.5 8M4.4 8h6" stroke="currentColor" stroke-width="1.3" fill="none"/><circle cx="12.4" cy="8" r="2.2" fill="currentColor"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 16 16"><path d="M9.2 1.5 3.5 9h4l-1 5.5L12.5 7h-4z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 16 16"><path d="m3.5 8.5 3 3 6-7"/></symbol>
+    <symbol id="i-x" viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 16 16"><path d="M8 5v3.5M8 11h.01"/><circle cx="8" cy="8" r="6.2"/></symbol>
+    <symbol id="i-key" viewBox="0 0 16 16"><circle cx="5.5" cy="10.5" r="3"/><path d="m7.6 8.4 5.9-5.9M11.5 4.5l1.5 1.5M10 6l1.2 1.2"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 16 16"><path d="M3 8h10M9 4l4 4-4 4"/></symbol>
+    <symbol id="i-ext" viewBox="0 0 16 16"><path d="M6 3.5h6.5V10M12.5 3.5 4 12"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="1.8"/><path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.2 1.4"/></symbol>
+    <symbol id="i-refill" viewBox="0 0 16 16"><path d="M2.5 8a5.5 5.5 0 0 1 9.6-3.6M13.5 8a5.5 5.5 0 0 1-9.6 3.6"/><path d="M12.4 1.8v2.8H9.6M3.6 14.2v-2.8h2.8"/></symbol>
+    <symbol id="i-laptop" viewBox="0 0 16 16"><rect x="3" y="3.5" width="10" height="7" rx="1"/><path d="M1.5 12.5h13"/></symbol>
+    <symbol id="i-studio" viewBox="0 0 16 16"><rect x="2.5" y="4" width="11" height="8" rx="2"/><path d="M5 9.5h1.5"/></symbol>
+    <symbol id="i-mini" viewBox="0 0 16 16"><rect x="2" y="5" width="12" height="6" rx="1.6"/><path d="M4.5 8.8h1"/></symbol>
+    <symbol id="i-hub" viewBox="0 0 20 20"><rect x="2.5" y="6" width="15" height="8" rx="2.2" stroke="currentColor" stroke-width="1.5" fill="none"/><circle cx="6" cy="10" r="1" fill="currentColor"/><path d="M9.5 10h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+    <symbol id="i-term" viewBox="0 0 16 16"><path d="m3.5 5 3 3-3 3M8.5 11h4"/></symbol>
+    <symbol id="i-app" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M2 6h12"/></symbol>
+    <symbol id="i-codex" viewBox="0 0 16 16"><path d="M8 1.8 13.4 4.9v6.2L8 14.2 2.6 11.1V4.9z" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linejoin="round"/><circle cx="8" cy="8" r="1.8" fill="currentColor"/></symbol>
+    <symbol id="i-claude" viewBox="0 0 16 16"><path d="M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" fill="none"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 16 16"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></symbol>
+    <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></symbol>
+    <symbol id="i-history" viewBox="0 0 16 16"><path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9M2.5 2.5v3h3"/><path d="M8 5.2V8l2 1.3"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="3" rx="1"/><path d="M3 6v6.5a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6M6.5 9h3"/></symbol>
+    <symbol id="i-ws" viewBox="0 0 16 16"><path d="M2 6h9l-2.5-2.5M14 10H5l2.5 2.5"/></symbol>
+    <symbol id="i-http" viewBox="0 0 16 16"><path d="M2.5 8h10M9.5 5l3 3-3 3"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M2 5.8h12"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c2 2 2 10 0 12M8 2c-2 2-2 10 0 12"/></symbol>
+    <symbol id="i-cog" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v2M8 12.2v2M1.8 8h2M12.2 8h2M3.6 3.6 5 5M11 11l1.4 1.4M3.6 12.4 5 11M11 5l1.4-1.4"/></symbol>
+    <symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2"/><path d="M8 7.2v3.8M8 5h.01"/></symbol>
+    <symbol id="i-unlink" viewBox="0 0 16 16"><path d="M6.5 9.5 5 11a2.1 2.1 0 0 1-3-3l1.5-1.5M9.5 6.5 11 5a2.1 2.1 0 0 1 3 3l-1.5 1.5M5.5 2v2M2 5.5h2M10.5 14v-2M14 10.5h-2"/></symbol>
+    <symbol id="i-filter" viewBox="0 0 16 16"><path d="M2.5 4h11M4.5 8h7M6.5 12h3"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 16 16"><path d="M6 4v8M10 4v8"/></symbol>
+  </defs>
+</svg>
+
+<header class="top">
+  <a class="brand" href="#pool" aria-label="PoolPilot home"><span class="brand-mark"><svg><use href="#i-logo"/></svg></span>PoolPilot</a>
+  <span class="crumb-sep" aria-hidden="true">/</span>
+  <button class="hubpick" aria-label="Hub: Mini"><span class="sdot ok"></span>Mini <span class="mono">openclaws-mac-mini</span><svg class="i xs" style="color:var(--text-3)"><use href="#i-chev"/></svg></button>
+  <nav class="tabs" aria-label="Sections">
+    <a class="tab" href="#pool" data-tab="pool">Pool <span class="count" aria-label="1 needs attention">1</span></a>
+    <a class="tab" href="#models" data-tab="models">Models</a>
+    <a class="tab" href="#signins" data-tab="signins">Sign-ins</a>
+    <a class="tab" href="#traces" data-tab="traces">Traces</a>
+  </nav>
+  <div class="top-right">
+    <span class="dirtag">Direction 5 · Switchboard</span>
+    <span class="clock mono">Wed Nov 4 · 14:32</span>
+    <span class="pill"><span class="sdot ok pulse"></span>All systems normal</span>
+  </div>
+</header>
+
+<div class="shell">
+<main class="page">
+
+<!-- ================= POOL ================= -->
+<section class="view" id="v-pool" data-view="pool">
+  <div class="phead">
+    <div>
+      <h1>Pool</h1>
+      <p>7 accounts pooled behind one hub, serving 5 clients on 3 devices.</p>
+    </div>
+    <div class="actions">
+      <button class="btn"><svg class="i sm"><use href="#i-refresh"/></svg>Refresh</button>
+      <button class="btn primary" data-open="add"><svg class="i sm"><use href="#i-plus"/></svg>Add account</button>
+    </div>
+  </div>
+
+  <div class="attn" role="status">
+    <span class="attn-ic"><svg class="i"><use href="#i-key"/></svg></span>
+    <p class="attn-txt"><b>Claude Pro needs sign-in.</b> Its token was rejected at 11:07, so Claude is running on 1 of 2 regular seats.</p>
+    <span class="attn-meta mono">3 h 25 min ago</span>
+    <button class="btn sm primary" data-reauth="cpro">Reauthenticate</button>
+  </div>
+
+  <div class="summary">
+    <div class="card sum">
+      <div class="sum-h"><h3>System</h3><span class="right mono">checked 14:32</span></div>
+      <div class="health">
+        <div><span class="chk"><svg class="i"><use href="#i-check"/></svg></span>Hub online<span>Mini</span></div>
+        <div><span class="chk"><svg class="i"><use href="#i-check"/></svg></span>Proxy reachable<span class="mono">:8317</span></div>
+        <div><span class="chk"><svg class="i"><use href="#i-check"/></svg></span>Trace storage<span>ClickHouse</span></div>
+      </div>
+    </div>
+    <div class="card sum">
+      <div class="sum-h"><span class="pg"><svg><use href="#i-codex"/></svg></span><h3>Codex pool</h3><span class="right">3 regular · 1 reserve</span></div>
+      <div class="windows">
+        <div class="win">
+          <div class="k"><span>Session · 5 h</span></div>
+          <div class="v num">51%<small>left</small></div>
+          <div class="bar"><i style="width:51%"></i></div>
+          <div class="r"><svg class="i xs"><use href="#i-refill"/></svg><span class="rt"><span class="hide-n">Refills </span>in 33 min <span class="muted">· 15:05</span></span></div>
+        </div>
+        <div class="win">
+          <div class="k"><span>Weekly</span></div>
+          <div class="v num">62%<small>left</small></div>
+          <div class="bar"><i style="width:62%"></i></div>
+          <div class="r"><svg class="i xs"><use href="#i-refill"/></svg><span class="rt"><span class="hide-n">Resets </span>in 2 d 7 h <span class="muted">· Fri 22:00</span></span></div>
+        </div>
+      </div>
+    </div>
+    <div class="card sum">
+      <div class="sum-h"><span class="pg"><svg><use href="#i-claude"/></svg></span><h3>Claude pool</h3><span class="right bad">1 seat needs sign-in</span></div>
+      <div class="windows">
+        <div class="win">
+          <div class="k"><span>Session · 5 h</span></div>
+          <div class="v num">54%<small>left</small></div>
+          <div class="bar"><i style="width:54%"></i></div>
+          <div class="r"><svg class="i xs"><use href="#i-refill"/></svg><span class="rt"><span class="hide-n">Refills </span>in 2 h 8 min <span class="muted">· 16:40</span></span></div>
+        </div>
+        <div class="win">
+          <div class="k"><span>Weekly</span><span class="hide-md">Opus 80% · Sonnet 71%</span></div>
+          <div class="v num">66%<small>left</small></div>
+          <div class="bar"><i style="width:66%"></i></div>
+          <div class="r"><svg class="i xs"><use href="#i-refill"/></svg><span class="rt"><span class="hide-n">Resets </span>in 1 d 3 h <span class="muted">· Thu 18:00</span></span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card routing">
+    <div class="rhead">
+      <h3>Routing</h3>
+      <span class="meta">Last hour · <span class="mono">212</span> requests</span>
+      <div class="legend" aria-label="Legend">
+        <span><svg viewBox="0 0 22 8"><path d="M1 4h20" stroke="var(--accent)" stroke-width="3" stroke-linecap="round"/></svg>Preferred</span>
+        <span><svg viewBox="0 0 22 8"><path d="M1 4h20" stroke="var(--wire)" stroke-width="3" stroke-linecap="round"/></svg>Active</span>
+        <span><svg viewBox="0 0 22 8"><path d="M1 4h20" stroke="var(--amber)" stroke-width="1.6" stroke-dasharray="4 3"/></svg>At limit</span>
+        <span class="opt"><svg viewBox="0 0 22 8"><path d="M1 4h20" stroke="var(--text-3)" stroke-width="1.4" stroke-dasharray="1.5 3.5" stroke-linecap="round"/></svg>Standby</span>
+        <span><svg viewBox="0 0 22 8"><path d="M1 4h8" stroke="var(--red)" stroke-width="1.6"/><path d="M14 4h7" stroke="var(--red)" stroke-width="1.4" stroke-dasharray="1.5 2.5" opacity=".5"/></svg>Broken</span>
+        <span class="seg" role="group" aria-label="Traffic window"><button aria-pressed="true">1 h</button><button aria-pressed="false">24 h</button></span>
+      </div>
+    </div>
+    <div class="canvas" id="canvas">
+      <svg class="wires" id="wires" aria-hidden="true"></svg>
+      <div class="labels" id="wlabels"></div>
+
+      <div class="col accts" id="accts"></div>
+
+      <div class="col hub">
+        <div class="hubnode" id="hub">
+          <div class="hub-h">
+            <span class="hub-ic"><svg><use href="#i-hub"/></svg></span>
+            <div style="min-width:0">
+              <div class="hub-name">Mini</div>
+              <div class="hub-host">openclaws-mac-mini</div>
+            </div>
+            <span class="online"><span class="sdot ok pulse"></span>Online</span>
+          </div>
+          <div class="hub-sec" id="hub-endpoint">
+            <div class="eyebrow"><span>Inference endpoint</span><span class="mono">Tailscale</span></div>
+            <div class="endpoint"><code><span>https://</span>openclaws-mac-mini<wbr>.tailc90c8f.ts.net<span>:8317</span></code><button class="copy" aria-label="Copy endpoint"><svg class="i sm"><use href="#i-copy"/></svg></button></div>
+          </div>
+          <div class="hub-sec">
+            <div class="eyebrow"><span>Routing now</span></div>
+            <div class="route" id="route-codex"><span class="pg"><svg><use href="#i-codex"/></svg></span><span class="pn">Codex</span><svg class="i xs arrow"><use href="#i-arrow"/></svg><span class="to">Duke Pro</span><span class="r2">68%</span></div>
+            <div class="route" id="route-claude"><span class="pg"><svg><use href="#i-claude"/></svg></span><span class="pn">Claude</span><svg class="i xs arrow"><use href="#i-arrow"/></svg><span class="to">Claude Max</span><span class="r2">32%</span></div>
+          </div>
+          <div class="hub-sec">
+            <div class="eyebrow"><span>Last 24 hours</span></div>
+            <div class="stats">
+              <div class="stat"><div class="k">Requests</div><div class="v num">4,812</div></div>
+              <div class="stat"><div class="k">Errors</div><div class="v num">37<small>0.8%</small></div></div>
+              <div class="stat"><div class="k">Ultrafast</div><div class="v num">612<small>via Duke Pro</small></div></div>
+              <div class="stat"><div class="k">Captured</div><div class="v num">1.9<small>GB</small></div></div>
+            </div>
+          </div>
+          <div class="hub-f">
+            <span><span class="chk"><svg class="i"><use href="#i-check"/></svg></span>Proxy</span>
+            <span><span class="chk"><svg class="i"><use href="#i-check"/></svg></span>Traces</span>
+            <span class="muted mono" style="margin-left:auto">import 14:32</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="col devs" id="devs">
+        <div class="colcap devcap"><span>Devices</span><span class="n">5 clients</span></div>
+        <div class="dev">
+          <div class="dev-h"><svg class="i sm"><use href="#i-laptop"/></svg><b>MacBook Pro</b><span class="seen">now</span></div>
+          <div class="cli" data-cli="mbp-codex"><span class="ci"><svg class="i"><use href="#i-app"/></svg></span><span class="n">Codex desktop</span><span class="sh">34%</span></div>
+          <div class="cli" data-cli="mbp-claude"><span class="ci"><svg class="i"><use href="#i-term"/></svg></span><span class="n">Claude Code</span><span class="sh">22%</span></div>
+        </div>
+        <div class="dev">
+          <div class="dev-h"><svg class="i sm"><use href="#i-studio"/></svg><b>Mac Studio</b><span class="seen">2 min ago</span></div>
+          <div class="cli" data-cli="studio-codex"><span class="ci"><svg class="i"><use href="#i-term"/></svg></span><span class="n">Codex CLI</span><span class="sh">24%</span></div>
+          <div class="cli" data-cli="studio-claude"><span class="ci"><svg class="i"><use href="#i-term"/></svg></span><span class="n">Claude Code</span><span class="sh">10%</span></div>
+        </div>
+        <div class="dev">
+          <div class="dev-h"><svg class="i sm"><use href="#i-mini"/></svg><b>Mini</b><span class="seen">this hub</span></div>
+          <div class="cli" data-cli="mini-codex"><span class="ci"><svg class="i"><use href="#i-term"/></svg></span><span class="n">Codex CLI</span><span class="sh">10%</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="cfoot">
+      <span>Line weight = share of the last hour's traffic</span><span class="sep"></span>
+      <span>Click an account to inspect it</span>
+      <span style="margin-left:auto" class="mono">inventory 14:31 · catalog 14:30</span>
+    </div>
+  </div>
+</section>
+
+<!-- ================= MODELS ================= -->
+<section class="view" id="v-models" data-view="models" hidden>
+  <div class="phead">
+    <div>
+      <h1>Models</h1>
+      <p>One catalog for every device. <span class="num">10</span> of <span class="num">16</span> models are on.</p>
+    </div>
+    <div class="actions">
+      <span class="muted mono" style="font-size:11.5px">refreshed 14:30</span>
+      <button class="btn"><svg class="i sm"><use href="#i-refresh"/></svg>Refresh catalog</button>
+    </div>
+  </div>
+  <div class="toolbar">
+    <label class="search"><svg class="i sm"><use href="#i-search"/></svg><input placeholder="Filter models or IDs" aria-label="Filter models"></label>
+    <span class="seg" role="group" aria-label="Show"><button aria-pressed="true">All 16</button><button aria-pressed="false">On 10</button><button aria-pressed="false">Off 6</button></span>
+  </div>
+  <div class="card">
+    <div class="mx-wrap"><table class="mx" id="matrix"></table></div>
+    <div class="mx-foot">
+      <span class="lg"><span class="cell on pref"></span>Preferred seat</span>
+      <span class="lg"><span class="cell on"></span>Serving</span>
+      <span class="lg"><span class="cell hollow"></span>Offered, seat not ready</span>
+      <span class="lg"><span style="width:10px;display:inline-block;border-top:1px dashed var(--line-3)"></span>Not offered</span>
+      <span class="note"><svg class="i sm"><use href="#i-info"/></svg>Codex desktop caches its model picker. Restart it to see changes.</span>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SIGN-INS ================= -->
+<section class="view" id="v-signins" data-view="signins" hidden>
+  <div class="phead">
+    <div>
+      <h1>Sign-ins</h1>
+      <p>Sign-ins, reauthentications and token refreshes across every seat.</p>
+    </div>
+    <div class="actions"><button class="btn"><svg class="i sm"><use href="#i-refresh"/></svg>Refresh history</button></div>
+  </div>
+  <div class="tiles">
+    <div class="card tile bad"><div class="k">Need sign-in now</div><div class="v num">1 <small>Claude Pro</small><button class="btn sm primary" style="margin-left:auto" data-reauth="cpro">Reauthenticate</button></div></div>
+    <div class="card tile"><div class="k">Reauthentications · 30 days</div><div class="v num">7 <small>across 4 seats</small></div></div>
+    <div class="card tile"><div class="k">Next token expiry</div><div class="v num">Nov 8 <small>Claude Spare · in 4 d</small></div></div>
+    <div class="card tile"><div class="k">Tracking since</div><div class="v num">Sep 30 <small>2026</small></div></div>
+  </div>
+  <div class="card" style="margin-bottom:12px">
+    <div class="cardh"><h3>Last 7 days</h3><span class="muted mono" style="font-size:11.5px">Oct 28 14:32 – Nov 4 14:32</span>
+      <div class="right tl-legend">
+        <span><i class="evd good"></i>Reauthenticated</span>
+        <span><i class="evd acc"></i>Sign-in step</span>
+        <span><i class="evd hollow"></i>Token refresh</span>
+        <span><i style="width:4px;height:12px;border-radius:2px;background:var(--red)"></i>Needs sign-in</span>
+      </div>
+    </div>
+    <div class="tl" id="timeline"></div>
+  </div>
+  <div class="card">
+    <div class="cardh"><h3>Activity</h3>
+      <div class="right fchips" id="fchips"></div>
+    </div>
+    <table class="tbl" id="history"></table>
+  </div>
+</section>
+
+<!-- ================= TRACES ================= -->
+<section class="view" id="v-traces" data-view="traces" hidden>
+  <div class="phead">
+    <div>
+      <h1>Traces</h1>
+      <p>Every request through the Mini, captured with its full payload. <span class="num">4,812</span> in 24 h · <span class="num">1.9 GB</span> stored.</p>
+    </div>
+    <div class="actions"><span class="pill"><span class="sdot ok pulse"></span>Live · imported 14:32</span><button class="btn icon" aria-label="Pause live updates"><svg class="i sm"><use href="#i-pause"/></svg></button></div>
+  </div>
+  <div class="toolbar">
+    <span class="seg" role="group" aria-label="Provider"><button aria-pressed="true">All</button><button aria-pressed="false">Codex</button><button aria-pressed="false">Claude</button></span>
+    <button class="select">Tier <b>Any</b><svg class="i xs"><use href="#i-chev"/></svg></button>
+    <button class="select">Model <b>Any</b><svg class="i xs"><use href="#i-chev"/></svg></button>
+    <button class="select">Status <b>Any</b><svg class="i xs"><use href="#i-chev"/></svg></button>
+    <label class="search" style="margin-left:auto"><svg class="i sm"><use href="#i-search"/></svg><input placeholder="Search path, account, request ID" aria-label="Search traces"></label>
+  </div>
+  <div class="card" style="margin-bottom:12px">
+    <div class="strip">
+      <div class="strip-h"><b>Requests per minute</b><span class="muted">last 60 min · <span class="mono">212</span> requests · <span class="mono">4</span> errors</span>
+        <div class="right"><span><i class="sw"></i>OK</span><span><i class="sw" style="background:var(--red)"></i>Error</span></div></div>
+      <div class="bars" id="bars"></div>
+      <div class="bars-x"><span>13:33</span><span>13:45</span><span>14:00</span><span>14:15</span><span>14:32</span></div>
+    </div>
+  </div>
+  <div class="card">
+    <table class="tbl tr" id="traces"></table>
+  </div>
+</section>
+
+</main>
+</div>
+
+<!-- inspector -->
+<aside class="insp" id="insp" aria-label="Account inspector"></aside>
+
+<!-- trace drawer -->
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="drawer" aria-label="Trace detail"></aside>
+
+<!-- sign-in modal -->
+<div class="overlay" id="m-signin" role="dialog" aria-modal="true" aria-labelledby="si-title">
+  <div class="modal" tabindex="-1">
+    <div class="m-h">
+      <span class="pg" style="width:32px;height:32px;border-radius:8px"><svg style="width:16px;height:16px"><use href="#i-claude"/></svg></span>
+      <div><h2 id="si-title">Reauthenticate Claude Pro</h2><p>Sign in once and the hub takes this seat back into the Claude pool.</p></div>
+      <button class="btn ghost icon" data-close aria-label="Close"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="stepper" aria-label="Progress">
+      <div class="step done"><span class="sc"><svg class="i"><use href="#i-check"/></svg></span>Open sign-in</div>
+      <div class="sline done"></div>
+      <div class="step cur" aria-current="step"><span class="sc">2</span>Sign in with provider</div>
+      <div class="sline"></div>
+      <div class="step"><span class="sc">3</span>Ready on the hub</div>
+    </div>
+    <div class="m-b">
+      <div class="waiting"><span class="spin"></span><div><b>Waiting for Claude sign-in</b><p>Finish in the browser window that opened. This step completes on its own.</p></div></div>
+      <div class="m-actions">
+        <button class="btn primary lg">Continue in PoolPilot<svg class="i sm"><use href="#i-ext"/></svg></button>
+        <button class="btn lg" id="fb-toggle" aria-expanded="true" aria-controls="fallback">Use browser without helper</button>
+      </div>
+      <div class="fallback" id="fallback">
+        <div class="fb-row"><span class="fb-n">1</span><div><b>Open the provider sign-in link</b>
+          <div class="fb-link"><code>https://claude.ai/oauth/authorize?client_id=pp-mini&amp;state=7Kq2…</code><button class="btn sm"><svg class="i xs"><use href="#i-copy"/></svg>Copy</button><button class="btn sm">Open<svg class="i xs"><use href="#i-ext"/></svg></button></div></div></div>
+        <div class="fb-row"><span class="fb-n">2</span><div><b>Paste the final callback URL</b>
+          <input class="field" placeholder="http://localhost:54545/callback?code=…&amp;state=…" aria-label="Callback URL">
+          <p class="hint">After signing in, the browser lands on a localhost page that may not load. Copy its full address.</p>
+          <div class="go"><button class="btn primary">Complete sign-in</button></div></div></div>
+      </div>
+    </div>
+    <div class="m-f">
+      <div class="cd"><svg class="ring" viewBox="0 0 20 20"><circle class="bg" cx="10" cy="10" r="8"/><circle class="fg" id="cd-ring" cx="10" cy="10" r="8" stroke-dasharray="50.27" stroke-dashoffset="0"/></svg><span>Sign-in window closes in <b id="cd">4:12</b></span></div>
+      <button class="btn" data-close>Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- add account modal -->
+<div class="overlay" id="m-add" role="dialog" aria-modal="true" aria-labelledby="add-title">
+  <div class="modal" tabindex="-1" style="width:460px">
+    <div class="m-h"><div><h2 id="add-title">Add account</h2><p>New seats join the regular pool after sign-in.</p></div><button class="btn ghost icon" data-close aria-label="Close"><svg class="i"><use href="#i-x"/></svg></button></div>
+    <div class="m-b" style="padding-top:16px">
+      <div class="formrow"><label>Provider</label>
+        <div class="prov-opts" role="radiogroup">
+          <button class="prov-opt" role="radio" aria-checked="true"><span class="pg"><svg><use href="#i-codex"/></svg></span><span><b>Codex</b><span>ChatGPT seat</span></span></button>
+          <button class="prov-opt" role="radio" aria-checked="false"><span class="pg"><svg><use href="#i-claude"/></svg></span><span><b>Claude</b><span>Claude seat</span></span></button>
+        </div></div>
+      <div class="formrow"><label for="acc-name">Name</label><input id="acc-name" class="field" style="font-family:var(--sans);font-size:13px" placeholder="e.g. Work Pro"></div>
+    </div>
+    <div class="m-f"><span class="muted" style="font-size:12px">You'll sign in on the next step.</span><button class="btn" data-close>Cancel</button><button class="btn primary" style="margin-left:0">Continue</button></div>
+  </div>
+</div>
+
+
+<script>
+const $=(s,r=document)=>r.querySelector(s), $$=(s,r=document)=>[...r.querySelectorAll(s)];
+const ic=(n,c='i sm')=>`<svg class="${c}"><use href="#i-${n}"/></svg>`;
+
+const ACCOUNTS=[
+ {id:'duke',name:'Duke Pro',prov:'codex',plan:'Pro',w:25,state:'ready',pref:true,uf:true,share:46,
+  s:62,sRel:'in 38 min',sAt:'15:10',wk:71,wRel:'in 2 d 18 h',wAt:'Sat Nov 7 · 09:00',
+  last:'Oct 28 · 08:41',lastSrc:'Mac menu',exp:'Nov 11',expRel:'in 6 d',reauth:1,models:9,
+  ev:[['acc hollow','Token refresh reported','Nov 4 09:58'],['good','Reauthenticated','Oct 28 08:41']]},
+ {id:'lite',name:'Pro Lite',prov:'codex',plan:'Pro Lite',w:5,state:'limit',share:3,
+  s:0,sRel:'in 1 h 16 min',sAt:'15:48',wk:23,wRel:'in 2 d 7 h',wAt:'Fri Nov 6 · 22:00',
+  last:'Oct 30 · 10:02',lastSrc:'Web UI',exp:'Nov 13',expRel:'in 8 d',reauth:0,models:9,
+  ev:[['acc','Account added','Oct 30 10:02']]},
+ {id:'team',name:'Team Seat',prov:'codex',plan:'Team',w:1,state:'ready',share:19,
+  s:18,sRel:'in 33 min',sAt:'15:05',wk:44,wRel:'in 3 d 21 h',wAt:'Sun Nov 8 · 11:30',
+  last:'Oct 19 · 14:06',lastSrc:'Web UI',exp:'Nov 10',expRel:'in 5 d',reauth:2,models:8,
+  ev:[['hollow','Token expired, renewed automatically','Nov 3 22:14'],['warn','Sign-in window expired','Oct 27 19:30']]},
+ {id:'plus',name:'Plus Personal',prov:'codex',plan:'Plus',w:1,state:'reserve',share:0,
+  s:100,sRel:'window not started',sAt:'',wk:92,wRel:'in 4 d 17 h',wAt:'Mon Nov 9 · 08:00',
+  last:'Oct 12 · 18:22',lastSrc:'Mac app',exp:'Nov 12',expRel:'in 7 d',reauth:0,models:8,ev:[]},
+ {id:'cmax',name:'Claude Max',prov:'claude',plan:'Max 20×',w:25,state:'ready',pref:true,share:32,
+  s:54,sRel:'in 2 h 8 min',sAt:'16:40',wk:66,wRel:'in 1 d 3 h',wAt:'Thu Nov 5 · 18:00',opus:80,sonnet:71,
+  last:'Nov 2 · 16:20',lastSrc:'Mac app',exp:'Nov 9',expRel:'in 4 d',reauth:1,models:3,
+  ev:[['good','Reauthenticated','Nov 2 16:20'],['acc','Provider sign-in received','Nov 2 16:19'],['acc','Reauthentication started','Nov 2 16:18']]},
+ {id:'cpro',name:'Claude Pro',prov:'claude',plan:'Pro',w:1,state:'signin',share:0,since:'11:07',
+  last:'Oct 21 · 13:12',lastSrc:'Web UI',exp:'Rejected Nov 4 · 11:07',reauth:3,models:3,
+  ev:[['bad','Reauthentication needed','Nov 4 11:07'],['good','Reauthenticated','Oct 21 13:12']]},
+ {id:'cspare',name:'Claude Spare',prov:'claude',plan:'Pro',w:1,state:'reserve',share:0,
+  s:100,sRel:'window not started',sAt:'',wk:97,wRel:'in 5 d 16 h',wAt:'Tue Nov 10 · 07:00',
+  last:'Oct 25 · 09:47',lastSrc:'Mac app',exp:'Nov 8',expRel:'in 4 d',reauth:0,models:3,ev:[]},
+];
+const A=Object.fromEntries(ACCOUNTS.map(a=>[a.id,a]));
+const LASTH={duke:[98,0,'14:32:08','gpt-6.1-sol'],lite:[6,1,'14:30:31','gpt-6-luna · 429'],team:[40,0,'14:31:12','gpt-6.1-terra'],cmax:[68,2,'14:31:55','claude-sonnet-5-5']};
+const CLIS={codex:[['app','Codex desktop','MacBook Pro'],['term','Codex CLI','Mac Studio'],['term','Codex CLI','Mini']],claude:[['term','Claude Code','MacBook Pro'],['term','Claude Code','Mac Studio']]};
+const STATE_LABEL={ready:'Ready',limit:'At limit',reserve:'Reserve',signin:'Sign-in required'};
+const PROV={codex:'Codex',claude:'Claude'};
+
+/* ---------- account nodes ---------- */
+function meter(t,v){const low=v<20;return `<span class="mm"><span class="t">${t}</span><span class="b"><i class="${low?'low':''}" style="width:${Math.max(v,0)}%"></i></span><span class="v ${v===0?'zero':low?'low':''}">${v}%</span></span>`}
+function node(a){
+  const chip=a.state==='limit'?'<span class="chip limit">At limit</span>':a.state==='reserve'?'':a.state==='signin'?'<span class="chip signin">Sign-in</span>':'';
+  const uf=a.uf?`<span class="uf" title="Ultrafast seat"><svg><use href="#i-bolt"/></svg>UF</span>`:'';
+  const body=a.state==='signin'
+    ?`<div class="acct-alert">${ic('alert','i xs')}Token rejected<span class="muted">since ${a.since}</span></div>`
+    :`<div class="mms">${meter('S',a.s)}${meter('W',a.wk)}</div>`;
+  return `<button class="acct ${a.state}" data-acct="${a.id}" aria-pressed="false" aria-label="${a.name}, ${STATE_LABEL[a.state]}">
+    <div class="acct-top"><span class="sdot ${a.state}"></span><span class="acct-name">${a.name}</span>${uf}${chip}<span class="acct-plan">${a.plan} · ${a.w}</span></div>${body}</button>`;
+}
+function renderAccts(){
+  const g=p=>{const list=ACCOUNTS.filter(a=>a.prov===p);const reg=list.filter(a=>a.state!=='reserve'),res=list.filter(a=>a.state==='reserve');
+    return `<div class="group"><div class="colcap"><span class="pg"><svg><use href="#i-${p}"/></svg></span>${PROV[p]}<span class="n">${list.length} seats</span></div>
+    ${reg.map(node).join('')}<div class="rsv"><b>Reserve</b>· <span class="hide-n">used </span>only when regular seats are out</div>${res.map(node).join('')}</div>`};
+  $('#accts').innerHTML=g('codex')+g('claude');
+}
+renderAccts();
+
+/* ---------- wires ---------- */
+const CLIENTS=[['mbp-codex',34],['mbp-claude',22],['studio-codex',24],['studio-claude',10],['mini-codex',10]];
+const sw=share=>1.25+share*0.1;
+function bez(x1,y1,x2,y2){const k=(x2-x1)*.5;return [[x1,y1],[x1+k,y1],[x2-k,y2],[x2,y2]]}
+function bpt(P,t){const u=1-t;return [0,1].map(i=>u*u*u*P[0][i]+3*u*u*t*P[1][i]+3*u*t*t*P[2][i]+t*t*t*P[3][i])}
+function split(P,t){const L=(a,b)=>[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t];const a=L(P[0],P[1]),b=L(P[1],P[2]),c=L(P[2],P[3]),d=L(a,b),e=L(b,c),f=L(d,e);return [[P[0],a,d,f],[f,e,c,P[3]]]}
+const dstr=P=>`M${P[0][0]},${P[0][1]} C${P[1][0]},${P[1][1]} ${P[2][0]},${P[2][1]} ${P[3][0]},${P[3][1]}`;
+let selected=null;
+function drawWires(){
+  const cv=$('#canvas'),svg=$('#wires'),lab=$('#wlabels');if(!cv.offsetParent)return;
+  const R=cv.getBoundingClientRect();const rel=r=>({l:r.left-R.left,r:r.right-R.left,t:r.top-R.top,b:r.bottom-R.top,cy:(r.top+r.bottom)/2-R.top});
+  svg.setAttribute('viewBox',`0 0 ${R.width} ${R.height}`);
+  const hub=rel($('#hub').getBoundingClientRect());
+  let out='',ports='',labels='';
+  ['codex','claude'].forEach(p=>{
+    const list=ACCOUNTS.filter(a=>a.prov===p);const row=rel($('#route-'+p).getBoundingClientRect());
+    const gap=9;
+    list.forEach((a,i)=>{
+      const n=rel($(`[data-acct="${a.id}"]`).getBoundingClientRect());
+      const x1=n.r,y1=n.cy,x2=hub.l,y2=row.cy+(i-(list.length-1)/2)*gap;
+      const P=bez(x1,y1,x2,y2);const hl=selected===a.id?' hl':'';
+      const cls=a.state==='signin'?'broken':a.state==='limit'?'limit':a.state==='reserve'?'standby':a.pref?'pref':'base';
+      const w=a.state==='ready'?sw(a.share):a.state==='limit'?1.6:1.4;
+      if(cls==='broken'){
+        const [s1,rest]=split(P,.54);const [,tail]=split(rest,.2);
+        out+=`<path class="w broken${hl}" d="${dstr(s1)}" stroke-width="1.6"/><path class="w broken-tail${hl}" d="${dstr(tail)}" stroke-width="1.4"/>`;
+        const bp=bpt(P,.6);labels+=`<span class="breakmark${hl}" style="left:${bp[0]}px;top:${bp[1]}px">${ic('x','i')}</span>`;
+        labels+=`<button class="reconnect" data-reauth="${a.id}" style="left:${x1+12}px;top:${y1}px">${ic('refresh','i')}Reconnect</button>`;
+      }else{
+        out+=`<path class="w ${cls}${hl}" d="${dstr(P)}" stroke-width="${w.toFixed(2)}"/>`;
+        if(a.state==='ready')out+=`<path class="flow ${a.pref?'pref':''}${hl}" d="${dstr(P)}" stroke-width="${Math.max(1,w-2).toFixed(2)}"/>`;
+        const lx=x1+12;
+        if(a.state==='ready')labels+=`<span class="wlabel ${a.pref?'pref':''}${hl}" style="left:${lx}px;top:${y1}px">${a.share}%</span>`;
+        if(a.state==='limit')labels+=`<span class="wlabel limit${hl}" style="left:${lx}px;top:${y1}px">${ic('clock','i')}back ${a.sAt}</span>`;
+        if(a.state==='reserve')labels+=`<span class="wlabel standby${hl}" style="left:${lx}px;top:${y1}px">standby</span>`;
+      }
+      const pc=a.pref?'pref':a.state==='limit'?'limit':a.state==='signin'?'broken':'';
+      ports+=`<circle class="port ${pc}" cx="${x1}" cy="${y1}" r="3.5"/>`;
+      if(a.state!=='signin')ports+=`<circle class="port ${pc}" cx="${x2}" cy="${y2}" r="${Math.max(2.6,(a.state==='ready'?w:1.4)/2+1).toFixed(2)}"/>`;
+    });
+  });
+  // hub -> clients
+  const ep=rel($('#hub').getBoundingClientRect());
+  const cy=ep.t+ (ep.b-ep.t)/2;
+  CLIENTS.forEach(([id,share],i)=>{
+    const c=rel($(`[data-cli="${id}"]`).getBoundingClientRect());const dev=rel($(`[data-cli="${id}"]`).closest('.dev').getBoundingClientRect());
+    const x1=hub.r,y1=cy+(i-2)*12,x2=dev.l,y2=c.cy;const P=bez(x1,y1,x2,y2);const w=sw(share);
+    const chl=selected&&id.endsWith(A[selected].prov)&&A[selected].state==='ready'?' hl':'';
+    out+=`<path class="w client${chl}" d="${dstr(P)}" stroke-width="${w.toFixed(2)}"/><path class="flow${chl}" d="${dstr(P)}" stroke-width="${Math.max(1,w-2).toFixed(2)}"/>`;
+    ports+=`<circle class="port" cx="${x1}" cy="${y1}" r="2.6"/><circle class="port" cx="${x2}" cy="${y2}" r="3.5"/>`;
+  });
+  svg.innerHTML=out+ports;lab.innerHTML=labels;
+  svg.classList.toggle('dim',!!selected);
+}
+new ResizeObserver(()=>drawWires()).observe($('#canvas'));
+window.addEventListener('resize',drawWires);
+
+/* ---------- inspector ---------- */
+function qw(label,v,rel,at){const low=v<20;return `<div class="qw"><div class="qw-top"><b>${label}</b><span class="val num">${v}%<small> left</small></span></div><div class="bar"><i class="${low?'low':''}" style="width:${v}%"></i></div><div class="qw-r"><span>Resets ${rel}</span><span class="mono">${at}</span></div></div>`}
+function openInspector(id){
+  const a=A[id];selected=id;
+  $$('.acct').forEach(b=>b.setAttribute('aria-pressed',b.dataset.acct===id));
+  const chipCls=a.state;const total=a.prov==='codex'?31:26;
+  let quota;
+  if(a.state==='signin'){quota=`<div class="callout bad">${ic('alert','i sm')}<div><b>Sign-in required since Nov 4 · 11:07.</b> The provider rejected this seat's token. Quota is unknown until you sign in again.</div></div>`}
+  else{quota=qw('Session · 5 h',a.s,a.sAt?a.sRel:'when first used',a.sAt?'today '+a.sAt:'not started')+qw('Weekly',a.wk,a.wRel,a.wAt);
+    if(a.opus!=null)quota+=`<div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px;padding-top:12px;border-top:1px dashed var(--line-2)">${qw('Opus weekly',a.opus,'Thu','18:00')}${qw('Sonnet weekly',a.sonnet,'Thu','18:00')}</div>`.replace(/<div class="qw">/g,'<div class="qw" style="margin:0">');}
+  const banner=a.state==='limit'?`<div class="callout warn" style="margin-top:12px">${ic('clock','i sm')}<div><b>Session exhausted.</b> Back in rotation ${a.sRel} at ${a.sAt}. Requests move to Duke Pro and Team Seat meanwhile.</div></div>`
+    :a.state==='reserve'?`<div class="callout" style="margin-top:12px;background:var(--surface-2);border-color:var(--line-2)">${ic('archive','i sm')}<div><b>Reserve seat.</b> Takes work only when every regular ${PROV[a.prov]} seat is out of quota.</div></div>`
+    :a.pref?`<div class="callout" style="margin-top:12px">${ic('arrow','i sm')}<div><b>Preferred ${PROV[a.prov]} route.</b> Carried ${a.share}% of all traffic in the last hour${a.uf?' and every Ultrafast request':''}.</div></div>`:'';
+  const codexModels=['gpt-6-astra','gpt-6.1-sol','gpt-6.1-terra','gpt-6-luna','gpt-image-2','codex-auto-review'];
+  const served=a.prov==='claude'?['claude-opus-5-5','claude-sonnet-5-5','claude-haiku-5-5']:a.models===9?codexModels:codexModels.filter(m=>m!=='gpt-6.1-sol');
+  $('#insp').innerHTML=`
+  <div class="insp-h">
+    <div class="insp-top"><span class="pg" style="width:16px;height:16px"><svg style="width:10px;height:10px"><use href="#i-${a.prov}"/></svg></span>${PROV[a.prov]} account<button class="btn ghost sm icon" id="insp-close" aria-label="Close inspector">${ic('x','i sm')}</button></div>
+    <div class="insp-title"><span class="sdot ${a.state}"></span><h2>${a.name}</h2><span class="chip ${chipCls}">${STATE_LABEL[a.state]}</span>${a.uf?`<span class="uf"><svg><use href="#i-bolt"/></svg>Ultrafast seat</span>`:''}</div>
+    <p class="insp-sub">${a.plan} plan · weight <span class="mono">${a.w}</span> of <span class="mono">${total}</span> in the ${PROV[a.prov]} pool${a.state==='reserve'?' (not counted while in reserve)':''}</p>
+    ${banner}
+  </div>
+  <div class="insp-b">
+    <div class="isec"><h4><span>Quota windows</span><span class="mono">as of 14:31</span></h4>${quota}</div>
+    <div class="isec"><h4>Account</h4><dl class="kv">
+      <dt>Plan</dt><dd>${a.plan} <span class="muted">· weight ${a.w}</span></dd>
+      <dt>Routing</dt><dd>${a.state==='ready'?`${a.share}% of last hour`:a.state==='reserve'?'Standby':'Paused'}${a.pref?' <span class="chip ready">Preferred</span>':''}</dd>
+      <dt>Last sign-in</dt><dd><span class="num">${a.last}</span> <span class="muted">via ${a.lastSrc}</span></dd>
+      <dt>Access token</dt><dd>${a.state==='signin'?`<span style="color:var(--red-text)">${a.exp}</span>`:`Expires ${a.exp} <span class="muted">· ${a.expRel}</span>`}</dd>
+      <dt>Reauths · 30 days</dt><dd class="num">${a.reauth}</dd>
+      <dt>Models</dt><dd>${a.models} offered <span class="muted">· ${served.length} on in catalog</span></dd>
+    </dl>
+    <div class="modelchips" style="margin-top:10px">${served.map(m=>`<span>${m}</span>`).join('')}</div></div>
+    <div class="isec"><h4><span>Last hour</span><span class="mono">13:32 – 14:32</span></h4>
+      ${LASTH[a.id]?`<div class="stats" style="grid-template-columns:1fr 1fr 1.6fr"><div class="stat"><div class="k">Requests</div><div class="v num">${LASTH[a.id][0]}</div></div><div class="stat"><div class="k">Errors</div><div class="v num">${LASTH[a.id][1]}</div></div><div class="stat"><div class="k">Last request · ${LASTH[a.id][2]}</div><div class="v mono" style="font-size:12px;font-weight:500;margin-top:4px">${LASTH[a.id][3]}</div></div></div>`:`<p class="muted" style="font-size:12px">No requests. ${a.state==='reserve'?'Reserve seats wait until regular seats run out.':'Paused until sign-in.'}</p>`}
+      <div class="mini-ev" style="margin-top:12px">${CLIS[a.prov].map(c=>`<div style="grid-template-columns:18px 1fr auto"><span class="cli" style="padding:0;height:auto;border:0"><span class="ci"><svg class="i"><use href="#i-${c[0]}"/></svg></span></span><span>${c[1]}</span><span class="muted" style="font-family:var(--sans)">${c[2]}</span></div>`).join('')}</div>
+    </div>
+    <div class="isec"><h4><span>Recent sign-in activity</span><a href="#signins" class="muted" style="font-size:11.5px">View all</a></h4>
+      ${a.ev.length?`<div class="mini-ev">${a.ev.map(e=>`<div><i class="evd ${e[0].split(' ').pop()}"></i><span>${e[1]}</span><span class="muted">${e[2]}</span></div>`).join('')}</div>`:'<p class="muted" style="font-size:12px">No activity in the last 30 days.</p>'}
+    </div>
+  </div>
+  <div class="insp-f">
+    <button class="btn ${a.state==='signin'?'primary':''}" data-reauth="${a.id}">${ic('key','i sm')}Reauthenticate</button>
+    <button class="btn">${ic('archive','i sm')}${a.state==='reserve'?'Move to regular':'Move to reserve'}</button>
+    <button class="btn" style="flex:0 0 auto" onclick="location.hash='signins'">${ic('history','i sm')}History</button>
+  </div>`;
+  $('#insp').classList.add('open');document.body.classList.add('inspecting');
+  $('#insp-close').onclick=closeInspector;
+  drawWires();setTimeout(drawWires,300);
+}
+function closeInspector(){selected=null;$('#insp').classList.remove('open');document.body.classList.remove('inspecting');$$('.acct').forEach(b=>b.setAttribute('aria-pressed','false'));drawWires();setTimeout(drawWires,300);if(location.hash==='#inspect')history.replaceState(null,'','#pool')}
+$('#accts').addEventListener('click',e=>{const b=e.target.closest('.acct');if(b){selected===b.dataset.acct?closeInspector():openInspector(b.dataset.acct)}});
+
+/* ---------- models matrix ---------- */
+const MODELS=[
+ ['codex','GPT 6 Astra','gpt-6-astra',1,'uf'],['codex','GPT 6.1 Sol','gpt-6.1-sol',1,'uf'],['codex','GPT 6.1 Terra','gpt-6.1-terra',1,'fast'],['codex','GPT 6 Luna','gpt-6-luna',1,'fast'],
+ ['codex','GPT 6 Sol','gpt-6-sol',0,'std'],['codex','GPT 5.6 Sol','gpt-5.6-sol',0,'std'],['codex','GPT 5.6 Terra','gpt-5.6-terra',0,'std'],['codex','GPT 5.6 Luna','gpt-5.6-luna',0,'std'],
+ ['codex','GPT Image 2','gpt-image-2',1,'std','Images'],['codex','Codex Auto Review','codex-auto-review',1,'std','Internal review'],
+ ['claude','Claude Opus 5.5','claude-opus-5-5',1,'std'],['claude','Claude Sonnet 5.5','claude-sonnet-5-5',1,'fast'],['claude','Claude Haiku 5.5','claude-haiku-5-5',1,'std'],
+ ['claude','Claude Fable 5','claude-fable-5',0,'std'],['claude','Claude Fable 5.1','claude-fable-5-1',0,'std'],['claude','Claude Opus 5','claude-opus-5',0,'std'],
+];
+function offers(a,m){
+  if(a.prov!==m[0])return false;
+  if(a.prov==='codex'){if(m[2]==='gpt-5.6-luna')return false;if(a.models===8&&m[2]==='gpt-6.1-sol')return false;return true}
+  return ['claude-opus-5-5','claude-sonnet-5-5','claude-haiku-5-5'].includes(m[2]);
+}
+const SPEED={uf:`<span class="speed uf"><svg><use href="#i-bolt"/></svg>Ultrafast</span>`,fast:`<span class="speed fast"><svg viewBox="0 0 16 16"><path d="M3 4.5 7 8l-4 3.5M8.5 4.5l4 3.5-4 3.5"/></svg>Fast</span>`,std:`<span class="speed">Standard</span>`};
+function renderMatrix(){
+  const accs=ACCOUNTS;const codexN=accs.filter(a=>a.prov==='codex').length;
+  let h=`<thead><tr class="band"><th colspan="3"></th><th class="grp" colspan="${codexN}"><span>${ic('codex','i xs')}Codex seats</span></th><th class="grp" colspan="${accs.length-codexN}"><span>${ic('claude','i xs')}Claude seats</span></th><th></th></tr>
+  <tr><th style="width:56px">On</th><th>Model</th><th style="width:110px">Speed</th>${accs.map((a,i)=>`<th class="acc ${i===0||i===codexN?'first':''}"><span class="an">${a.name}</span><span class="as"><span class="sdot ${a.state}"></span>${STATE_LABEL[a.state].replace('Sign-in required','Sign-in')}</span></th>`).join('')}<th style="width:170px;border-left:1px solid var(--line)">Serving now</th></tr></thead><tbody>`;
+  ['codex','claude'].forEach(p=>{
+    const ms=MODELS.filter(m=>m[0]===p);
+    h+=`<tr class="gh"><td colspan="${4+accs.length}"><span style="display:inline-flex;align-items:center;gap:8px">${PROV[p]}<span class="gm">${ms.length} models · ${ms.filter(m=>m[3]).length} on</span></span></td></tr>`;
+    ms.forEach(m=>{
+      let ready=0,stand=0;
+      const cells=accs.map((a,i)=>{const o=offers(a,m);if(o){a.state==='ready'?ready++:stand++}
+        const c=!o?'':a.state==='ready'?`<span class="cell on ${a.pref?'pref':''}" title="${a.name} serves ${m[2]}"></span>`:`<span class="cell hollow" title="${a.name}: ${STATE_LABEL[a.state]}"></span>`;
+        return `<td class="acc dimmable ${i===0||i===codexN?'first':''} ${a.prov!==m[0]?'na':''}">${c}</td>`}).join('');
+      const tot=ready+stand;const serv=!m[3]?'<span class="muted">Off</span>':!tot?'<span class="muted">No seat offers it</span>':ready?`<b style="font-weight:500">${ready}</b> <span class="muted">of ${tot} seats ready</span>`:'<span style="color:var(--red-text)">No ready seat</span>';
+      h+=`<tr class="${m[3]?'':'off'}"><td><button class="switch" role="switch" aria-checked="${!!m[3]}" aria-label="${m[1]}"></button></td>
+      <td class="dimmable"><div class="mname"><b>${m[1]}${m[5]?` <span class="muted" style="font-weight:400;font-size:11.5px">· ${m[5]}</span>`:''}</b><span class="mono">${m[2]}</span></div></td>
+      <td class="dimmable">${m[3]?SPEED[m[4]]:'<span class="muted">—</span>'}</td>${cells}<td class="served dimmable" style="border-left:1px solid var(--line)">${serv}</td></tr>`;
+    });
+  });
+  $('#matrix').innerHTML=h+'</tbody>';
+  $$('#matrix .switch').forEach(s=>s.onclick=()=>{const on=s.getAttribute('aria-checked')!=='true';s.setAttribute('aria-checked',on);s.closest('tr').classList.toggle('off',!on)});
+}
+renderMatrix();
+
+/* ---------- sign-ins ---------- */
+const HIST=[
+ ['Nov 4','11:07','cpro','Reauthentication needed','bad','Proxy','i-globe'],
+ ['Nov 4','09:58','duke','Token refresh reported','hollow','Proxy','i-globe'],
+ ['Nov 3','22:14','team','Access token expired, renewed automatically 22:15','hollow','Proxy','i-globe'],
+ ['Nov 2','16:20','cmax','Reauthenticated','good','Mac app','i-app'],
+ ['Nov 2','16:19','cmax','Provider sign-in received','acc','Mac app','i-app'],
+ ['Nov 2','16:18','cmax','Reauthentication started','acc','Web UI','i-globe'],
+ ['Oct 30','10:02','lite','Account added','acc','Web UI','i-globe'],
+ ['Oct 28','08:41','duke','Reauthenticated','good','Mac menu','i-menu'],
+ ['Oct 27','19:30','team','Sign-in window expired','warn','Web UI','i-globe'],
+ ['Oct 21','13:12','cpro','Reauthenticated','good','Web UI','i-globe'],
+];
+// timeline: Oct 28 14:32 -> Nov 4 14:32 (168h)
+const dayIdx={'Oct 28':0,'Oct 29':1,'Oct 30':2,'Oct 31':3,'Nov 1':4,'Nov 2':5,'Nov 3':6,'Nov 4':7};
+const pos=(d,t)=>{const[h,m]=t.split(':').map(Number);const hrs=dayIdx[d]*24+h+m/60-14.533;return hrs/168*100};
+function renderTimeline(){
+  const ticks=['Oct 29','Oct 30','Oct 31','Nov 1','Nov 2','Nov 3','Nov 4'].map(d=>[d,pos(d,'00:00')]);
+  let h=`<div class="tl-axis"><span></span><div class="ticks">${ticks.map(([d,p])=>`<span style="left:${p}%">${d.replace('Nov ','Nov ').replace('Oct ','Oct ')}</span>`).join('')}<span class="now" style="left:100%;transform:translate(-100%,-50%)">now</span></div></div>`;
+  h+=`<div class="lanes"><div class="gridlines">${ticks.map(([,p])=>`<i style="left:${p}%"></i>`).join('')}<i class="now" style="left:calc(100% - 1px)"></i></div>`;
+  ACCOUNTS.forEach(a=>{
+    const evs=HIST.filter(e=>e[2]===a.id&&dayIdx[e[0]]!=null&&pos(e[0],e[1])>=0);
+    let tr='';
+    evs.forEach(e=>{const p=pos(e[0],e[1]);
+      if(e[4]==='bad'){tr+=`<span class="need" style="left:${p}%;right:0"></span><span class="ev bad" style="left:${p}%" title="${e[3]} · ${e[0]} ${e[1]}"></span>`}
+      else tr+=`<span class="ev ${e[4]}" style="left:${p}%" title="${e[3]} · ${e[0]} ${e[1]}"></span>`});
+    const lblE=evs.filter(e=>e[4]!=='bad');
+    if(a.id==='cmax')tr+=`<span class="evlbl" style="left:${pos('Nov 2','16:20')}%">Reauthenticated · 3 steps in 2 min</span>`;
+    else if(lblE.length===1&&a.id!=='duke'){const p=pos(lblE[0][0],lblE[0][1]);tr+=`<span class="evlbl" style="left:${p}%;${p>75?'transform:translate(calc(-100% - 10px),-50%)':''}">${lblE[0][3].replace(', renewed automatically 22:15',' · renewed 22:15')}</span>`}
+    if(a.id==='duke')tr+=`<span class="evlbl" style="left:${pos('Nov 4','09:58')}%;transform:translate(calc(-100% - 10px),-50%)">Token refresh</span>`;
+    h+=`<div class="lane"><div class="ln"><span class="sdot ${a.state}"></span>${a.name}<span class="muted">${a.reauth?a.reauth+' reauth'+(a.reauth>1?'s':''):''}</span></div><div class="track">${tr}</div></div>`;
+  });
+  $('#timeline').innerHTML=h+'</div>';
+  // flag label for claude pro placed inside hatched area
+  const cp=$$('.lane')[5];if(cp){const t=cp.querySelector('.track');t.insertAdjacentHTML('beforeend',`<span class="flag" style="left:${pos('Nov 4','11:07')}%;transform:translate(calc(-100% - 10px),-50%)">Needs sign-in · 3 h 25 min</span>`)}
+}
+renderTimeline();
+let hFilter='all';
+function renderHistory(){
+  const ids=['all',...ACCOUNTS.map(a=>a.id)];
+  $('#fchips').innerHTML=ids.map(id=>`<button class="fchip" data-f="${id}" aria-pressed="${hFilter===id}">${id==='all'?'All accounts':A[id].name}</button>`).join('');
+  const rows=HIST.filter(e=>hFilter==='all'||e[2]===hFilter);
+  $('#history').innerHTML=`<thead><tr><th style="width:130px">When</th><th style="width:190px">Account</th><th>Event</th><th style="width:150px">Source</th><th style="width:130px"></th></tr></thead><tbody>${rows.map(e=>{const a=A[e[2]];
+    return `<tr><td class="t">${e[0]} · ${e[1]}</td><td><span class="acc-cell"><span class="pg" style="width:16px;height:16px"><svg style="width:9px;height:9px"><use href="#i-${a.prov}"/></svg></span>${a.name}</span></td>
+    <td><span class="evtag ${e[4]}"><i class="evd ${e[4]}"></i><b>${e[3]}</b></span></td><td><span class="src"><svg class="i sm"><use href="#${e[6]}"/></svg>${e[5]}</span></td>
+    <td style="text-align:right">${e[4]==='bad'&&e[2]==='cpro'?`<button class="btn sm primary" data-reauth="cpro">Reauthenticate</button>`:''}</td></tr>`}).join('')}</tbody>`;
+}
+renderHistory();
+$('#fchips').addEventListener('click',e=>{const b=e.target.closest('.fchip');if(b){hFilter=b.dataset.f;renderHistory()}});
+
+/* ---------- traces ---------- */
+const TR=[
+ ['14:32:08','gpt-6.1-sol','/v1/responses','duke',200,'ultrafast','default','WebSocket'],
+ ['14:31:55','claude-sonnet-5-5','/v1/messages','cmax',200,'auto','default','HTTP'],
+ ['14:31:40','gpt-6-astra','/v1/responses','duke',200,'priority','priority','WebSocket'],
+ ['14:31:12','gpt-6.1-terra','/v1/responses','team',200,'default','default','HTTP'],
+ ['14:30:58','claude-opus-5-5','/v1/messages','cmax',529,'auto','default','HTTP'],
+ ['14:30:31','gpt-6-luna','/v1/responses','lite',429,'default','n/a','HTTP'],
+ ['14:30:30','gpt-6-luna','/v1/responses','team',200,'default','default','HTTP'],
+ ['14:29:47','','/v1/models','',200,'n/a','n/a','HTTP'],
+ ['14:28:02','gpt-6.1-sol','/v1/responses','duke',200,'ultrafast','default','WebSocket'],
+ ['14:27:19','claude-haiku-5-5','/v1/messages','cmax',200,'auto','default','HTTP'],
+];
+function renderTraces(){
+  $('#traces').innerHTML=`<thead><tr><th style="width:110px">Time</th><th>Model · path</th><th style="width:170px">Account</th><th style="width:90px">Status</th><th style="width:210px">Tier · requested → upstream</th><th style="width:120px">Transport</th></tr></thead><tbody>${TR.map((t,i)=>{const a=A[t[3]];const down=t[5]!==t[6]&&t[6]!=='n/a'&&t[5]!=='auto';
+  return `<tr data-tr="${i}" tabindex="0"><td class="t">${t[0]}</td><td><span class="mp">${t[1]?`<span class="mono">${t[1]}</span>`:''}<span class="mono path">${t[2]}</span></span></td>
+  <td>${a?`<span class="acc-cell"><span class="sdot ${a.state}" style="box-shadow:none;width:6px;height:6px"></span>${a.name}</span>`:'<span class="muted">n/a</span>'}</td>
+  <td><span class="code ${t[4]>=500?'e5':t[4]>=400?'e4':''}"><i></i>${t[4]}</span></td>
+  <td><span class="tier">${t[5]}${ic('arrow','i xs')}<span class="${down?'down':''}">${t[6]}</span></span></td>
+  <td><span class="tport">${ic(t[7]==='WebSocket'?'ws':'http','i sm')}${t[7]}</span></td></tr>`}).join('')}</tbody>`;
+  const vals=[3,4,2,5,3,4,6,3,2,4,5,3,4,3,2,3,5,4,6,4,3,2,3,4,5,3,4,3,5,6,4,3,2,4,3,5,4,3,4,6,5,3,2,3,4,5,4,3,2,3,4,3,5,4,3,4,5,4,3,5];
+  const errs={17:1,40:1,57:2};const max=8;
+  $('#bars').innerHTML=vals.map((v,i)=>{const e=errs[i]||0;return `<div class="${i===59?'last':''}" title="${v} requests">${e?`<i class="err" style="height:${e/max*100}%;animation-delay:${i*8}ms"></i>`:''}<i style="height:${(v-e)/max*100}%;animation-delay:${i*8}ms"></i></div>`}).join('');
+}
+renderTraces();
+$('#traces').addEventListener('click',e=>{const r=e.target.closest('tr[data-tr]');if(r)openTrace(+r.dataset.tr)});
+$('#traces').addEventListener('keydown',e=>{if(e.key==='Enter'){const r=e.target.closest('tr[data-tr]');if(r)openTrace(+r.dataset.tr)}});
+function openTrace(i){
+  const t=TR[i];const a=A[t[3]];
+  $$('#traces tr').forEach(r=>r.classList.toggle('sel',r.dataset.tr==i));
+  const req=t[1]?`<span class="c">POST ${t[2]} HTTP/1.1</span>
+<span class="c">host: openclaws-mac-mini.tailc90c8f.ts.net:8317</span>
+
+{
+  <span class="k">"model"</span>: <span class="s">"${t[1]}"</span>,
+  <span class="k">"input"</span>: <span class="s">"Rename retryWith to withRetry."</span>,
+  <span class="k">"service_tier"</span>: <span class="s">"${t[5]}"</span>,
+  <span class="k">"stream"</span>: <span class="n">true</span>
+}`:`<span class="c">GET /v1/models HTTP/1.1</span>`;
+  const resH=`<span class="c">HTTP/1.1 ${t[4]} ${t[4]===200?'OK':t[4]===429?'Too Many Requests':'Overloaded'}</span>
+<span class="k">content-type</span>: text/event-stream
+<span class="k">x-poolpilot-account</span>: ${a?a.id+'-'+a.prov:'none'}
+<span class="k">x-poolpilot-tier</span>: ${t[5]} → ${t[6]}
+<span class="k">x-request-id</span>: req_7f3a9c2e41b8`;
+  const sse=`<span class="k">event</span>: response.created
+<span class="k">data</span>: {"id":"resp_8c1e04d2","status":"in_progress"}
+
+<span class="k">event</span>: response.output_text.delta
+<span class="k">data</span>: {"delta":"I'll rename <span class="s">retryWith</span> in src/net/retry.ts"}
+
+<span class="k">event</span>: response.completed
+<span class="k">data</span>: {"usage":{"input_tokens":<span class="n">1824</span>,"output_tokens":<span class="n">312</span>}}`;
+  const note=t[5]==='ultrafast'&&t[6]==='default'?`<div class="callout warn">${ic('info','i sm')}<div><b>Requested Ultrafast, served at default tier.</b> The upstream did not grant priority for this request. It still went through ${a.name}, the Ultrafast seat.</div></div>`:'';
+  $('#drawer').innerHTML=`<div class="dr-h"><div class="row"><span class="code ${t[4]>=500?'e5':t[4]>=400?'e4':''}"><i></i>${t[4]}</span><h2>${t[1]||t[2]}</h2><button class="btn ghost sm icon" style="margin-left:auto" id="dr-close" aria-label="Close">${ic('x','i sm')}</button></div>
+  <p class="muted mono" style="font-size:11.5px;margin-top:4px">Nov 4 · ${t[0]} · ${t[2]} · req_7f3a9c2e41b8</p></div>
+  <div class="dr-meta"><div><div class="k">Account</div><div class="v">${a?a.name:'n/a'}</div></div><div><div class="k">Tier</div><div class="v mono">${t[5]} → ${t[6]}</div></div><div><div class="k">Transport</div><div class="v">${t[7]}</div></div><div><div class="k">Client</div><div class="v">${t[1].startsWith('claude')?'Claude Code':'Codex desktop'}</div></div></div>
+  <div class="dr-b">${note}
+    <div class="pl"><h4>Request<button class="btn sm">${ic('copy','i xs')}Copy</button></h4><pre>${req}</pre></div>
+    <div class="pl"><h4>Response headers</h4><pre>${resH}</pre></div>
+    ${t[1]?`<div class="pl"><h4>Stream · 3 of 48 events<button class="btn sm">Show all</button></h4><pre>${sse}</pre></div>`:''}
+  </div>`;
+  $('#drawer').classList.add('open');$('#scrim').classList.add('on');
+  $('#dr-close').onclick=closeTrace;
+}
+function closeTrace(){$('#drawer').classList.remove('open');$('#scrim').classList.remove('on');$$('#traces tr').forEach(r=>r.classList.remove('sel'));if(location.hash==='#trace')history.replaceState(null,'','#traces')}
+$('#scrim').onclick=closeTrace;
+
+/* ---------- modals ---------- */
+let cdTimer,cdLeft=252;
+function openModal(id){const m=$('#'+id);m.classList.add('on');if(id==='m-signin'){cdLeft=252;tick();clearInterval(cdTimer);cdTimer=setInterval(tick,1000)}setTimeout(()=>m.querySelector('.modal').focus({preventScroll:true}),50)}
+function closeModals(){$$('.overlay').forEach(o=>o.classList.remove('on'));clearInterval(cdTimer);if(location.hash==='#signin-modal'||location.hash==='#add-account')history.replaceState(null,'','#pool')}
+function tick(){cdLeft=Math.max(0,cdLeft-1);$('#cd').textContent=`${Math.floor(cdLeft/60)}:${String(cdLeft%60).padStart(2,'0')}`;$('#cd-ring').style.strokeDashoffset=(50.27*(1-cdLeft/300)).toFixed(2)}
+document.addEventListener('click',e=>{
+  if(e.target.closest('[data-reauth]')){e.stopPropagation();openModal('m-signin');return}
+  if(e.target.closest('[data-open=add]')){openModal('m-add');return}
+  if(e.target.closest('[data-close]')||e.target.classList.contains('overlay'))closeModals();
+});
+$('#fb-toggle').onclick=()=>{const f=$('#fallback');f.hidden=!f.hidden;$('#fb-toggle').setAttribute('aria-expanded',!f.hidden)};
+$$('.prov-opt').forEach(b=>b.onclick=()=>$$('.prov-opt').forEach(x=>x.setAttribute('aria-checked',x===b)));
+$$('.seg').forEach(s=>s.addEventListener('click',e=>{const b=e.target.closest('button');if(b)$$('button',s).forEach(x=>x.setAttribute('aria-pressed',x===b))}));
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeModals();closeTrace();if(selected)closeInspector()}});
+
+/* ---------- routing ---------- */
+function route(){
+  const h=(location.hash||'#pool').slice(1);
+  const view={pool:'pool',inspect:'pool','signin-modal':'pool','add-account':'pool',models:'models',signins:'signins',traces:'traces',trace:'traces'}[h]||'pool';
+  $$('.view').forEach(v=>{const show=v.dataset.view===view;if(show&&v.hidden&&booted){v.classList.remove('anim');void v.offsetWidth;v.classList.add('anim')}v.hidden=!show});
+  $$('.tab').forEach(t=>{if(t.dataset.tab===view)t.setAttribute('aria-current','page');else t.removeAttribute('aria-current')});
+  if(view!=='pool'&&selected)closeInspector();
+  $$('.overlay').forEach(o=>o.classList.remove('on'));
+  if(h==='inspect')openInspector('duke');
+  if(h==='signin-modal')openModal('m-signin');
+  if(h==='add-account')openModal('m-add');
+  if(h==='trace')openTrace(0);else if(view!=='traces'||h!=='trace'){$('#drawer').classList.remove('open');$('#scrim').classList.remove('on')}
+  window.scrollTo(0,0);
+  requestAnimationFrame(drawWires);
+}
+let booted=false;
+window.addEventListener('hashchange',route);
+route();booted=true;
+</script>
+</body>
+</html>

@@ -1,0 +1,1289 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>PoolPilot · The Mini</title>
+<style>
+/* ------------------------------------------------------------------
+   PoolPilot · Direction 3 · Ledger
+   Base unit 8px. Type scale (major third, 15px UI base):
+   11 · 13 · 15 · 17 · 20 · 25 · 31 · 39 · 61 · 96
+   ------------------------------------------------------------------ */
+:root{
+  --paper:#f5f2ea;
+  --paper-deep:#ede8dc;
+  --sheet:#fbf9f4;
+  --ink:#1a1814;
+  --ink-2:rgba(26,24,20,.80);
+  --ink-3:rgba(26,24,20,.64);
+  --ink-4:rgba(26,24,20,.40);
+  --rule:rgba(26,24,20,.26);
+  --hair:rgba(26,24,20,.13);
+  --wash:rgba(26,24,20,.035);
+  --red:#d6432b;
+  --red-text:#b9361f;
+  --red-wash:rgba(214,67,43,.07);
+  --green:#2f6b4f;
+  --scrim:rgba(26,24,20,.34);
+  --serif:"Iowan Old Style", ui-serif, "New York", Georgia, serif;
+  --sans:-apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --mono:ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --gutter:24px;
+  --margin:64px;
+  --ease:cubic-bezier(.2,.7,.2,1);
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --paper:#15130f;
+    --paper-deep:#1d1b16;
+    --sheet:#1f1c17;
+    --ink:#ece6d7;
+    --ink-2:rgba(236,230,215,.82);
+    --ink-3:rgba(236,230,215,.64);
+    --ink-4:rgba(236,230,215,.40);
+    --rule:rgba(236,230,215,.26);
+    --hair:rgba(236,230,215,.12);
+    --wash:rgba(236,230,215,.04);
+    --red:#e8654b;
+    --red-text:#f07d64;
+    --red-wash:rgba(232,101,75,.10);
+    --green:#74b391;
+    --scrim:rgba(0,0,0,.55);
+  }
+}
+
+*{box-sizing:border-box}
+html{background:var(--paper);color:var(--ink);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+body{margin:0;font:400 15px/24px var(--sans);font-variant-numeric:tabular-nums lining-nums;min-width:1000px}
+h1,h2,h3,h4,p,ol,ul,dl,dd,figure{margin:0;padding:0}
+ol,ul{list-style:none}
+button,input,select{font:inherit;color:inherit}
+button{background:none;border:0;padding:0;cursor:pointer;text-align:inherit}
+a{color:inherit}
+code{font-family:var(--mono);font-size:12px}
+:focus-visible{outline:2px solid var(--ink);outline-offset:3px;border-radius:2px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+
+.wrap{max-width:1440px;margin:0 auto;padding:0 var(--margin)}
+.grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:var(--gutter)}
+
+.serif{font-family:var(--serif);font-variant-numeric:oldstyle-nums proportional-nums}
+.caps{font:600 11px/16px var(--sans);letter-spacing:.11em;text-transform:uppercase;color:var(--ink-3)}
+.muted{color:var(--ink-3)}
+.fig{font-variant-numeric:tabular-nums lining-nums}
+
+/* Links and link-styled buttons */
+.link{color:var(--ink);text-decoration:underline;text-decoration-color:var(--ink-4);text-decoration-thickness:1px;text-underline-offset:3px;transition:text-decoration-color .15s}
+.link:hover{text-decoration-color:var(--ink)}
+.link-red{color:var(--red-text);text-decoration-color:color-mix(in srgb,var(--red) 45%,transparent)}
+.link-red:hover{text-decoration-color:var(--red)}
+
+/* ---------- Masthead ---------- */
+.dateline{display:flex;justify-content:space-between;align-items:center;height:40px;border-bottom:1px solid var(--hair)}
+.dateline p{display:flex;align-items:center;gap:10px}
+.dateline .sep{color:var(--ink-4)}
+.dateline .ok{color:var(--green)}
+.edition{color:var(--ink-4)}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green);flex:none}
+.dot.live{box-shadow:0 0 0 0 color-mix(in srgb,var(--green) 50%,transparent);animation:pulse 2.4s ease-out infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--green) 45%,transparent)}70%,100%{box-shadow:0 0 0 6px transparent}}
+
+.nameplate{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2px solid var(--ink);position:relative}
+.nameplate::after{content:"";position:absolute;left:0;right:0;bottom:-5px;border-bottom:1px solid var(--ink)}
+.brand{display:flex;align-items:baseline;gap:20px;padding:24px 0 16px}
+.wordmark{display:flex;align-items:center;gap:12px;font:400 39px/48px var(--serif);letter-spacing:-.012em}
+.wordmark svg{width:34px;height:24px;color:var(--ink);transform:translateY(2px)}
+.motto{font:italic 400 17px/24px var(--serif);color:var(--ink-3)}
+.nav{display:flex;gap:32px}
+.nav a{position:relative;display:block;padding:0 0 18px;font:500 15px/24px var(--sans);color:var(--ink-3);text-decoration:none;transition:color .15s}
+.nav a:hover{color:var(--ink)}
+.nav a[aria-current="page"]{color:var(--ink)}
+.nav a::after{content:"";position:absolute;left:0;right:0;bottom:0;height:3px;background:var(--ink);transform:scaleX(0);transform-origin:left;transition:transform .28s var(--ease)}
+.nav a[aria-current="page"]::after{transform:scaleX(1)}
+.nav .count{font:600 11px/1 var(--sans);color:var(--red-text);margin-left:3px;vertical-align:5px}
+
+/* ---------- Page scaffolding ---------- */
+main{padding-bottom:96px}
+.page{display:none}
+.page.is-active{display:block;animation:enter .32s var(--ease) both}
+@keyframes enter{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+
+.lead{padding-top:48px}
+.lead-main{grid-column:1/9}
+.lead-side{grid-column:10/13;padding-top:0}
+.kicker{margin-bottom:16px}
+.kicker b{color:var(--ink);font-weight:600}
+.headline{font:400 39px/48px var(--serif);letter-spacing:-.008em;font-variant-numeric:oldstyle-nums proportional-nums;text-wrap:pretty;hanging-punctuation:first}
+.headline b{font-weight:700}
+.headline .attn{color:var(--red-text)}
+.inline-act{font:italic 400 39px/48px var(--serif);color:var(--red-text);text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:7px;text-decoration-color:color-mix(in srgb,var(--red) 50%,transparent);white-space:nowrap;transition:text-decoration-color .15s}
+.inline-act:hover{text-decoration-color:var(--red)}
+.inline-act .arr{display:inline-block;margin-left:.18em;font-style:normal;font-family:var(--sans);font-size:.7em;transition:transform .2s var(--ease)}
+.inline-act:hover .arr{transform:translateX(3px)}
+.dek{margin-top:24px;font:400 17px/28px var(--sans);color:var(--ink-2);max-width:42em;text-wrap:pretty}
+
+/* Side column: route + vitals */
+.side-block + .side-block{margin-top:32px}
+.side-block > .caps{padding-bottom:8px;border-bottom:1px solid var(--ink);margin-bottom:12px}
+.route{display:grid;grid-template-columns:1fr 20px 1fr 20px 1fr;column-gap:10px;align-items:start}
+.route-n{display:block;font:400 39px/40px var(--serif);font-variant-numeric:oldstyle-nums}
+.route-l{display:block;font:italic 400 15px/20px var(--serif)}
+.route-d{display:block;font:12px/16px var(--sans);color:var(--ink-3);margin-top:4px}
+.route-arrow{padding-top:14px;color:var(--ink-4)}
+.route-arrow svg{display:block;width:20px;height:10px}
+.vitals div{display:flex;justify-content:space-between;gap:16px;padding:4px 0;border-bottom:1px solid var(--hair);font-size:13px;line-height:20px}
+.vitals dt{color:var(--ink-3)}
+.vitals dd{display:flex;align-items:center;gap:8px;text-align:right}
+.lastday{margin-top:32px;display:grid;grid-template-columns:repeat(8,minmax(0,1fr));column-gap:var(--gutter);border-top:1px solid var(--ink);padding-top:12px}
+.lastday > .caps{grid-column:1/-1;margin-bottom:8px}
+.dayfigs{grid-column:1/-1;display:grid;grid-template-columns:repeat(4,1fr);column-gap:var(--gutter)}
+.dayfigs dd{font:400 31px/32px var(--serif);font-variant-numeric:oldstyle-nums}
+.dayfigs dt{font-size:12px;line-height:16px;color:var(--ink-3)}
+.dayfigs .bad dd{color:var(--ink)}
+
+/* Section heads */
+.sect{margin-top:64px}
+.sect-head{border-top:2px solid var(--ink);padding-top:12px;margin-bottom:24px;align-items:baseline}
+.sect-title{grid-column:1/4;font:400 25px/32px var(--serif)}
+.sect-desc{grid-column:4/10;font-size:13px;line-height:20px;color:var(--ink-3)}
+.sect-act{grid-column:10/13;justify-self:end;display:flex;gap:24px;align-items:baseline}
+.act{display:inline-flex;align-items:center;gap:6px;font:500 13px/20px var(--sans)}
+.act svg{width:12px;height:12px}
+
+/* ---------- Standing ---------- */
+.pool{grid-column:span 6;padding-right:8px}
+.pool + .pool{border-left:1px solid var(--hair);padding-left:24px;margin-left:-24px;padding-right:0}
+.pool-head{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px}
+.pool-head h4{font:italic 400 25px/32px var(--serif)}
+.pool-figs{display:flex;gap:48px;margin-bottom:24px}
+.hero{font:400 96px/88px var(--serif);font-variant-numeric:oldstyle-nums proportional-nums;letter-spacing:-.025em;white-space:nowrap}
+.hero .pct{font-size:.44em;letter-spacing:0;color:var(--ink-3);margin-left:.06em}
+.hero-cap{margin-top:4px;font:italic 400 17px/24px var(--serif);color:var(--ink-2)}
+.meters{display:grid;grid-template-columns:64px 1fr;row-gap:8px;align-items:center}
+.meter-label{line-height:16px}
+.meter{display:flex;gap:3px;height:16px;align-items:center}
+.seg{position:relative;height:16px;min-width:6px}
+.seg::before{content:"";position:absolute;left:0;right:0;top:50%;border-top:1px solid var(--rule)}
+.seg::after{content:"";position:absolute;left:0;top:2px;bottom:2px;border-left:1px solid var(--ink-4)}
+.seg .fill{position:absolute;left:0;top:5px;height:6px;background:var(--ink);transform-origin:left;animation:grow 1s var(--ease) both}
+.seg.out::before{border-top:1px dashed var(--red)}
+.seg.out::after{border-left-color:var(--red)}
+.seg.zero .fill{display:none}
+@keyframes grow{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+.meter-names{position:relative;height:40px;font-size:12px;line-height:16px}
+.meter-names span{position:absolute;white-space:nowrap;color:var(--ink-2)}
+.meter-names span em{font-style:normal;color:var(--ink-3);margin-left:4px}
+.meter-names span.row2{top:20px}
+.meter-names span.end{text-align:right}
+.meter-names span.end::before{content:"";position:absolute;right:3px;top:-22px;height:20px;border-left:1px solid var(--ink-4)}
+.meter-names span.end.out{color:var(--red-text)}
+.meter-names span.end.out::before{border-left-color:var(--red)}
+.returns{margin-top:20px;font:400 20px/28px var(--serif);text-wrap:pretty;font-variant-numeric:oldstyle-nums}
+.returns strong{font-weight:700}
+.pool-foot{margin-top:12px;font-size:13px;line-height:20px;color:var(--ink-3);text-wrap:pretty}
+.pool-foot b{font-weight:500;color:var(--ink-2)}
+.families{margin-left:auto;align-self:flex-end;padding-bottom:4px;min-width:150px}
+.families .caps{padding-bottom:6px;border-bottom:1px solid var(--hair);margin-bottom:4px}
+.families dl div{display:flex;justify-content:space-between;align-items:baseline;font-size:13px;line-height:24px}
+.families dt{color:var(--ink-3)}
+.families dd{font:400 20px/24px var(--serif);font-variant-numeric:oldstyle-nums}
+.fam-note{font:italic 400 13px/20px var(--serif);color:var(--ink-3);margin-top:2px}
+
+/* ---------- Ledger table ---------- */
+.ledger-wrap{grid-column:1/11}
+.notes{grid-column:11/13}
+.index-wrap + .notes,.journal-wrap + .notes{grid-column:10/13}
+table{width:100%;border-collapse:collapse}
+.ledger{table-layout:fixed}
+.ledger .c1{width:18%}.ledger .c2{width:7%}.ledger .c3{width:6%}.ledger .c4{width:11%}.ledger .c5{width:11.5%}.ledger .c6{width:14%}.ledger .c7{width:14%}.ledger .c8{width:18.5%}
+.ledger th,.ledger td{text-align:left;vertical-align:top;padding:0}
+.ledger thead th{font:600 11px/16px var(--sans);letter-spacing:.11em;text-transform:uppercase;color:var(--ink-3);padding:0 12px 8px 0;border-bottom:1px solid var(--ink);white-space:nowrap}
+.ledger thead th sup,.note-ref{font:500 10px/1 var(--serif);color:var(--red-text);letter-spacing:0;margin-left:2px;vertical-align:4px}
+.ledger .num{text-align:right}
+.ledger tbody td{padding:12px 12px 12px 0;border-bottom:1px solid var(--hair);font-size:13px;line-height:24px}
+.ledger tbody tr:last-child td{border-bottom:0}
+.ledger .group th{padding:28px 0 8px;border-bottom:1px solid var(--rule)}
+.ledger tbody:first-of-type .group th{padding-top:16px}
+.group-in{display:flex;justify-content:space-between;align-items:baseline}
+.group-in h4{font:italic 400 20px/24px var(--serif)}
+.group-in span{font-size:12px;line-height:16px;color:var(--ink-3);font-weight:400}
+.ledger .subhead th{padding:20px 0 6px;border-bottom:1px solid var(--hair)}
+.ledger .subhead .caps{display:flex;align-items:baseline;gap:12px}
+.ledger .subhead .caps span{font:400 12px/16px var(--sans);letter-spacing:0;text-transform:none;color:var(--ink-3)}
+.acct-name{display:flex;flex-wrap:wrap;align-items:baseline;column-gap:8px;font:400 17px/24px var(--serif)}
+.acct-meta{display:block;font-size:12px;line-height:16px;color:var(--ink-3)}
+.uf{display:inline-flex;align-items:center;gap:3px;font:600 9.5px/16px var(--sans);letter-spacing:.12em;text-transform:uppercase;color:var(--ink)}
+.uf svg{width:7px;height:10px}
+.plan{font-size:13px}
+.weight{font-size:15px}
+.ledger .wcell{padding-right:20px}
+.q{display:flex;align-items:center;gap:8px;justify-content:flex-end}
+.qbar{position:relative;flex:1;max-width:64px;height:24px}
+.qbar::before{content:"";position:absolute;left:0;right:0;top:50%;border-top:1px solid var(--rule)}
+.qbar i{position:absolute;left:0;top:10px;height:4px;background:var(--ink);transform-origin:left;animation:grow .9s var(--ease) both}
+.qnum{width:36px;text-align:right;font-size:15px}
+.q-sub{display:block;white-space:nowrap;text-align:right;font-size:12px;line-height:16px;color:var(--ink-3)}
+.q-sub b{font-weight:500;color:var(--ink-2)}
+.reserve-row .qbar i{background:var(--ink-4)}
+.reserve-row .qnum,.reserve-row .weight,.reserve-row .acct-name{color:var(--ink-2)}
+.limit-row .qnum.zero{color:var(--ink)}
+.limit-row .qbar.zero::after{content:"";position:absolute;left:0;top:8px;height:8px;border-left:2px solid var(--ink)}
+.reset1{display:block}
+.reset2{display:block;font-size:12px;line-height:16px;color:var(--ink-3)}
+.dash{color:var(--ink-4)}
+
+.st{display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:500;white-space:nowrap}
+.st i{width:7px;height:7px;border-radius:50%;flex:none}
+.st-ready i{background:var(--green)}
+.st-ready{color:var(--green)}
+.st-reserve{color:var(--ink-3)}
+.st-reserve i{border:1.25px solid var(--ink-3)}
+.st-limit{color:var(--ink)}
+.st-limit i{border:1.25px solid var(--ink);background:linear-gradient(90deg,var(--ink) 50%,transparent 50%)}
+.st-signin{color:var(--red-text);font-weight:600}
+.st-signin i{border-radius:1px;background:var(--red);transform:rotate(45deg);width:6.5px;height:6.5px}
+.st-sub{display:block;font-size:12px;line-height:16px;color:var(--ink-3)}
+
+.acts{display:flex;gap:16px;align-items:baseline;flex-wrap:wrap}
+.acts .link{font-size:13px}
+.acts-sub{display:block;font-size:12px;line-height:16px}
+.acts-sub .link{color:var(--ink-3)}
+.btn-red{display:inline-flex;align-items:center;height:28px;margin-top:-2px;padding:0 12px;background:var(--red);color:#fff;font:600 13px/1 var(--sans);border-radius:2px;transition:background .15s, transform .1s}
+.btn-red:hover{background:color-mix(in srgb,var(--red) 88%,#000)}
+.btn-red:active{transform:translateY(1px)}
+.signin-row td{background:var(--red-wash)}
+.signin-row td:first-child{box-shadow:inset 3px 0 0 var(--red);padding-left:12px}
+.signin-row .acct-name{color:var(--ink)}
+
+/* Sidenotes */
+.notes ol{counter-reset:n}
+.notes li{position:relative;padding:8px 0 12px 24px;border-top:1px solid var(--hair);font-size:13px;line-height:20px;color:var(--ink-2);text-wrap:pretty}
+.notes li:first-child{border-top:1px solid var(--ink)}
+.notes li .n{position:absolute;left:0;top:8px;font:400 15px/20px var(--serif);color:var(--red-text);font-variant-numeric:oldstyle-nums}
+.notes li b{display:block;font:italic 400 17px/24px var(--serif);color:var(--ink);margin-bottom:2px}
+.notes-label{padding-bottom:8px}
+
+/* Colophon */
+.colophon{margin-top:72px;padding-top:16px;border-top:1px solid var(--ink)}
+.colophon > div{font-size:13px;line-height:20px;color:var(--ink-2)}
+.colophon > div .caps{margin-bottom:6px}
+.col-a{grid-column:1/6}
+.col-b{grid-column:6/10}
+.col-c{grid-column:10/13}
+.endpoint{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+.endpoint code{font-size:12.5px;color:var(--ink);word-break:break-all}
+.devices li{display:flex;justify-content:space-between;gap:12px}
+.devices li span:last-child{color:var(--ink-3);text-align:right}
+
+/* ---------- Models (index) ---------- */
+.index-wrap{grid-column:1/10}
+.part + .part{margin-top:56px}
+.part-head{display:flex;justify-content:space-between;align-items:baseline;border-top:2px solid var(--ink);padding-top:12px;margin-bottom:8px}
+.part-head h3{font:400 25px/32px var(--serif)}
+.part-head h3 small{font:italic 400 17px/24px var(--serif);color:var(--ink-3);margin-left:12px}
+.colheads,.entry{display:grid;grid-template-columns:32px minmax(0,auto) 1fr 104px 216px 48px;column-gap:0;align-items:baseline}
+.colheads{padding:8px 0;border-bottom:1px solid var(--rule)}
+.colheads span:nth-child(4),.colheads span:nth-child(5){padding-left:16px}
+.colheads span:last-child{text-align:right}
+.entry{padding:8px 0;transition:color .2s}
+.part ol{padding-top:8px}
+.e-no{font:400 15px/24px var(--serif);color:var(--ink-3);font-variant-numeric:oldstyle-nums}
+.e-name{display:flex;align-items:baseline;gap:12px;white-space:nowrap}
+.e-name b{font:400 20px/24px var(--serif);font-weight:400}
+.e-name code{color:var(--ink-3)}
+.e-name em{font:italic 400 13px/20px var(--serif);color:var(--ink-3)}
+.e-lead{align-self:end;height:2px;margin:0 0 7px 12px;background-image:radial-gradient(circle,var(--ink-4) .8px,transparent 1.1px);background-size:6px 2px;background-repeat:repeat-x;background-position:right}
+.e-speed{padding-left:16px;font-size:13px;display:flex;align-items:center;gap:5px}
+.e-speed svg{width:7px;height:10px}
+.sp-ultrafast{color:var(--ink);font-weight:600}
+.sp-fast{color:var(--ink)}
+.sp-standard{color:var(--ink-3)}
+.e-served{padding-left:16px;font-size:13px;color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.e-sw{display:flex;justify-content:flex-end;align-self:center}
+.entry.off .e-name b,.entry.off .e-name code,.entry.off .e-no{color:var(--ink-4)}
+.entry.off .e-name b{font-style:italic}
+.entry.off .e-served,.entry.off .e-speed{color:var(--ink-4)}
+.entry.off .e-lead{opacity:.5}
+
+.switch{position:relative;width:30px;height:18px;border-radius:9px;border:1px solid var(--ink-3);background:transparent;transition:background .2s, border-color .2s;flex:none}
+.switch::after{content:"";position:absolute;top:3px;left:3px;width:10px;height:10px;border-radius:50%;background:var(--ink-3);transition:transform .22s var(--ease), background .2s}
+.switch[aria-checked="true"]{background:var(--ink);border-color:var(--ink)}
+.switch[aria-checked="true"]::after{transform:translateX(12px);background:var(--paper)}
+.switch:focus-visible{outline-offset:2px;border-radius:10px}
+
+.catalog-status{margin-top:16px;min-height:20px;font-size:13px;line-height:20px;color:var(--ink-2)}
+.refresh svg{transition:transform .6s var(--ease)}
+.refresh.spin svg{transform:rotate(360deg)}
+
+/* ---------- Sign-ins (journal) ---------- */
+.big-figs{display:grid;grid-template-columns:1fr 1fr;column-gap:16px;row-gap:16px}
+.big-figs dd{font:400 61px/64px var(--serif);font-variant-numeric:oldstyle-nums}
+.big-figs dt{font-size:12px;line-height:16px;color:var(--ink-3);margin-top:2px}
+.big-figs .attn dd{color:var(--red-text)}
+.big-figs .span{grid-column:1/-1;padding-top:12px;border-top:1px solid var(--hair);font-size:13px;line-height:20px;color:var(--ink-3)}
+
+.filters{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px 32px;padding:12px 0;border-top:2px solid var(--ink);border-bottom:1px solid var(--rule);margin-bottom:8px}
+.fgroup{display:flex;align-items:baseline;gap:16px;flex-wrap:wrap}
+.fgroup .caps{margin-right:4px}
+.fopt{position:relative;font-size:13px;line-height:24px;color:var(--ink-3);transition:color .15s}
+.fopt:hover{color:var(--ink)}
+.fopt[aria-pressed="true"]{color:var(--ink);font-weight:500}
+.fopt[aria-pressed="true"]::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--ink)}
+.fsep{width:1px;height:16px;background:var(--hair);align-self:center}
+.select{position:relative;display:inline-flex;align-items:center}
+.select select{appearance:none;-webkit-appearance:none;border:0;border-bottom:1px solid var(--ink-4);background:transparent;padding:0 18px 0 0;font-size:13px;line-height:24px;color:var(--ink);cursor:pointer;border-radius:0}
+.select svg{position:absolute;right:2px;width:9px;height:9px;pointer-events:none;color:var(--ink-3)}
+
+.journal-wrap{grid-column:1/10}
+.day{margin-top:32px}
+.day:first-child{margin-top:16px}
+.day-head{display:flex;justify-content:space-between;align-items:baseline;padding-bottom:8px;border-bottom:1px solid var(--rule)}
+.day-head h3{font:400 25px/32px var(--serif);font-variant-numeric:oldstyle-nums}
+.ev{display:grid;grid-template-columns:72px 20px 1fr 168px;align-items:baseline;padding:12px 0;border-bottom:1px solid var(--hair)}
+.ev:last-child{border-bottom:0}
+.ev time{font-size:13px;color:var(--ink-3)}
+.ev-mark{align-self:center;display:flex}
+.ev-mark i{width:7px;height:7px;border-radius:50%;border:1.25px solid var(--ink-4)}
+.ev-mark.good i{background:var(--green);border-color:var(--green)}
+.ev-mark.bad i{background:var(--red);border-color:var(--red);border-radius:1px;transform:rotate(45deg);width:6.5px;height:6.5px}
+.ev-mark.auto i{border-color:var(--ink-3);background:transparent}
+.ev-text{font:400 17px/24px var(--serif);font-variant-numeric:oldstyle-nums;text-wrap:pretty;padding-right:24px}
+.ev-text .by{font-style:italic;color:var(--ink-3)}
+.ev-kind{text-align:right;font:600 11px/16px var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--ink-3)}
+.ev-kind.good{color:var(--green)}
+.ev-kind.bad{color:var(--red-text)}
+.ev.need{background:var(--red-wash);margin:0 -12px;padding-left:12px;padding-right:12px;grid-template-columns:72px 20px 1fr 168px}
+.journal-end{margin-top:40px;text-align:center;font:italic 400 15px/24px var(--serif);color:var(--ink-3)}
+.journal-end .orn{display:block;font-style:normal;font-size:20px;letter-spacing:.4em;margin-bottom:8px;color:var(--ink-4)}
+.empty{padding:32px 0;font:italic 400 17px/24px var(--serif);color:var(--ink-3)}
+
+/* ---------- Traces ---------- */
+.traces-table{margin-top:0}
+.traces-table th,.traces-table td{text-align:left;padding:0 16px 0 0;white-space:nowrap}
+.traces-table thead th{font:600 11px/16px var(--sans);letter-spacing:.11em;text-transform:uppercase;color:var(--ink-3);padding-top:8px;padding-bottom:8px;border-bottom:1px solid var(--ink)}
+.traces-table tbody td{height:40px;border-bottom:1px solid var(--hair);font-size:13px}
+.traces-table tbody tr{cursor:pointer;transition:background .12s}
+.traces-table tbody tr:hover,.traces-table tbody tr.is-open{background:var(--wash)}
+.traces-table tbody tr:focus-visible{outline:2px solid var(--ink);outline-offset:-2px}
+.traces-table td:first-child,.traces-table th:first-child{padding-left:8px}
+.traces-table .t-time{color:var(--ink-3)}
+.t-model{font-family:var(--mono);font-size:12.5px}
+.t-path{font-family:var(--mono);font-size:12px;color:var(--ink-3)}
+.t-status{display:inline-flex;gap:8px;align-items:baseline}
+.t-status .code{font-weight:500}
+.t-status.ok .code{color:var(--ink-3);font-weight:400}
+.t-status.err{color:var(--red-text)}
+.t-status.err .code{font-weight:600}
+.t-tier{display:inline-flex;align-items:baseline;gap:6px}
+.t-tier .arrow{color:var(--ink-4)}
+.t-tier .down{color:var(--ink-3);font-style:italic;font-family:var(--serif);font-size:15px}
+.t-go{width:24px;color:var(--ink-4);text-align:right}
+.t-go svg{width:7px;height:11px;vertical-align:-1px}
+.table-foot{display:flex;justify-content:space-between;padding-top:12px;border-top:1px solid var(--ink);font-size:12px;line-height:16px;color:var(--ink-3)}
+
+/* Drawer */
+.drawer-scrim{position:fixed;inset:0;background:rgba(26,24,20,.06);z-index:20;display:none}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:600px;max-width:62vw;background:var(--sheet);border-left:1px solid var(--rule);box-shadow:-32px 0 64px -24px rgba(26,24,20,.22);z-index:21;display:none;flex-direction:column}
+.drawer:focus{outline:none}
+.drawer.is-open{display:flex;animation:slide .32s var(--ease) both}
+.drawer-scrim.is-open{display:block}
+@keyframes slide{from{opacity:0;transform:translateX(32px)}to{opacity:1;transform:none}}
+.drawer-head{padding:24px 40px 20px;border-bottom:1px solid var(--rule)}
+.drawer-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+.close{display:inline-flex;width:28px;height:28px;align-items:center;justify-content:center;border-radius:50%;color:var(--ink-3);transition:background .15s,color .15s}
+.close:hover{background:var(--wash);color:var(--ink)}
+.close svg{width:12px;height:12px}
+.drawer h2{font:400 31px/40px var(--serif);font-variant-numeric:oldstyle-nums}
+.drawer .summary{margin-top:8px;font:400 17px/24px var(--serif);color:var(--ink-2);text-wrap:pretty;font-variant-numeric:oldstyle-nums}
+.drawer-body{flex:1;overflow:auto;padding:24px 40px 40px}
+.meta{display:grid;grid-template-columns:1fr 1fr;column-gap:24px;margin-bottom:32px}
+.meta div{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--hair);font-size:13px;line-height:20px}
+.meta dt{color:var(--ink-3)}
+.meta dd{text-align:right}
+.payload + .payload{margin-top:24px}
+.payload-head{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px}
+.payload pre{margin:0;padding:16px 20px;background:var(--paper);border-top:1px solid var(--ink);border-bottom:1px solid var(--hair);font:400 12px/20px var(--mono);color:var(--ink);white-space:pre-wrap;word-break:break-word}
+.payload pre .k{color:var(--ink-3)}
+.payload pre .ev{display:inline;color:var(--green);padding:0;border:0}
+.payload pre .er{color:var(--red-text)}
+
+/* ---------- Modals ---------- */
+.scrim{position:fixed;inset:0;background:var(--scrim);display:none;align-items:center;justify-content:center;z-index:40;padding:32px}
+.scrim.is-open{display:flex;animation:fade .24s ease both}
+@keyframes fade{from{opacity:0}to{opacity:1}}
+.letter{position:relative;width:600px;max-width:100%;max-height:calc(100vh - 64px);overflow:auto;background:var(--sheet);border:1px solid var(--rule);box-shadow:0 1px 0 rgba(255,255,255,.5) inset,0 32px 80px -24px rgba(26,24,20,.45);padding:40px 48px 0;animation:rise .34s var(--ease) both}
+@keyframes rise{from{opacity:0;transform:translateY(10px) scale(.985)}to{opacity:1;transform:none}}
+.letter:focus{outline:none}
+.letter .close{position:absolute;top:20px;right:20px}
+.letter-kicker{display:flex;gap:10px;align-items:center;margin-bottom:12px}
+.letter h2{font:400 31px/40px var(--serif)}
+.letter .lede{margin-top:12px;font:400 17px/24px var(--serif);color:var(--ink-2);text-wrap:pretty;font-variant-numeric:oldstyle-nums}
+.steps{margin-top:28px;border-top:1px solid var(--ink)}
+.step{display:grid;grid-template-columns:48px 1fr auto;align-items:baseline;padding:14px 0 16px;border-bottom:1px solid var(--hair)}
+.step-n{font:400 31px/32px var(--serif);font-variant-numeric:oldstyle-nums;color:var(--ink-4)}
+.step-t{font:600 15px/24px var(--sans)}
+.step-d{display:block;font-size:13px;line-height:20px;color:var(--ink-3);text-wrap:pretty}
+.step-s{font:600 11px/16px var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--ink-4);padding-left:16px;display:flex;align-items:center;gap:6px}
+.step.done .step-n{color:var(--green)}
+.step.done .step-t{color:var(--ink-2);font-weight:500}
+.step.done .step-s{color:var(--green)}
+.step.done .step-s svg{width:10px;height:8px}
+.step.now .step-n{color:var(--red)}
+.step.now .step-s{color:var(--red-text)}
+.step.now{position:relative}
+.step.now::before{content:"";position:absolute;left:-48px;top:-1px;bottom:-1px;width:3px;background:var(--red)}
+.waiting{display:inline-flex;gap:3px}
+.waiting i{width:3px;height:3px;border-radius:50%;background:currentColor;animation:blink 1.2s infinite both}
+.waiting i:nth-child(2){animation-delay:.2s}
+.waiting i:nth-child(3){animation-delay:.4s}
+@keyframes blink{0%,80%,100%{opacity:.25}40%{opacity:1}}
+.letter-actions{display:flex;align-items:center;gap:24px;margin-top:28px}
+.btn{display:inline-flex;align-items:center;gap:8px;height:40px;padding:0 20px;background:var(--ink);color:var(--paper);font:600 15px/1 var(--sans);border-radius:2px;transition:transform .1s, background .15s}
+.btn:hover{background:color-mix(in srgb,var(--ink) 86%,var(--paper))}
+.btn:active{transform:translateY(1px)}
+.btn svg{width:11px;height:11px}
+.btn-quiet{display:inline-flex;align-items:center;height:40px;padding:0 16px;border:1px solid var(--rule);border-radius:2px;font:500 13px/1 var(--sans);transition:border-color .15s}
+.btn-quiet:hover{border-color:var(--ink)}
+.fallback{margin-top:24px;padding:20px 0 4px;border-top:1px dashed var(--rule);display:none}
+.fallback.is-open{display:block;animation:enter .28s var(--ease) both}
+.fallback ol{counter-reset:f}
+.fallback li{display:grid;grid-template-columns:24px 1fr;margin-bottom:16px;font-size:13px;line-height:20px;color:var(--ink-2)}
+.fallback li .fn{font:400 15px/20px var(--serif);color:var(--ink-3);font-variant-numeric:oldstyle-nums}
+.fallback .url{display:block;margin-top:4px;font:12px/16px var(--mono);color:var(--ink-3);word-break:break-all}
+.field{display:flex;gap:12px;margin-top:8px}
+.field input{flex:1;height:40px;padding:0 12px;border:1px solid var(--rule);border-radius:2px;background:var(--paper);font:12.5px/1 var(--mono);color:var(--ink)}
+.field input::placeholder{color:var(--ink-4)}
+.field input:focus{outline:2px solid var(--ink);outline-offset:-1px;border-color:var(--ink)}
+.letter-foot{display:flex;justify-content:space-between;align-items:center;margin:32px -48px 0;padding:16px 48px 20px;border-top:1px solid var(--rule);background:var(--paper)}
+.timer{font:400 15px/24px var(--serif);color:var(--ink-2);font-variant-numeric:oldstyle-nums}
+.timer{white-space:nowrap}
+.timer b{font-weight:400;color:var(--ink)}
+.timer .clock{font:500 13px/24px var(--sans);font-variant-numeric:tabular-nums;color:var(--ink);margin-left:10px;padding-left:10px;border-left:1px solid var(--rule)}
+.timer-bar{position:absolute;left:0;right:0;top:-1px;height:1px}
+.timer-bar i{display:block;height:2px;margin-top:-1px;background:var(--ink);transform-origin:left;transition:transform 1s linear}
+.letter-foot{position:relative}
+
+.opts{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:24px}
+.opt{display:block;padding:16px;border:1px solid var(--rule);border-radius:2px;cursor:pointer;transition:border-color .15s, background .15s}
+.opt:hover{border-color:var(--ink-3)}
+.opt input{position:absolute;opacity:0;pointer-events:none}
+.opt b{display:block;font:400 20px/24px var(--serif)}
+.opt span{display:block;font-size:12px;line-height:16px;color:var(--ink-3);margin-top:4px}
+.opt:has(input:checked){border-color:var(--ink);box-shadow:inset 0 0 0 1px var(--ink);background:var(--paper)}
+.opt:has(input:focus-visible){outline:2px solid var(--ink);outline-offset:3px}
+.label{display:block;margin-top:24px}
+
+/* Toast-ish status line */
+.live{position:fixed;left:50%;bottom:28px;transform:translate(-50%,8px);opacity:0;background:var(--ink);color:var(--paper);font:500 13px/20px var(--sans);padding:10px 16px;border-radius:2px;pointer-events:none;transition:opacity .2s, transform .25s var(--ease);z-index:60}
+.live.show{opacity:1;transform:translate(-50%,0)}
+
+/* ---------- 1024 ---------- */
+@media (max-width:1200px){
+  :root{--margin:40px;--gutter:20px}
+  .lead-main{grid-column:1/8}
+  .lead-side{grid-column:9/13}
+  .headline,.inline-act{font-size:31px;line-height:40px}
+  .inline-act{text-underline-offset:6px}
+  .dek{font-size:15px;line-height:24px}
+  .hero{font-size:76px;line-height:72px}
+  .pool-figs{gap:32px}
+  .returns{font-size:17px;line-height:24px}
+  .ledger-wrap,.index-wrap,.journal-wrap{grid-column:1/13}
+  .notes{grid-column:1/13;margin-top:40px}
+  .notes ol{display:grid;grid-template-columns:repeat(4,1fr);column-gap:var(--gutter)}
+  .notes li:first-child,.notes li{border-top:1px solid var(--ink)}
+  .notes.three ol{grid-template-columns:repeat(3,1fr)}
+  .sect-desc{grid-column:4/9}
+  .sect-act{grid-column:9/13}
+  .col-a{grid-column:1/6}.col-b{grid-column:6/10}.col-c{grid-column:10/13}
+  .colheads,.entry{grid-template-columns:32px minmax(0,auto) 1fr 104px 200px 48px}
+  .ledger .c1{width:16.5%}.ledger .c2{width:7%}.ledger .c3{width:5.5%}.ledger .c4{width:11%}.ledger .c5{width:11%}.ledger .c6{width:15%}.ledger .c7{width:13.5%}.ledger .c8{width:20.5%}
+  .q-sub.fam span{display:block}
+  .q-sub.fam .sep{display:none}
+  .motto{display:none}
+  .drawer{max-width:72vw}
+}
+
+html.instant .scrim,html.instant .letter,html.instant .page{animation:none !important}
+
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.001ms !important;animation-iteration-count:1 !important;transition-duration:.001ms !important}
+}
+</style>
+</head>
+<body>
+
+<header class="wrap" role="banner">
+  <div class="dateline caps">
+    <p><span class="dot live" aria-hidden="true"></span><span style="color:var(--ink)">The Mini</span><span class="sep">·</span><span class="ok">Online</span><span class="sep">·</span><time datetime="2026-11-04T14:32">Wednesday 4 November, 14:32</time></p>
+    <p class="edition">Direction 3 · Ledger</p>
+  </div>
+  <div class="nameplate">
+    <div class="brand">
+      <h1 class="wordmark">
+        <svg viewBox="0 0 34 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round">
+          <path d="M1 3 L14 12 M1 9 L14 12 M1 15 L14 12 M1 21 L14 12"/>
+          <path d="M20 12 L33 4 M20 12 L33 12 M20 12 L33 20"/>
+          <circle cx="17" cy="12" r="3.2" fill="currentColor" stroke="none"/>
+        </svg>
+        PoolPilot
+      </h1>
+      <p class="motto">Seven subscription seats, one private gateway, every device.</p>
+    </div>
+    <nav class="nav" aria-label="Sections">
+      <a href="#pool" data-page="pool">Pool</a>
+      <a href="#models" data-page="models">Models</a>
+      <a href="#signins" data-page="signins">Sign-ins<span class="count" aria-label="1 needs sign-in">1</span></a>
+      <a href="#traces" data-page="traces">Traces</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap" id="main">
+
+<!-- ================================================================ POOL -->
+<section class="page" id="page-pool" aria-labelledby="pool-headline">
+  <div class="grid lead">
+    <div class="lead-main">
+      <p class="caps kicker"><b>The standing</b> &nbsp;·&nbsp; Wednesday, 14:32</p>
+      <h2 class="headline" id="pool-headline">
+        The Mini is online and routing. Codex has <b>51%</b> of this session and <b>62%</b> of the week left; Claude has <b>54%</b> and <b>66%</b>. <span class="attn">Claude&nbsp;Pro needs you to sign&nbsp;in.</span>
+        <button class="inline-act js-reauth" data-account="Claude Pro">Sign in now<span class="arr" aria-hidden="true">→</span></button>
+      </h2>
+      <p class="dek">PoolPilot pools seven subscription seats behind one private gateway on the Mini. Your MacBook Pro, Mac Studio and the Mini itself send every request there; the Mini hands each one to a seat with quota left, and calls on reserve seats only when the regular ones run out.</p>
+      <div class="lastday">
+        <p class="caps">Last 24 hours</p>
+        <dl class="dayfigs">
+          <div><dd>4,812</dd><dt>requests</dt></div>
+          <div><dd>37</dd><dt>errors, 0.8% of all</dt></div>
+          <div><dd>612</dd><dt>served at Ultrafast</dt></div>
+          <div><dd>1.9 GB</dd><dt>of payloads captured</dt></div>
+        </dl>
+      </div>
+    </div>
+    <aside class="lead-side" aria-label="Hub status">
+      <div class="side-block">
+        <p class="caps">The route</p>
+        <div class="route">
+          <div><span class="route-n">7</span><span class="route-l">seats</span><span class="route-d">4 Codex, 3&nbsp;Claude</span></div>
+          <div class="route-arrow" aria-hidden="true"><svg viewBox="0 0 20 10" fill="none" stroke="currentColor" stroke-width="1"><path d="M1 5h17M14 1.5 18 5l-4 3.5"/></svg></div>
+          <div><span class="route-n">1</span><span class="route-l">hub</span><span class="route-d">the Mini, on your tailnet</span></div>
+          <div class="route-arrow" aria-hidden="true"><svg viewBox="0 0 20 10" fill="none" stroke="currentColor" stroke-width="1"><path d="M1 5h17M14 1.5 18 5l-4 3.5"/></svg></div>
+          <div><span class="route-n">3</span><span class="route-l">devices</span><span class="route-d">MacBook&nbsp;Pro<br>Mac&nbsp;Studio<br>the Mini</span></div>
+        </div>
+      </div>
+      <div class="side-block">
+        <p class="caps">Is it working</p>
+        <dl class="vitals">
+          <div><dt>Hub</dt><dd><span class="dot" aria-hidden="true"></span>Online</dd></div>
+          <div><dt>Proxy</dt><dd>Reachable</dd></div>
+          <div><dt>Trace storage</dt><dd>Healthy, imported 14:32</dd></div>
+          <div><dt>Inventory</dt><dd>Refreshed 14:31</dd></div>
+        </dl>
+      </div>
+    </aside>
+  </div>
+
+  <section class="sect" aria-labelledby="standing-title">
+    <div class="grid sect-head">
+      <h3 class="sect-title" id="standing-title">Standing</h3>
+      <p class="sect-desc">What each pool has left, weighted by plan. Only regular seats count; reserve seats are held back.</p>
+    </div>
+    <div class="grid" id="pools"></div>
+  </section>
+
+  <section class="sect" aria-labelledby="ledger-title">
+    <div class="grid sect-head">
+      <h3 class="sect-title" id="ledger-title">The ledger</h3>
+      <p class="sect-desc">Every seat, what it has left and when it refills. Figures are quota remaining, not used.</p>
+      <div class="sect-act">
+        <button class="act link js-add"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M6 1v10M1 6h10"/></svg>Add account</button>
+      </div>
+    </div>
+    <div class="grid">
+      <div class="ledger-wrap">
+        <table class="ledger" id="ledger">
+          <colgroup>
+            <col class="c1"><col class="c2"><col class="c3"><col class="c4"><col class="c5"><col class="c6"><col class="c7"><col class="c8">
+          </colgroup>
+          <thead>
+            <tr>
+              <th scope="col">Account</th>
+              <th scope="col">Plan</th>
+              <th scope="col" class="num wcell">Weight<sup>1</sup></th>
+              <th scope="col" class="num">Session<sup>2</sup></th>
+              <th scope="col" class="num">Weekly</th>
+              <th scope="col">Next reset</th>
+              <th scope="col">State</th>
+              <th scope="col"><span class="sr">Actions</span></th>
+            </tr>
+          </thead>
+        </table>
+      </div>
+      <aside class="notes" aria-label="Notes">
+        <p class="caps notes-label">Notes</p>
+        <ol>
+          <li><span class="n">1</span><b>Weight</b>A seat counts toward its pool by plan: Pro 25, Pro Lite 5, Plus and Team 1. That is why Duke Pro’s 62% outweighs Team Seat’s 18%.</li>
+          <li><span class="n">2</span><b>Session and week</b>Session quota is a rolling five-hour window. Weekly quota resets on each seat’s own day and hour.</li>
+          <li><span class="n">3</span><b>Reserve</b>Reserve seats take work only when every regular seat of that provider is out. They are left out of the pool figures.</li>
+          <li><span class="n">4</span><b>Ultrafast</b>Duke Pro is the one seat entitled to Ultrafast. Requests that ask for it go there first.</li>
+        </ol>
+      </aside>
+    </div>
+  </section>
+
+  <footer class="grid colophon">
+    <div class="col-a">
+      <p class="caps">Inference endpoint</p>
+      <p class="endpoint"><code id="endpoint">https://openclaws-mac-mini.tailc90c8f.ts.net:8317</code><button class="link js-copy" style="font-size:13px">Copy</button></p>
+    </div>
+    <div class="col-b">
+      <p class="caps">Devices seen in 24 hours</p>
+      <ul class="devices">
+        <li><span>MacBook Pro</span><span>Codex desktop, Claude Code</span></li>
+        <li><span>Mac Studio</span><span>Codex CLI, Claude Code</span></li>
+        <li><span>The Mini</span><span>Codex CLI</span></li>
+      </ul>
+    </div>
+    <div class="col-c">
+      <p class="caps">Freshness</p>
+      <p>Traces imported 14:32<br>Inventory refreshed 14:31<br>Catalog refreshed 14:30</p>
+    </div>
+  </footer>
+</section>
+
+<!-- ================================================================ MODELS -->
+<section class="page" id="page-models" aria-labelledby="models-headline">
+  <div class="grid lead">
+    <div class="lead-main">
+      <p class="caps kicker"><b>The catalog</b> &nbsp;·&nbsp; Shared by every device</p>
+      <h2 class="headline" id="models-headline"><span id="models-count-words">Nine</span> of sixteen models are on, and every device sees the same&nbsp;<span id="models-count-words-2">nine</span>.</h2>
+      <p class="dek">One catalog serves them all. Turning a model on or off here changes what Codex desktop, Codex CLI and Claude Code offer on all three machines. Clients that cache their model picker need a restart to notice.</p>
+    </div>
+    <aside class="lead-side" aria-label="Catalog status">
+      <div class="side-block">
+        <p class="caps">Catalog</p>
+        <dl class="vitals">
+          <div><dt>Models on</dt><dd><span><span id="models-on-fig">9</span> of 16</span></dd></div>
+          <div><dt>Codex</dt><dd id="models-codex-fig">6 of 10</dd></div>
+          <div><dt>Claude</dt><dd id="models-claude-fig">3 of 6</dd></div>
+          <div><dt>Last refreshed</dt><dd id="catalog-time">14:30</dd></div>
+        </dl>
+        <p style="margin-top:16px"><button class="act link refresh js-refresh"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><path d="M10.5 6A4.5 4.5 0 1 1 9.2 2.8M10.5 1v2.6H7.9"/></svg>Refresh catalog</button></p>
+        <p class="catalog-status" id="catalog-status" role="status" aria-live="polite"></p>
+      </div>
+    </aside>
+  </div>
+
+  <div class="grid sect">
+    <div class="index-wrap" id="index"></div>
+    <aside class="notes three" aria-label="Notes on the catalog">
+      <p class="caps notes-label">Notes</p>
+      <ol>
+        <li><span class="n">1</span><b>On and off</b>On means the Mini lists the model to every client. Off hides it everywhere; nothing is deleted.</li>
+        <li><span class="n">2</span><b>Speed</b>The fastest tier the pool can serve. Ultrafast needs the entitled seat, Duke&nbsp;Pro.</li>
+        <li><span class="n">3</span><b>Restart some clients</b>Codex desktop and Claude Code cache their model picker. Restart them after a change to see it.</li>
+      </ol>
+    </aside>
+  </div>
+</section>
+
+<!-- ================================================================ SIGN-INS -->
+<section class="page" id="page-signins" aria-labelledby="signins-headline">
+  <div class="grid lead">
+    <div class="lead-main">
+      <p class="caps kicker"><b>Sign-ins</b> &nbsp;·&nbsp; Every seat, since 30 September</p>
+      <h2 class="headline" id="signins-headline">Claude Pro has needed you since 11:07 this morning. Across the pool, seats were reauthenticated seven times in thirty&nbsp;days. <button class="inline-act js-reauth" data-account="Claude Pro">Sign in now<span class="arr" aria-hidden="true">→</span></button></h2>
+      <p class="dek">Most sign-ins look after themselves: the proxy refreshes access tokens on its own and renews them when they expire. You appear here only when a provider insists on a&nbsp;fresh&nbsp;sign-in.</p>
+    </div>
+    <aside class="lead-side" aria-label="Sign-in figures">
+      <div class="side-block">
+        <p class="caps">Thirty days</p>
+        <dl class="big-figs">
+          <div><dd>7</dd><dt>reauthentications</dt></div>
+          <div class="attn"><dd>1</dd><dt>needs sign-in now</dt></div>
+          <p class="span">Tracking began 30 September 2026.<br>Claude Pro leads with three reauths.</p>
+        </dl>
+      </div>
+    </aside>
+  </div>
+
+  <div class="sect" style="margin-top:56px">
+    <div class="filters" role="group" aria-label="Filter by account">
+      <div class="fgroup" id="acct-filter"><span class="caps">Account</span></div>
+    </div>
+    <div class="grid">
+      <div class="journal-wrap" id="journal" aria-live="polite"></div>
+      <aside class="notes three" aria-label="What the events mean" style="padding-top:16px">
+        <p class="caps notes-label">Reading the journal</p>
+        <ol>
+          <li><span class="n" style="color:var(--red-text)">◆</span><b>Needs you</b>A provider rejected the seat’s token. Requests skip it until someone signs in again.</li>
+          <li><span class="n" style="color:var(--green)">●</span><b>Signed in</b>A person completed a sign-in or reauthentication, from the web, the Mac app or the menu bar.</li>
+          <li><span class="n" style="color:var(--ink-3)">○</span><b>Automatic</b>Token refreshes and renewals the proxy handled alone. Nothing to do.</li>
+        </ol>
+      </aside>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================ TRACES -->
+<section class="page" id="page-traces" aria-labelledby="traces-headline">
+  <div class="grid lead">
+    <div class="lead-main">
+      <p class="caps kicker"><b>Traces</b> &nbsp;·&nbsp; Captured on the Mini</p>
+      <h2 class="headline" id="traces-headline">The Mini carried 4,812 requests in the last day. Thirty-seven failed, which is 0.8%, and 612 ran at&nbsp;Ultrafast.</h2>
+      <p class="dek">Every request and response that passes through the gateway is captured in full. Choose a row to read its payload.</p>
+    </div>
+    <aside class="lead-side" aria-label="Trace storage">
+      <div class="side-block">
+        <p class="caps">Trace storage</p>
+        <dl class="vitals">
+          <div><dt>ClickHouse</dt><dd><span class="dot" aria-hidden="true"></span>Healthy</dd></div>
+          <div><dt>Last import</dt><dd>14:32</dd></div>
+          <div><dt>Captured, 24 h</dt><dd>1.9 GB</dd></div>
+          <div><dt>Error rate, 24 h</dt><dd>0.8%</dd></div>
+        </dl>
+      </div>
+    </aside>
+  </div>
+
+  <div class="sect" style="margin-top:56px">
+    <div class="filters" role="group" aria-label="Filter traces">
+      <div class="fgroup" data-filter="prov"><span class="caps">Provider</span></div>
+      <span class="fsep" aria-hidden="true"></span>
+      <div class="fgroup" data-filter="tier"><span class="caps">Tier</span></div>
+      <span class="fsep" aria-hidden="true"></span>
+      <div class="fgroup"><label class="caps" for="model-filter">Model</label>
+        <span class="select"><select id="model-filter"></select><svg viewBox="0 0 9 9" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><path d="M1.5 3 4.5 6l3-3"/></svg></span>
+      </div>
+    </div>
+    <table class="traces-table">
+      <thead><tr>
+        <th scope="col">Time</th><th scope="col">Model</th><th scope="col">Path</th><th scope="col">Account</th><th scope="col">Status</th><th scope="col">Tier, requested → upstream</th><th scope="col">Transport</th><th scope="col"><span class="sr">Open</span></th>
+      </tr></thead>
+      <tbody id="trace-rows"></tbody>
+    </table>
+    <div class="table-foot"><span id="trace-count">Ten most recent requests, 14:27 to 14:32</span><span>Times are local to the Mini</span></div>
+  </div>
+</section>
+
+</main>
+
+<!-- Trace drawer -->
+<div class="drawer-scrim" id="drawer-scrim"></div>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="false" aria-labelledby="drawer-title" tabindex="-1">
+  <div class="drawer-head">
+    <div class="drawer-top"><p class="caps" id="drawer-kicker">Trace</p>
+      <button class="close js-close-drawer" aria-label="Close trace"><svg viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.3"><path d="M1 1l10 10M11 1 1 11"/></svg></button></div>
+    <h2 id="drawer-title"></h2>
+    <p class="summary" id="drawer-summary"></p>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
+</aside>
+
+<!-- Sign-in letter -->
+<div class="scrim" id="signin-scrim">
+  <div class="letter" role="dialog" aria-modal="true" aria-labelledby="signin-title" tabindex="-1">
+    <button class="close js-cancel" aria-label="Close"><svg viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.3"><path d="M1 1l10 10M11 1 1 11"/></svg></button>
+    <p class="letter-kicker caps"><span style="color:var(--red-text)">Reauthenticate</span><span>·</span><span id="signin-acct-cap">Claude Pro</span></p>
+    <h2 id="signin-title">Sign <span id="signin-acct">Claude Pro</span> back in</h2>
+    <p class="lede">Anthropic asked this seat to sign in again at 11:07, and since then the Mini has routed around it. Three short steps put it back to work on every device.</p>
+    <ol class="steps">
+      <li class="step done"><span class="step-n">1</span><div><span class="step-t">Open sign-in</span><span class="step-d">Opened from the web at 14:31.</span></div><span class="step-s"><svg viewBox="0 0 10 8" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M1 4.2 3.7 7 9 1"/></svg>Done</span></li>
+      <li class="step now"><span class="step-n">2</span><div><span class="step-t">Sign in with Anthropic</span><span class="step-d">Finish in the window PoolPilot opened. The hub is listening for the callback.</span></div><span class="step-s">Waiting <span class="waiting" aria-hidden="true"><i></i><i></i><i></i></span></span></li>
+      <li class="step"><span class="step-n">3</span><div><span class="step-t">Ready on the hub</span><span class="step-d">The Mini checks the new token and returns the seat to the pool.</span></div><span class="step-s">Next</span></li>
+    </ol>
+    <div class="letter-actions">
+      <button class="btn" id="signin-primary">Continue in PoolPilot <svg viewBox="0 0 11 11" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M3 1.5h6.5V8M9.5 1.5 1.5 9.5"/></svg></button>
+      <button class="link" id="fallback-toggle" aria-expanded="false" aria-controls="fallback" style="font-size:13px">Use browser without helper</button>
+    </div>
+    <div class="fallback" id="fallback">
+      <ol>
+        <li><span class="fn">a</span><div>Open the provider’s sign-in page in this browser.<br><a class="link" href="#signin-modal" onclick="return false">Open Anthropic sign-in link ↗</a><span class="url">https://claude.ai/oauth/authorize?client_id=9d1c…&amp;redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback</span></div></li>
+        <li><span class="fn">b</span><div>When it lands on a localhost page that will not load, copy that page’s full address and paste it here.
+          <div class="field"><label class="sr" for="cb-url">Final localhost callback URL</label><input id="cb-url" type="url" placeholder="http://localhost:54545/callback?code=…" autocomplete="off"><button class="btn-quiet" id="complete">Complete sign-in</button></div></div></li>
+      </ol>
+    </div>
+    <div class="letter-foot">
+      <div class="timer-bar" aria-hidden="true"><i id="timer-bar"></i></div>
+      <p class="timer" role="timer" aria-live="off">This window closes in <b id="timer-words">four minutes, twelve seconds</b><span class="clock" id="timer-clock">4:12</span></p>
+      <button class="btn-quiet js-cancel">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- Add account letter -->
+<div class="scrim" id="add-scrim">
+  <form class="letter" role="dialog" aria-modal="true" aria-labelledby="add-title" onsubmit="return false" tabindex="-1">
+    <button type="button" class="close js-cancel" aria-label="Close"><svg viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.3"><path d="M1 1l10 10M11 1 1 11"/></svg></button>
+    <p class="letter-kicker caps">Add account</p>
+    <h2 id="add-title">Add a seat to the pool</h2>
+    <p class="lede">Choose the provider, give the seat a name you will recognise, and sign in. Its plan, and so its weight, is read from the provider once you are in.</p>
+    <fieldset style="border:0;margin:0;padding:0">
+      <legend class="sr">Provider</legend>
+      <div class="opts">
+        <label class="opt"><input type="radio" name="prov" value="codex" checked><b>Codex</b><span>ChatGPT Pro, Pro Lite, Plus or Team</span></label>
+        <label class="opt"><input type="radio" name="prov" value="claude"><b>Claude</b><span>Claude Max or Pro</span></label>
+      </div>
+    </fieldset>
+    <label class="label caps" for="seat-name">Name</label>
+    <div class="field" style="margin-top:8px"><input id="seat-name" type="text" placeholder="e.g. Studio Plus" style="font-family:var(--sans);font-size:15px"></div>
+    <div class="letter-actions">
+      <button type="button" class="btn">Continue to sign-in <svg viewBox="0 0 11 11" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M3 1.5h6.5V8M9.5 1.5 1.5 9.5"/></svg></button>
+      <span class="muted" style="font-size:13px">New seats join as regular, not reserve.</span>
+    </div>
+    <div class="letter-foot"><p class="timer">You can move it to reserve from the ledger at any time.</p><button type="button" class="btn-quiet js-cancel">Cancel</button></div>
+  </form>
+</div>
+
+<div class="live" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+/* ------------------------------------------------------------ Fixture */
+const BOLT = '<svg viewBox="0 0 7 10" aria-hidden="true"><path d="M4.3 0 0 5.6h2.9L2.2 10 7 4.2H4z" fill="currentColor"/></svg>';
+
+const accounts = [
+  {id:'duke', name:'Duke Pro', prov:'codex', plan:'Pro', weight:25, state:'ready', ultrafast:true,
+   s:62, sReset:'15:10', sMins:38, w:71, wReset:'Sat 7 Nov, 09:00', last:'28 Oct', expires:'11 Nov', reauths:1, models:9},
+  {id:'prolite', name:'Pro Lite', prov:'codex', plan:'Pro Lite', weight:5, state:'limit',
+   s:0, sReset:'15:48', sMins:76, w:23, wReset:'Fri 6 Nov, 22:00', last:'30 Oct', reauths:0, models:9},
+  {id:'team', name:'Team Seat', prov:'codex', plan:'Team', weight:1, state:'ready',
+   s:18, sReset:'15:05', sMins:33, w:44, wReset:'Sun 8 Nov, 11:30', last:'19 Oct', reauths:2, models:8},
+  {id:'plus', name:'Plus Personal', prov:'codex', plan:'Plus', weight:1, state:'reserve',
+   s:100, sReset:null, w:92, wReset:'Mon 9 Nov, 08:00', last:'12 Oct', reauths:0, models:8},
+  {id:'max', name:'Claude Max', prov:'claude', plan:'Max 20×', weight:25, state:'ready',
+   s:54, sReset:'16:40', sMins:128, w:66, wReset:'Thu 5 Nov, 18:00', fam:{Opus:80, Sonnet:71}, last:'2 Nov', reauths:1, models:3},
+  {id:'cpro', name:'Claude Pro', prov:'claude', plan:'Pro', weight:1, state:'signin', since:'11:07',
+   s:null, w:null, last:'21 Oct', reauths:3, models:3},
+  {id:'spare', name:'Claude Spare', prov:'claude', plan:'Pro', weight:1, state:'reserve',
+   s:100, sReset:null, w:97, wReset:'Tue 10 Nov, 07:00', last:'25 Oct', reauths:0, models:3},
+];
+
+const models = [
+  {p:'codex', name:'GPT 6 Astra', id:'gpt-6-astra', on:true, speed:'Ultrafast', by:'Duke Pro, Pro Lite, Team Seat'},
+  {p:'codex', name:'GPT 6.1 Sol', id:'gpt-6.1-sol', on:true, speed:'Ultrafast', by:'Duke Pro, Pro Lite, Team Seat'},
+  {p:'codex', name:'GPT 6.1 Terra', id:'gpt-6.1-terra', on:true, speed:'Fast', by:'Duke Pro, Pro Lite, Team Seat'},
+  {p:'codex', name:'GPT 6 Luna', id:'gpt-6-luna', on:true, speed:'Fast', by:'Duke Pro, Pro Lite, Team Seat'},
+  {p:'codex', name:'GPT 6 Sol', id:'gpt-6-sol', on:false, speed:'Fast', by:'Duke Pro, Pro Lite, Team Seat'},
+  {p:'codex', name:'GPT 5.6 Sol', id:'gpt-5.6-sol', on:false, speed:'Standard', by:'Duke Pro, Pro Lite, Team Seat'},
+  {p:'codex', name:'GPT 5.6 Terra', id:'gpt-5.6-terra', on:false, speed:'Standard', by:'Duke Pro, Pro Lite, Team Seat'},
+  {p:'codex', name:'GPT 5.6 Luna', id:'gpt-5.6-luna', on:false, speed:'Standard', by:'Duke Pro, Pro Lite'},
+  {p:'codex', name:'GPT Image 2', id:'gpt-image-2', on:true, speed:'Standard', by:'Duke Pro, Pro Lite'},
+  {p:'codex', name:'Codex Auto Review', id:'codex-auto-review', on:true, speed:'Standard', by:'Duke Pro, Pro Lite, Team Seat', note:'internal review model'},
+  {p:'claude', name:'Claude Opus 5.5', id:'claude-opus-5-5', on:true, speed:'Standard', by:'Claude Max'},
+  {p:'claude', name:'Claude Sonnet 5.5', id:'claude-sonnet-5-5', on:true, speed:'Fast', by:'Claude Max'},
+  {p:'claude', name:'Claude Haiku 5.5', id:'claude-haiku-5-5', on:true, speed:'Standard', by:'Claude Max'},
+  {p:'claude', name:'Claude Fable 5', id:'claude-fable-5', on:false, speed:'Standard', by:'Claude Max'},
+  {p:'claude', name:'Claude Fable 5.1', id:'claude-fable-5-1', on:false, speed:'Standard', by:'Claude Max'},
+  {p:'claude', name:'Claude Opus 5', id:'claude-opus-5', on:false, speed:'Standard', by:'Claude Max'},
+];
+
+const BY = {proxy:'Reported by the proxy.', mac:'From the Mac app.', web:'From the web.', menu:'From the menu bar.'};
+const events = [
+  {day:'Wednesday 4 November', rel:'Today', t:'11:07', acct:'Claude Pro', kind:'Reauth needed', tone:'bad', text:'<b>Claude Pro</b> asked for reauthentication. Requests skip it until you sign in.', by:'proxy'},
+  {day:'Wednesday 4 November', rel:'Today', t:'09:58', acct:'Duke Pro', kind:'Token refresh', tone:'auto', text:'Duke Pro refreshed its access token.', by:'proxy'},
+  {day:'Tuesday 3 November', rel:'Yesterday', t:'22:14', acct:'Team Seat', kind:'Expired, renewed', tone:'auto', text:'Team Seat’s access token expired and was renewed automatically a minute later, at 22:15.', by:'proxy'},
+  {day:'Monday 2 November', rel:'Two days ago', t:'16:20', acct:'Claude Max', kind:'Reauthenticated', tone:'good', text:'Claude Max was reauthenticated and returned to the pool.', by:'mac'},
+  {day:'Monday 2 November', rel:'Two days ago', t:'16:19', acct:'Claude Max', kind:'Sign-in received', tone:'auto', text:'The provider sent back Claude Max’s sign-in.', by:'mac'},
+  {day:'Monday 2 November', rel:'Two days ago', t:'16:18', acct:'Claude Max', kind:'Reauth started', tone:'auto', text:'Reauthentication of Claude Max began.', by:'web'},
+  {day:'Friday 30 October', rel:'Last week', t:'10:02', acct:'Pro Lite', kind:'Account added', tone:'good', text:'Pro Lite joined the pool as a regular seat.', by:'web'},
+  {day:'Wednesday 28 October', rel:'Last week', t:'08:41', acct:'Duke Pro', kind:'Reauthenticated', tone:'good', text:'Duke Pro was reauthenticated.', by:'menu'},
+  {day:'Tuesday 27 October', rel:'Last week', t:'19:30', acct:'Team Seat', kind:'Window expired', tone:'auto', text:'Team Seat’s sign-in window closed before the sign-in was finished.', by:'web'},
+  {day:'Wednesday 21 October', rel:'Two weeks ago', t:'13:12', acct:'Claude Pro', kind:'Reauthenticated', tone:'good', text:'Claude Pro was reauthenticated.', by:'web'},
+];
+
+const traces = [
+  {t:'14:32:08', model:'gpt-6.1-sol', path:'/v1/responses', acct:'Duke Pro', prov:'codex', status:200, req:'ultrafast', up:'default', tx:'WebSocket', ms:2840, kb:18.2, client:'MacBook Pro, Codex desktop'},
+  {t:'14:31:55', model:'claude-sonnet-5-5', path:'/v1/messages', acct:'Claude Max', prov:'claude', status:200, req:'auto', up:'default', tx:'HTTP', ms:5120, kb:42.7, client:'Mac Studio, Claude Code'},
+  {t:'14:31:40', model:'gpt-6-astra', path:'/v1/responses', acct:'Duke Pro', prov:'codex', status:200, req:'priority', up:'priority', tx:'WebSocket', ms:1310, kb:9.6, client:'MacBook Pro, Codex desktop'},
+  {t:'14:31:12', model:'gpt-6.1-terra', path:'/v1/responses', acct:'Team Seat', prov:'codex', status:200, req:'default', up:'default', tx:'HTTP', ms:3470, kb:21.4, client:'Mac Studio, Codex CLI'},
+  {t:'14:30:58', model:'claude-opus-5-5', path:'/v1/messages', acct:'Claude Max', prov:'claude', status:529, req:'auto', up:'default', tx:'HTTP', ms:880, kb:1.1, client:'MacBook Pro, Claude Code'},
+  {t:'14:30:31', model:'gpt-6-luna', path:'/v1/responses', acct:'Pro Lite', prov:'codex', status:429, req:'default', up:null, tx:'HTTP', ms:96, kb:0.6, client:'The Mini, Codex CLI'},
+  {t:'14:30:30', model:'gpt-6-luna', path:'/v1/responses', acct:'Team Seat', prov:'codex', status:200, req:'default', up:'default', tx:'HTTP', ms:2210, kb:12.9, client:'The Mini, Codex CLI'},
+  {t:'14:29:47', model:null, path:'/v1/models', acct:null, prov:'codex', status:200, req:null, up:null, tx:'HTTP', ms:41, kb:3.8, client:'Mac Studio, Codex CLI'},
+  {t:'14:28:02', model:'gpt-6.1-sol', path:'/v1/responses', acct:'Duke Pro', prov:'codex', status:200, req:'ultrafast', up:'default', tx:'WebSocket', ms:3920, kb:26.3, client:'MacBook Pro, Codex desktop'},
+  {t:'14:27:19', model:'claude-haiku-5-5', path:'/v1/messages', acct:'Claude Max', prov:'claude', status:200, req:'auto', up:'default', tx:'HTTP', ms:1180, kb:6.4, client:'Mac Studio, Claude Code'},
+];
+const STATUS_TEXT = {200:'OK', 429:'Rate limited', 529:'Overloaded'};
+
+/* ------------------------------------------------------------ Helpers */
+const $ = (s, r=document) => r.querySelector(s);
+const $$ = (s, r=document) => [...r.querySelectorAll(s)];
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const ONES = ['zero','one','two','three','four','five','six','seven','eight','nine','ten','eleven','twelve','thirteen','fourteen','fifteen','sixteen','seventeen','eighteen','nineteen'];
+const TENS = ['','','twenty','thirty','forty','fifty'];
+const words = n => n < 20 ? ONES[n] : TENS[Math.floor(n/10)] + (n%10 ? '-' + ONES[n%10] : '');
+const cap = s => s[0].toUpperCase() + s.slice(1);
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+const durShort = m => m < 60 ? `${m} min` : `${Math.floor(m/60)} h${m%60 ? ' ' + (m%60) + ' min' : ''}`;
+const durLong = m => m < 60 ? plural(m,'minute') : plural(Math.floor(m/60),'hour') + (m%60 ? ' ' + plural(m%60,'minute') : '');
+let toastTimer;
+function toast(msg){ const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 2600); }
+
+/* ------------------------------------------------------------ Standing */
+function poolArticle(prov){
+  const regs = accounts.filter(a => a.prov === prov && a.state !== 'reserve');
+  const res = accounts.filter(a => a.prov === prov && a.state === 'reserve');
+  const total = regs.reduce((n,a) => n + a.weight, 0);
+  const avail = regs.filter(a => a.s != null);
+  const aw = avail.reduce((n,a) => n + a.weight, 0);
+  const sPct = Math.round(avail.reduce((n,a) => n + a.s*a.weight, 0) / aw);
+  const wPct = Math.round(avail.reduce((n,a) => n + a.w*a.weight, 0) / aw);
+  const segs = key => regs.map((a,i) => {
+    const share = a.weight/total*100;
+    const v = a[key];
+    const cls = v == null ? 'out' : v === 0 ? 'zero' : '';
+    return `<span class="seg ${cls}" style="flex:${a.weight} 1 0" title="${esc(a.name)}: ${v == null ? 'signed out' : v + '% left'}"><span class="fill" style="width:${v||0}%;animation-delay:${120 + i*90}ms"></span></span>`;
+  }).join('');
+  let acc = 0;
+  const names = regs.map(a => {
+    const share = a.weight/total;
+    const left = acc; acc += share;
+    const narrow = share < .1;
+    const out = a.s == null;
+    if (narrow) return `<span class="row2 end ${out?'out':''}" style="right:${((1-acc)*100).toFixed(2)}%">${esc(a.name)}<em>${out ? 'signed out' : a.weight}</em></span>`;
+    return `<span style="left:calc(${(left*100).toFixed(2)}% + 4px)">${esc(a.name)}<em>${a.weight}</em></span>`;
+  }).join('');
+  const nRegs = regs.length, nRes = res.length;
+  const head = `${cap(words(nRegs))} regular ${nRegs===1?'seat':'seats'} · ${words(nRes)} in reserve`;
+
+  let returns, foot;
+  if (prov === 'codex'){
+    returns = `More returns in <strong>33 minutes</strong>, at 15:05, when Team Seat’s session resets. Duke Pro follows at 15:10.`;
+    foot = `<b>Pro Lite</b> is at its session limit until 15:48. The first weekly reset is Pro Lite’s, on Friday at 22:00. In reserve, <b>Plus Personal</b> has a full session and 92% of its week.`;
+  } else {
+    returns = `Claude Max’s session refills in <strong>2 hours 8 minutes</strong>, at 16:40; its week turns over tomorrow at 18:00.`;
+    foot = `<b>Claude Pro</b> is signed out and adds nothing until you <button class="link link-red js-reauth" data-account="Claude Pro">sign it back in</button>. In reserve, <b>Claude Spare</b> has a full session and 97% of its week.`;
+  }
+  const fam = prov === 'claude' ? `<div class="families"><p class="caps">Family caps, this week</p><dl><div><dt>Opus</dt><dd>80%</dd></div><div><dt>Sonnet</dt><dd>71%</dd></div></dl><p class="fam-note">on Claude Max</p></div>` : '';
+  return `<article class="pool" aria-label="${prov === 'codex' ? 'Codex' : 'Claude'} pool">
+    <header class="pool-head"><h4>${prov === 'codex' ? 'Codex' : 'Claude'}</h4><p class="caps">${head}</p></header>
+    <div class="pool-figs">
+      <div><p class="hero">${sPct}<span class="pct">%</span></p><p class="hero-cap">of this session left</p></div>
+      <div><p class="hero">${wPct}<span class="pct">%</span></p><p class="hero-cap">of the week left</p></div>
+      ${fam}
+    </div>
+    <div class="meters">
+      <span class="caps meter-label">Session</span><div class="meter" role="img" aria-label="Session left by seat">${segs('s')}</div>
+      <span class="caps meter-label">Week</span><div class="meter" role="img" aria-label="Week left by seat">${segs('w')}</div>
+      <span></span><div class="meter-names" aria-hidden="true">${names}</div>
+    </div>
+    <p class="returns">${returns}</p>
+    <p class="pool-foot">${foot}</p>
+  </article>`;
+}
+$('#pools').innerHTML = poolArticle('codex') + poolArticle('claude');
+
+/* ------------------------------------------------------------ Ledger */
+function qCell(v, sub, i){
+  if (v == null) return `<td class="num"><span class="dash">—</span>${sub ? `<span class="q-sub">${sub}</span>` : ''}</td>`;
+  return `<td><div class="q"><span class="qbar ${v===0?'zero':''}"><i style="width:${v}%;animation-delay:${200+i*60}ms"></i></span><span class="qnum ${v===0?'zero':''}">${v}%</span></div>${sub ? `<span class="q-sub fam">${sub}</span>` : ''}</td>`;
+}
+const STATE = {
+  ready:  a => `<span class="st st-ready"><i></i>Ready</span>`,
+  reserve:a => `<span class="st st-reserve"><i></i>Reserve</span><span class="st-sub">Waits for the pool</span>`,
+  limit:  a => `<span class="st st-limit"><i></i>At limit</span><span class="st-sub">Session, until ${a.sReset}</span>`,
+  signin: a => `<span class="st st-signin"><i></i>Sign-in required</span><span class="st-sub">Since ${a.since} today</span>`,
+};
+function row(a, i){
+  const cls = {reserve:'reserve-row', limit:'limit-row', signin:'signin-row', ready:''}[a.state];
+  const meta = a.state === 'signin'
+    ? `Last signed in ${a.last}`
+    : `Signed in ${a.last}${a.expires ? `<br>Token valid to ${a.expires}` : ''}`;
+  const uf = a.ultrafast ? `<span class="uf" title="Entitled Ultrafast seat">${BOLT}Ultrafast<sup class="note-ref">4</sup></span>` : '';
+  const fam = a.fam ? `<span>Opus <b>${a.fam.Opus}</b></span><span class="sep"> · </span><span>Sonnet <b>${a.fam.Sonnet}</b></span>` : '';
+  const reset1 = a.sReset ? `<span class="reset1">in ${durShort(a.sMins)} · ${a.sReset}</span>` : `<span class="reset1 dash">—</span>`;
+  const reset2 = a.wReset ? `<span class="reset2">${a.wReset}</span>` : '';
+  const primary = a.state === 'signin'
+    ? `<button class="btn-red js-reauth" data-account="${esc(a.name)}">Reauthenticate</button>`
+    : `<button class="link js-reauth" data-account="${esc(a.name)}">Reauthenticate</button>`;
+  const move = a.state === 'reserve'
+    ? `<button class="link js-move" data-id="${a.id}" title="Move back to the regular pool">To pool</button>`
+    : a.state === 'signin' ? '' : `<button class="link js-move" data-id="${a.id}" title="Move to reserve">To reserve</button>`;
+  const hist = `<span class="acts-sub"><button class="link js-history" data-account="${esc(a.name)}">History</button> <span class="muted">· ${a.reauths === 0 ? 'no reauths' : plural(a.reauths,'reauth')}, 30 d</span></span>`;
+  return `<tr class="${cls}">
+    <td><span class="acct-name">${esc(a.name)}${uf}</span><span class="acct-meta">${meta}</span></td>
+    <td class="plan">${esc(a.plan)}</td>
+    <td class="num wcell"><span class="weight">${a.weight}</span></td>
+    ${qCell(a.s, '', i)}
+    ${qCell(a.w, fam, i)}
+    <td>${a.state === 'signin' ? '<span class="reset1 dash">—</span><span class="reset2">Paused while signed out</span>' : reset1 + reset2}</td>
+    <td>${STATE[a.state](a)}</td>
+    <td><div class="acts">${primary}${move}</div>${hist}</td>
+  </tr>`;
+}
+function renderLedger(){
+  const t = $('#ledger');
+  $$('tbody', t).forEach(b => b.remove());
+  ['codex','claude'].forEach((p, gi) => {
+    const regs = accounts.filter(a => a.prov === p && a.state !== 'reserve');
+    const res = accounts.filter(a => a.prov === p && a.state === 'reserve');
+    const label = p === 'codex' ? 'Codex' : 'Claude';
+    const pw = regs.reduce((n,a)=>n+a.weight,0);
+    let html = `<tr class="group"><th colspan="8" scope="rowgroup"><div class="group-in"><h4>${label}</h4><span>${cap(words(regs.length + res.length))} seats · regular weight ${pw}</span></div></th></tr>`;
+    html += regs.map((a,i) => row(a, i + gi*4)).join('');
+    if (res.length) html += `<tr class="subhead"><th colspan="8" scope="rowgroup"><span class="caps">In reserve<sup class="note-ref">3</sup><span>Used only when the ${label} seats above run out</span></span></th></tr>` + res.map((a,i) => row(a, i + 3 + gi*4)).join('');
+    t.insertAdjacentHTML('beforeend', `<tbody>${html}</tbody>`);
+  });
+}
+renderLedger();
+
+/* ------------------------------------------------------------ Models */
+function speedCell(m){
+  if (!m.on) return `<span class="e-speed">—</span>`;
+  const k = m.speed.toLowerCase();
+  return `<span class="e-speed sp-${k}">${k === 'ultrafast' ? BOLT : ''}${m.speed}</span>`;
+}
+function renderModels(){
+  const part = (p, title, sub) => {
+    const list = models.filter(m => m.p === p);
+    const on = list.filter(m => m.on).length;
+    return `<section class="part" aria-label="${title} models">
+      <div class="part-head"><h3>${title}<small>${sub}</small></h3><p class="caps">${on} of ${list.length} on</p></div>
+      <div class="colheads caps" aria-hidden="true"><span>No.</span><span>Model</span><span></span><span>Speed<sup class="note-ref">2</sup></span><span>Served by</span><span>On<sup class="note-ref">1</sup></span></div>
+      <ol>${list.map((m,i) => `<li class="entry ${m.on ? '' : 'off'}" data-id="${m.id}">
+        <span class="e-no">${i+1}</span>
+        <span class="e-name"><b>${esc(m.name)}</b><code>${m.id}</code>${m.note ? `<em>${m.note}</em>` : ''}</span>
+        <span class="e-lead" aria-hidden="true"></span>
+        ${speedCell(m)}
+        <span class="e-served">${m.on ? esc(m.by) : 'Hidden from every device'}</span>
+        <span class="e-sw"><button class="switch" role="switch" aria-checked="${m.on}" aria-label="Offer ${esc(m.name)} to every device" data-id="${m.id}"></button></span>
+      </li>`).join('')}</ol>
+    </section>`;
+  };
+  $('#index').innerHTML = part('codex','Codex','in capability order') + part('claude','Claude','by family, newest first');
+  const on = models.filter(m => m.on).length;
+  $('#models-count-words').textContent = cap(words(on));
+  $('#models-count-words-2').textContent = words(on);
+  $('#models-on-fig').textContent = on;
+  $('#models-codex-fig').textContent = `${models.filter(m=>m.p==='codex'&&m.on).length} of 10`;
+  $('#models-claude-fig').textContent = `${models.filter(m=>m.p==='claude'&&m.on).length} of 6`;
+}
+renderModels();
+$('#index').addEventListener('click', e => {
+  const sw = e.target.closest('.switch'); if (!sw) return;
+  const m = models.find(x => x.id === sw.dataset.id); m.on = !m.on;
+  renderModels();
+  $(`.switch[data-id="${m.id}"]`).focus();
+  $('#catalog-status').textContent = `${m.name} is now ${m.on ? 'offered to' : 'hidden from'} every device. Restart clients with a cached model picker.`;
+});
+$('.js-refresh').addEventListener('click', e => {
+  const b = e.currentTarget; b.classList.remove('spin'); void b.offsetWidth; b.classList.add('spin');
+  $('#catalog-time').textContent = '14:32';
+  $('#catalog-status').textContent = 'Catalog refreshed at 14:32. Nothing new from the providers.';
+});
+
+/* ------------------------------------------------------------ Sign-ins */
+let acctFilter = 'All';
+const fAcct = $('#acct-filter');
+['All', ...accounts.map(a => a.name)].forEach(n => fAcct.insertAdjacentHTML('beforeend', `<button class="fopt" aria-pressed="${n==='All'}" data-v="${esc(n)}">${n === 'All' ? 'All accounts' : esc(n)}</button>`));
+fAcct.addEventListener('click', e => { const b = e.target.closest('.fopt'); if (!b) return; acctFilter = b.dataset.v; $$('.fopt', fAcct).forEach(x => x.setAttribute('aria-pressed', x === b)); renderJournal(); });
+function renderJournal(){
+  const list = events.filter(e => acctFilter === 'All' || e.acct === acctFilter);
+  const days = [];
+  list.forEach(e => { let d = days.find(x => x.day === e.day); if (!d) days.push(d = {day:e.day, rel:e.rel, items:[]}); d.items.push(e); });
+  const html = days.map(d => `<section class="day"><div class="day-head"><h3>${d.day}</h3><span class="caps">${d.rel}</span></div>
+    ${d.items.map(e => `<div class="ev ${e.tone === 'bad' ? 'need' : ''}"><time class="fig">${e.t}</time><span class="ev-mark ${e.tone}" aria-hidden="true"><i></i></span><p class="ev-text">${e.text} <span class="by">${BY[e.by]}</span></p><span class="ev-kind ${e.tone}">${e.kind}</span></div>`).join('')}
+  </section>`).join('');
+  $('#journal').innerHTML = (html || `<p class="empty">Nothing recorded for ${esc(acctFilter)} since tracking began.</p>`) +
+    `<p class="journal-end"><span class="orn" aria-hidden="true">⁂</span>Tracking began on 30 September 2026. Nothing earlier was recorded.</p>`;
+}
+renderJournal();
+
+/* ------------------------------------------------------------ Traces */
+const tf = {prov:'All', tier:'All', model:'All'};
+const fopts = {prov:['All','Codex','Claude'], tier:['All','ultrafast','priority','auto','default']};
+Object.entries(fopts).forEach(([k, vals]) => {
+  const g = $(`.fgroup[data-filter="${k}"]`);
+  vals.forEach(v => g.insertAdjacentHTML('beforeend', `<button class="fopt" aria-pressed="${v==='All'}" data-v="${v}">${v}</button>`));
+  g.addEventListener('click', e => { const b = e.target.closest('.fopt'); if (!b) return; tf[k] = b.dataset.v; $$('.fopt', g).forEach(x => x.setAttribute('aria-pressed', x === b)); renderTraces(); });
+});
+const msel = $('#model-filter');
+msel.innerHTML = ['All models', ...new Set(traces.filter(t => t.model).map(t => t.model))].map((m,i) => `<option value="${i ? m : 'All'}">${m}</option>`).join('');
+msel.addEventListener('change', () => { tf.model = msel.value; renderTraces(); });
+function tierCell(t){
+  if (!t.req) return '<span class="dash">—</span>';
+  const down = t.up && t.up !== t.req;
+  return `<span class="t-tier"><span>${t.req}</span><span class="arrow">→</span><span class="${down ? 'down' : ''}">${t.up || '<span class="dash">not sent</span>'}</span></span>`;
+}
+function renderTraces(){
+  const rows = traces.map((t,i) => ({t,i})).filter(({t}) =>
+    (tf.prov === 'All' || t.prov === tf.prov.toLowerCase()) &&
+    (tf.tier === 'All' || t.req === tf.tier) &&
+    (tf.model === 'All' || t.model === tf.model));
+  $('#trace-rows').innerHTML = rows.map(({t,i}) => `<tr tabindex="0" data-i="${i}" aria-label="Open trace ${t.t}">
+    <td class="t-time fig">${t.t}</td>
+    <td class="t-model">${t.model || '<span class="dash">—</span>'}</td>
+    <td class="t-path">${t.path}</td>
+    <td>${t.acct || '<span class="dash">—</span>'}</td>
+    <td><span class="t-status ${t.status < 400 ? 'ok' : 'err'}"><span class="code fig">${t.status}</span>${t.status >= 400 ? STATUS_TEXT[t.status] : ''}</span></td>
+    <td>${tierCell(t)}</td>
+    <td class="muted">${t.tx}</td>
+    <td class="t-go"><svg viewBox="0 0 7 11" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M1 1l4.5 4.5L1 10"/></svg></td>
+  </tr>`).join('') || `<tr><td colspan="8" class="empty" style="height:auto">No traces match these filters.</td></tr>`;
+  $('#trace-count').textContent = rows.length === traces.length ? 'Ten most recent requests, 14:27 to 14:32' : `${cap(words(rows.length))} of the ten most recent requests`;
+}
+renderTraces();
+$('#trace-rows').addEventListener('click', e => { const r = e.target.closest('tr[data-i]'); if (r) openDrawer(+r.dataset.i, r); });
+$('#trace-rows').addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('tr[data-i]')) { e.preventDefault(); openDrawer(+e.target.dataset.i, e.target); } });
+
+function payload(t){
+  const J = o => JSON.stringify(o, null, 2);
+  if (t.path === '/v1/models'){
+    return {req:`GET /v1/models\nhost: openclaws-mac-mini.tailc90c8f.ts.net:8317\nuser-agent: codex-cli/2.4.1`,
+      res:`HTTP/1.1 200 OK\ncontent-type: application/json\n\n${J({object:'list', data:[{id:'gpt-6-astra'},{id:'gpt-6.1-sol'},{id:'gpt-6.1-terra'},'…6 more']})}`.replace('"…6 more"','…')};
+  }
+  const codex = t.prov === 'codex';
+  const prompt = codex ? 'Use the shared jitter helper in the router retry loop.' : 'Why do two tests in PoolTests fail?';
+  const body = codex
+    ? {model:t.model, input:[{role:'user', content:prompt}], service_tier:t.req, stream:true}
+    : {model:t.model, max_tokens:8192, messages:[{role:'user', content:prompt}], stream:true};
+  const req = `POST ${t.path}\ncontent-type: application/json\n${t.tx === 'WebSocket' ? 'upgrade: websocket\n' : ''}\n${J(body)}`;
+  let res;
+  if (t.status === 429){
+    res = `HTTP/1.1 429 Too Many Requests\nretry-after: 4560\nx-poolpilot-account: pro-lite\n\n${J({error:{type:'usage_limit_reached', message:'Session limit reached. Resets at 15:48.'}})}\n\n<span class="k"># PoolPilot retried on Team Seat at 14:30:30</span>`;
+  } else if (t.status === 529){
+    res = `HTTP/1.1 529 Overloaded\nx-poolpilot-account: claude-max\n\n${J({type:'error', error:{type:'overloaded_error', message:'Overloaded'}})}`;
+  } else {
+    const acct = (t.acct||'').toLowerCase().replace(/\s+/g,'-');
+    res = `HTTP/1.1 200 OK\ncontent-type: text/event-stream\nx-poolpilot-account: ${acct}\nx-poolpilot-upstream-tier: ${t.up}\n\n` + (codex
+      ? `<span class="ev">event:</span> response.created\ndata: {"id":"resp_7f3c2a","status":"in_progress"}\n\n<span class="ev">event:</span> response.output_text.delta\ndata: {"delta":"I’ll move the retry loop onto"}\n\n<span class="ev">event:</span> response.completed\ndata: {"usage":{"input_tokens":1840,"output_tokens":612}}`
+      : `<span class="ev">event:</span> message_start\ndata: {"type":"message_start","message":{"id":"msg_01Hq"}}\n\n<span class="ev">event:</span> content_block_delta\ndata: {"delta":{"type":"text_delta","text":"Two tests fail"}}\n\n<span class="ev">event:</span> message_stop\ndata: {"type":"message_stop"}`);
+  }
+  return {req, res};
+}
+let lastFocus = null;
+function openDrawer(i, from){
+  const t = traces[i];
+  lastFocus = from || document.activeElement;
+  $$('#trace-rows tr').forEach(r => r.classList.toggle('is-open', +r.dataset.i === i));
+  $('#drawer-kicker').textContent = `Trace · ${t.t}`;
+  $('#drawer-title').textContent = t.model ? `${t.model} on ${t.acct}` : `Model list for ${t.client.split(',')[0]}`;
+  const secs = (t.ms/1000).toFixed(2).replace(/0$/,'');
+  let sum;
+  if (!t.req) sum = `A client asked for the catalog. Answered by the Mini itself in ${t.ms} ms.`;
+  else if (t.status === 429) sum = `Pro Lite was out of session quota, so the request was refused in ${t.ms} ms and retried on Team Seat a second later.`;
+  else if (t.status === 529) sum = `Anthropic was overloaded and turned the request away after ${secs} s. The client retried on its own.`;
+  else sum = `Asked for <i>${t.req}</i>, served upstream at <i>${t.up}</i>, over ${t.tx}. Finished in ${secs} s.`;
+  $('#drawer-summary').innerHTML = sum;
+  const pl = payload(t);
+  $('#drawer-body').innerHTML = `<dl class="meta">
+      <div><dt>Status</dt><dd>${t.status} ${STATUS_TEXT[t.status]}</dd></div>
+      <div><dt>Account</dt><dd>${t.acct || '—'}</dd></div>
+      <div><dt>Requested tier</dt><dd>${t.req || '—'}</dd></div>
+      <div><dt>Upstream tier</dt><dd>${t.up || '—'}</dd></div>
+      <div><dt>Transport</dt><dd>${t.tx}</dd></div>
+      <div><dt>Duration</dt><dd>${t.ms < 1000 ? t.ms + ' ms' : secs + ' s'}</dd></div>
+      <div><dt>Client</dt><dd>${t.client}</dd></div>
+      <div><dt>Captured</dt><dd>${t.kb} KB</dd></div>
+    </dl>
+    <div class="payload"><div class="payload-head"><p class="caps">Request</p><button class="link js-copy-pl" style="font-size:12px">Copy</button></div><pre>${esc(pl.req)}</pre></div>
+    <div class="payload"><div class="payload-head"><p class="caps">Response</p><span class="muted" style="font-size:12px">${t.status === 200 && t.req ? 'Stream, first events shown' : ''}</span></div><pre>${pl.res}</pre></div>`;
+  $('#drawer').classList.add('is-open'); $('#drawer-scrim').classList.add('is-open');
+  $('#drawer').focus({preventScroll:true});
+}
+function closeDrawer(){
+  if (!$('#drawer').classList.contains('is-open')) return;
+  $('#drawer').classList.remove('is-open'); $('#drawer-scrim').classList.remove('is-open');
+  $$('#trace-rows tr').forEach(r => r.classList.remove('is-open'));
+  if (lastFocus) lastFocus.focus({preventScroll:true});
+}
+$('.js-close-drawer').addEventListener('click', closeDrawer);
+$('#drawer-scrim').addEventListener('click', closeDrawer);
+
+/* ------------------------------------------------------------ Sign-in modal */
+const WINDOW = 300;
+let remaining = 252, timer = null, modalReturn = null;
+function renderTimer(){
+  const m = Math.floor(remaining/60), s = remaining%60;
+  $('#timer-clock').textContent = `${m}:${String(s).padStart(2,'0')}`;
+  $('#timer-words').textContent = remaining <= 0 ? 'now; start again to retry' :
+    [m ? `${words(m)} ${m===1?'minute':'minutes'}` : '', s ? `${words(s)} ${s===1?'second':'seconds'}` : ''].filter(Boolean).join(', ');
+  $('#timer-bar').style.transform = `scaleX(${Math.max(0, remaining/WINDOW)})`;
+}
+function openModal(id, name){
+  modalReturn = document.activeElement;
+  if (id === 'signin-scrim'){
+    $('#signin-acct').textContent = name || 'Claude Pro';
+    $('#signin-acct-cap').textContent = name || 'Claude Pro';
+    remaining = 252; renderTimer(); clearInterval(timer);
+    timer = setInterval(() => { remaining = Math.max(0, remaining - 1); renderTimer(); if (!remaining) clearInterval(timer); }, 1000);
+  }
+  const s = $('#' + id); s.classList.add('is-open');
+  setTimeout(() => $('.letter', s).focus({preventScroll:true}), 30);
+}
+function closeModals(){
+  const open = $$('.scrim.is-open'); if (!open.length) return false;
+  open.forEach(s => s.classList.remove('is-open')); clearInterval(timer);
+  $('#fallback').classList.remove('is-open'); $('#fallback-toggle').setAttribute('aria-expanded','false');
+  if (location.hash === '#signin-modal' || location.hash === '#add-account') history.replaceState(null, '', '#pool');
+  if (modalReturn && modalReturn !== document.body) modalReturn.focus({preventScroll:true});
+  return true;
+}
+document.addEventListener('click', e => {
+  const r = e.target.closest('.js-reauth'); if (r){ openModal('signin-scrim', r.dataset.account); return; }
+  if (e.target.closest('.js-add')){ openModal('add-scrim'); return; }
+  if (e.target.closest('.js-cancel')){ closeModals(); return; }
+  if (e.target.classList && e.target.classList.contains('scrim')){ closeModals(); return; }
+  const h = e.target.closest('.js-history');
+  if (h){ acctFilter = h.dataset.account; $$('.fopt', fAcct).forEach(x => x.setAttribute('aria-pressed', x.dataset.v === acctFilter)); renderJournal(); location.hash = '#signins'; return; }
+  const mv = e.target.closest('.js-move');
+  if (mv){ const a = accounts.find(x => x.id === mv.dataset.id); const toRes = a.state !== 'reserve';
+    toast(toRes ? `${a.name} would move to reserve. It takes work only when the other seats run out.` : `${a.name} would rejoin the regular pool.`); return; }
+  if (e.target.closest('.js-copy')){ navigator.clipboard?.writeText($('#endpoint').textContent).catch(()=>{}); toast('Endpoint copied.'); return; }
+  if (e.target.closest('.js-copy-pl')){ toast('Request copied.'); return; }
+});
+$('#fallback-toggle').addEventListener('click', e => {
+  const open = $('#fallback').classList.toggle('is-open');
+  e.currentTarget.setAttribute('aria-expanded', open);
+  e.currentTarget.textContent = open ? 'Hide browser steps' : 'Use browser without helper';
+  if (open) setTimeout(() => $('#cb-url').focus({preventScroll:true}), 50);
+});
+$('#signin-primary').addEventListener('click', () => toast('Opening PoolPilot on this Mac…'));
+$('#complete').addEventListener('click', () => toast($('#cb-url').value ? 'Checking the callback on the hub…' : 'Paste the localhost address first.'));
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape'){ if (!closeModals()) closeDrawer(); }
+  if (e.key === 'Tab'){
+    const open = $('.scrim.is-open .letter'); if (!open) return;
+    const f = $$('button, input, a[href], select', open).filter(x => x.offsetParent);
+    const first = f[0], last = f[f.length-1];
+    if (e.shiftKey && document.activeElement === first){ e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last){ e.preventDefault(); first.focus(); }
+  }
+});
+
+/* ------------------------------------------------------------ Router */
+const PAGES = ['pool','models','signins','traces'];
+function route(){
+  const h = location.hash.slice(1) || 'pool';
+  let page = h, modal = null, drawer = false;
+  if (h === 'signin-modal'){ page = 'pool'; modal = 'signin-scrim'; }
+  if (h === 'add-account'){ page = 'pool'; modal = 'add-scrim'; }
+  if (h === 'trace-detail'){ page = 'traces'; drawer = true; }
+  if (h === 'signin-browser'){ page = 'pool'; modal = 'signin-scrim'; }
+  if (!PAGES.includes(page)) page = 'pool';
+  PAGES.forEach(p => $('#page-' + p).classList.toggle('is-active', p === page));
+  $$('.nav a').forEach(a => a.toggleAttribute('aria-current', a.dataset.page === page) || a.dataset.page === page && a.setAttribute('aria-current','page'));
+  $$('.nav a').forEach(a => a.dataset.page === page ? a.setAttribute('aria-current','page') : a.removeAttribute('aria-current'));
+  if (!modal) { $$('.scrim.is-open').forEach(s => s.classList.remove('is-open')); clearInterval(timer); }
+  if (!drawer) closeDrawer();
+  if (modal) openModal(modal);
+  if (h === 'signin-browser'){ $('#fallback').classList.add('is-open'); $('#fallback-toggle').setAttribute('aria-expanded','true'); $('#fallback-toggle').textContent = 'Hide browser steps'; }
+  if (drawer) openDrawer(0);
+  document.title = `PoolPilot · ${{pool:'Pool', models:'Models', signins:'Sign-ins', traces:'Traces'}[page]}`;
+}
+window.addEventListener('hashchange', () => { route(); window.scrollTo(0,0); });
+/* Deep-linked dialogs appear settled, without an entrance animation. */
+if (/^#(signin-modal|signin-browser|add-account)$/.test(location.hash)){
+  document.documentElement.classList.add('instant');
+  const off = () => document.documentElement.classList.remove('instant');
+  ['pointerdown','keydown'].forEach(t => addEventListener(t, off, {once:true, capture:true}));
+}
+route();
+})();
+</script>
+</body>
+</html>

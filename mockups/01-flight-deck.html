@@ -1,0 +1,1035 @@
+<!doctype html>
+<html lang="en" class="boot">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>PoolPilot · Flight Deck</title>
+<style>
+:root{
+  --bg:#0b0d10; --p0:#08090c; --p1:#0f1216; --p2:#13171c; --p3:#191e25; --p4:#20262e;
+  --hl:#1d2229; --hl2:#29303a; --hl3:#3a434f;
+  --tx:#eaedf1; --tx2:#a4adba; --tx3:#727c8a; --tx4:#4a525e; --off:#1f252d;
+  --grn:#40d47e; --grn-d:rgba(64,212,126,.10); --grn-b:rgba(64,212,126,.38);
+  --amb:#f4aa3c; --amb-d:rgba(244,170,60,.10); --amb-b:rgba(244,170,60,.40);
+  --red:#ff5b55; --red-d:rgba(255,91,85,.11); --red-b:rgba(255,91,85,.45);
+  --cyn:#4fd2f2; --cyn-d:rgba(79,210,242,.10); --cyn-b:rgba(79,210,242,.45);
+  --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Helvetica,Arial,sans-serif;
+  --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;
+  --pad:24px; --r:6px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{background:var(--bg)}
+body{background:var(--bg);color:var(--tx);font:13px/1.4 var(--sans);-webkit-font-smoothing:antialiased;min-width:1000px}
+button,input,select{font:inherit;color:inherit}
+button{background:none;border:0;cursor:pointer}
+:focus-visible{outline:2px solid var(--cyn);outline-offset:2px;border-radius:3px}
+.num,.mono{font-family:var(--mono);font-variant-numeric:tabular-nums;letter-spacing:0}
+.ml{font:600 10px/1.2 var(--sans);letter-spacing:.09em;text-transform:uppercase;color:var(--tx3)}
+.t2{color:var(--tx2)}.t3{color:var(--tx3)}.t4{color:var(--tx4)}
+.cg{color:var(--grn)}.ca{color:var(--amb)}.cr{color:var(--red)}.cc{color:var(--cyn)}
+svg{display:block}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+
+/* lamps */
+.lamp{width:7px;height:7px;border-radius:50%;background:var(--off);flex:none;display:inline-block}
+.lamp.g{background:var(--grn);box-shadow:0 0 0 2px rgba(64,212,126,.12),0 0 7px rgba(64,212,126,.5)}
+.lamp.a{background:var(--amb);box-shadow:0 0 0 2px rgba(244,170,60,.13),0 0 7px rgba(244,170,60,.5)}
+.lamp.r{background:var(--red);box-shadow:0 0 0 2px rgba(255,91,85,.14),0 0 8px rgba(255,91,85,.55)}
+.lamp.c{background:var(--cyn);box-shadow:0 0 0 2px rgba(79,210,242,.12),0 0 7px rgba(79,210,242,.5)}
+.lamp.w{background:var(--tx2)}
+.lamp.h{background:transparent;box-shadow:inset 0 0 0 1.5px var(--tx3)}
+.lamp.r.pulse{animation:pulse 1.6s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+
+/* buttons */
+.btn{height:28px;padding:0 12px;border-radius:4px;border:1px solid var(--hl2);background:var(--p2);color:var(--tx);font:600 10.5px/1 var(--sans);letter-spacing:.08em;text-transform:uppercase;display:inline-flex;align-items:center;gap:7px;white-space:nowrap;transition:background .12s,border-color .12s,color .12s}
+.btn:hover{border-color:var(--hl3);background:var(--p3)}
+.btn svg{width:13px;height:13px;flex:none}
+.btn.pri{background:var(--cyn);border-color:var(--cyn);color:#03141a}
+.btn.pri:hover{background:#7adff6;border-color:#7adff6}
+.btn.out{background:transparent;border-color:var(--cyn-b);color:var(--cyn)}
+.btn.out:hover{background:var(--cyn-d)}
+.btn.lg{height:34px;padding:0 16px;font-size:11px}
+.ibtn{width:28px;height:28px;border:1px solid var(--hl2);border-radius:4px;display:inline-grid;place-items:center;color:var(--tx2);background:var(--p1);transition:color .12s,border-color .12s,background .12s}
+.ibtn:hover{color:var(--cyn);border-color:var(--cyn-b);background:var(--cyn-d)}
+.ibtn svg{width:14px;height:14px}
+.kbd{font:500 9px/1 var(--mono);color:var(--tx4);border:1px solid var(--hl2);border-radius:3px;padding:2px 3px 1px;min-width:13px;text-align:center;display:inline-block}
+
+/* annunciator strip */
+.ann{height:34px;background:var(--p0);border-bottom:1px solid var(--hl);display:flex;align-items:center;gap:18px;padding:0 var(--pad)}
+.brand{display:flex;align-items:center;gap:9px;font:700 11px/1 var(--sans);letter-spacing:.16em;color:var(--tx);text-transform:uppercase;white-space:nowrap}
+.brand svg{width:18px;height:18px}
+.ann .sep{width:1px;height:16px;background:var(--hl2)}
+.lights{display:flex;gap:6px}
+.anc{height:22px;padding:0 9px;display:inline-flex;align-items:center;gap:7px;border:1px solid var(--hl2);border-radius:3px;font:600 9.5px/1 var(--sans);letter-spacing:.11em;color:var(--tx2);background:var(--p1);white-space:nowrap}
+.anc .v{font:500 9.5px/1 var(--mono);color:var(--tx3);letter-spacing:.04em}
+.anc.warn{background:var(--red-d);border-color:var(--red-b);color:var(--red);cursor:pointer}
+.anc.warn .v{color:var(--red)}
+.anc.warn:hover{background:rgba(255,91,85,.18)}
+.ann .meta{margin-left:auto;display:flex;align-items:center;gap:16px;white-space:nowrap}
+.ann .meta .mono{font-size:10.5px;color:var(--tx3)}
+.ann .meta b{color:var(--tx2);font-weight:500}
+.clock{font:500 11.5px/1 var(--mono);color:var(--tx);letter-spacing:.04em;font-variant-numeric:tabular-nums}
+.clock span{color:var(--tx3)}
+
+/* nav */
+.nav{height:48px;border-bottom:1px solid var(--hl);display:flex;align-items:stretch;padding:0 var(--pad);background:var(--bg);position:sticky;top:0;z-index:20}
+.tabs{display:flex;gap:2px}
+.tab{position:relative;white-space:nowrap;display:flex;align-items:center;gap:9px;padding:0 14px;font:600 11px/1 var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--tx3);transition:color .12s}
+.tab:first-child{padding-left:0}
+.tab:hover{color:var(--tx2)}
+.tab .k{display:flex;gap:2px;opacity:.9}
+.tab .cnt{font:600 9.5px/1 var(--mono);color:var(--red);background:var(--red-d);border:1px solid var(--red-b);border-radius:3px;padding:2px 4px}
+.tab[aria-current=page]{color:var(--tx)}
+.tab[aria-current=page]::after{content:"";position:absolute;left:14px;right:14px;bottom:-1px;height:2px;background:var(--cyn)}
+.tab:first-child[aria-current=page]::after{left:0}
+.nav .right{margin-left:auto;display:flex;align-items:center;gap:10px}
+.ep{height:28px;display:flex;align-items:center;gap:8px;padding:0 4px 0 10px;border:1px solid var(--hl);border-radius:4px;background:var(--p1)}
+.ep .mono{font-size:11px;color:var(--tx2);white-space:nowrap}
+.ep .ibtn{width:22px;height:22px;border:0;background:transparent}
+.ep .ibtn svg{width:13px;height:13px}
+
+main{padding:20px var(--pad) 64px;max-width:1640px;margin:0 auto}
+.view{display:none}
+.view.on{display:block}
+.view.on.anim{animation:viewin .18s ease-out}
+@keyframes viewin{from{opacity:0;transform:translateY(3px)}}
+
+.panel{background:var(--p1);border:1px solid var(--hl);border-radius:var(--r)}
+.ph{height:38px;display:flex;align-items:center;gap:10px;padding:0 16px;border-bottom:1px solid var(--hl)}
+.ph > .r{margin-left:auto;display:flex;align-items:center;gap:10px}
+.ttl{font:650 11px/1 var(--sans);letter-spacing:.14em;text-transform:uppercase;color:var(--tx)}
+.sechead{display:flex;align-items:baseline;gap:14px;margin:28px 0 10px}
+.sechead > .r{margin-left:auto;display:flex;gap:16px;align-items:center}
+
+/* ROUTE band */
+.route{display:grid;grid-template-columns:auto minmax(48px,1fr) auto minmax(48px,1fr) auto;align-items:center;padding:12px 18px;gap:14px}
+.rt-k{font:600 9.5px/1 var(--sans);letter-spacing:.11em;color:var(--tx3);width:50px;display:inline-block}
+.rt-seats{display:grid;gap:7px}
+.rt-row{display:flex;align-items:center;gap:6px;white-space:nowrap}
+.rt-row .lamp{margin-right:1px}
+.rt-row .mono{font-size:10.5px;color:var(--tx3);margin-left:8px}
+.rt-link{position:relative;height:30px;display:flex;align-items:center;justify-content:center}
+.rt-link svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.rt-link .flow{stroke:var(--tx4);stroke-width:1;stroke-dasharray:2 5;animation:flow 1.4s linear infinite}
+@keyframes flow{to{stroke-dashoffset:-7}}
+.rt-link .ml{position:relative;background:var(--p1);padding:0 8px;font-size:9px;color:var(--tx4);white-space:nowrap}
+.rt-link .sh{display:none}
+.rt-hub{display:flex;align-items:center;gap:12px;padding:8px 14px;border:1px solid var(--hl2);border-radius:5px;background:var(--p2)}
+.rt-hub .nm{font:600 15px/1 var(--sans);letter-spacing:-.01em}
+.rt-hub .mono{font-size:10.5px;color:var(--tx3);margin-top:5px;white-space:nowrap}
+.rt-hub svg{width:26px;height:26px;color:var(--tx2)}
+.rt-clients{display:flex;gap:18px}
+.dev{display:flex;align-items:center;gap:9px;white-space:nowrap}
+.dev svg{width:20px;height:20px;color:var(--tx3);flex:none}
+.dev .n{font-size:12px;color:var(--tx);font-weight:500}
+.dev .a{font-size:10.5px;color:var(--tx3);margin-top:2px}
+
+/* Instruments */
+.deck{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 344px;gap:12px;margin-top:12px}
+.inst{display:flex;flex-direction:column}
+.inst .ph .prov{font:700 12px/1 var(--sans);letter-spacing:.16em}
+.gauges{display:grid;grid-template-columns:1fr 1fr;padding:14px 8px 4px;border-bottom:1px solid var(--hl)}
+.gg{display:flex;flex-direction:column;align-items:center;position:relative}
+.gg + .gg::before{content:"";position:absolute;left:0;top:10px;bottom:10px;width:1px;background:var(--hl)}
+.gg .wl{display:flex;align-items:center;gap:8px}
+.gg svg{width:218px;height:158px;margin-top:6px}
+.gg .ret{margin-top:2px;text-align:center;padding-bottom:12px}
+.gg .ret .v{font:500 13px/1.2 var(--mono);color:var(--tx);font-variant-numeric:tabular-nums;margin-top:5px;white-space:nowrap}
+.gg .ret .v span{color:var(--tx2)}
+.gg .ret .s{font-size:11px;color:var(--tx3);margin-top:3px}
+.gnum{font:500 46px/1 var(--mono);fill:var(--tx);font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.gpct{font:400 17px/1 var(--mono);fill:var(--tx3)}
+.glbl{font:600 8.5px/1 var(--sans);letter-spacing:.14em;fill:var(--tx3)}
+.gsc{font:500 8px/1 var(--mono);fill:var(--tx4)}
+.view.anim .gfill{animation:draw .9s cubic-bezier(.2,.7,.2,1) both}
+@keyframes draw{from{stroke-dashoffset:100}}
+
+.contrib{padding:12px 16px 14px;flex:1}
+.contrib > .ml{margin-bottom:10px;display:flex;gap:8px;color:var(--tx2)}
+.contrib > .ml span{color:var(--tx4)}
+.ctab{display:grid;grid-template-columns:104px 22px minmax(0,1fr) 34px minmax(0,1fr) 34px;column-gap:10px;align-items:center}
+.ctab > *{min-width:0}
+.ctab .hd{padding-bottom:7px}
+.ctab .rw{height:24px;display:flex;align-items:center}
+.ctab .nm{gap:7px;font-size:12px;color:var(--tx);white-space:nowrap;overflow:hidden}
+.ctab .w{font:500 11px/1 var(--mono);color:var(--tx2);justify-content:flex-end}
+.ctab .val{font:500 11px/1 var(--mono);color:var(--tx);justify-content:flex-end;font-variant-numeric:tabular-nums}
+.ctab .rsv .nm,.ctab .rsv.w{color:var(--tx3)}
+.tape{display:grid;grid-template-columns:repeat(25,minmax(0,1fr));gap:2px;width:100%}
+.tape i{height:13px;border-radius:1px;--c:var(--grn);background:linear-gradient(to top,var(--c) calc(var(--f,0)*100%),var(--off) 0)}
+.tape i.a{--c:var(--amb)}
+.tape i.n{--c:var(--tx3)}
+.tape i.x{background:repeating-linear-gradient(135deg,rgba(255,91,85,.55) 0 2px,transparent 2px 4px);box-shadow:inset 0 0 0 1px var(--red-b)}
+.tape i.s{background:transparent;box-shadow:inset 0 0 0 1px var(--hl3)}
+.ctab .sum{height:24px}
+.ctab .div.solid{background:var(--hl);margin:6px 0 2px}
+.ctab .sum.span2{grid-column:span 2;justify-content:flex-end;gap:8px;font:500 11px/1 var(--mono);color:var(--tx2);white-space:nowrap}
+.ctab .sum.span2 b{color:var(--tx);font-weight:600;font-size:12px}
+.ctab .div{grid-column:1/-1;height:1px;background:repeating-linear-gradient(90deg,var(--hl2) 0 3px,transparent 3px 6px);margin:6px 0 4px}
+.instfoot{display:flex;align-items:center;gap:14px;padding:10px 16px;border-top:1px solid var(--hl);min-height:42px;font-size:11.5px;color:var(--tx2)}
+.instfoot > .r{margin-left:auto;display:flex;gap:16px;align-items:center}
+.fam{display:flex;align-items:center;gap:8px;white-space:nowrap}
+.fam .bar{width:56px;height:5px;background:var(--off);border-radius:1px;overflow:hidden}
+.fam .bar i{display:block;height:100%;background:var(--grn)}
+.fam .mono{font-size:11.5px;color:var(--tx)}
+.chip{display:inline-flex;align-items:center;gap:5px;height:18px;padding:0 6px;border:1px solid var(--hl2);border-radius:3px;font:600 9px/1 var(--sans);letter-spacing:.1em;color:var(--tx2);text-transform:uppercase;white-space:nowrap}
+.chip svg{width:10px;height:10px}
+
+.side{display:flex;flex-direction:column;gap:12px}
+.mc .ph{gap:6px}
+.mlight{height:22px;padding:0 8px;display:inline-flex;align-items:center;gap:6px;border-radius:3px;font:700 9px/1 var(--sans);letter-spacing:.12em;border:1px solid var(--hl2);color:var(--tx4)}
+.mlight.r{background:var(--red-d);border-color:var(--red-b);color:var(--red)}
+.mlight.a{background:var(--amb-d);border-color:var(--amb-b);color:var(--amb)}
+.mlight .mono{font-size:10px}
+.mci{display:grid;grid-template-columns:7px 1fr;column-gap:12px;padding:13px 16px;border-bottom:1px solid var(--hl)}
+.mci:last-child{border-bottom:0}
+.mci .lamp{margin-top:5px}
+.mci .sev{font:700 9px/1 var(--sans);letter-spacing:.13em}
+.mci .t{font-size:13px;font-weight:600;margin-top:5px;color:var(--tx)}
+.mci .t span{font-weight:400;color:var(--tx2)}
+.mci .d{font-size:11.5px;color:var(--tx3);margin-top:3px;line-height:1.45}
+.mci .d .mono{color:var(--tx2);font-size:11px}
+.mci .act{margin-top:10px;display:flex;gap:8px;align-items:center}
+.mci.adv .t{font-weight:500;font-size:12px;color:var(--tx2)}
+.side > .panel:last-child{flex:1;display:flex;flex-direction:column}
+.tele{display:grid;grid-template-columns:1fr 1fr;flex:1}
+.tl{padding:13px 16px 14px;border-right:1px solid var(--hl);border-bottom:1px solid var(--hl)}
+.tl:nth-child(2n){border-right:0}
+.tl:nth-last-child(-n+2){border-bottom:0}
+.tl .big{font:500 26px/1 var(--mono);letter-spacing:-.02em;margin-top:9px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.tl .big small{font-size:12px;color:var(--tx3);letter-spacing:0;margin-left:5px}
+.tl .sub{font-size:11px;color:var(--tx3);margin-top:6px}
+
+/* roster */
+.roster{overflow:hidden}
+.grp{border-top:1px solid var(--hl)}
+.grp:first-child{border-top:0}
+.ghd{display:grid;align-items:center;height:34px;padding:0 16px;background:var(--p0);border-bottom:1px solid var(--hl)}
+.ghd .gp{display:flex;align-items:center;gap:10px}
+.ghd .gp b{font:700 11px/1 var(--sans);letter-spacing:.16em;color:var(--tx)}
+.rcols{grid-template-columns:minmax(150px,1.15fr) 112px minmax(140px,1fr) minmax(140px,1fr) minmax(120px,.7fr) minmax(170px,.95fr) 96px;column-gap:20px}
+.row{display:grid;align-items:center;min-height:58px;padding:9px 16px;border-bottom:1px solid var(--hl);transition:background .12s}
+.row:hover{background:rgba(255,255,255,.012)}
+.grp > .row:last-child{border-bottom:0}
+.row > *{min-width:0}
+.seat .n{display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;white-space:nowrap}
+.seat .p{font:500 10.5px/1 var(--mono);color:var(--tx3);margin-top:6px;letter-spacing:.02em;white-space:nowrap}
+.seat .p b{color:var(--tx2);font-weight:500}
+.st{display:inline-flex;align-items:center;gap:7px;font:700 9.5px/1 var(--sans);letter-spacing:.12em;white-space:nowrap}
+.st.g{color:var(--grn)}.st.a{color:var(--amb)}.st.r{color:var(--red)}.st.h{color:var(--tx2)}
+.st-sub{font:500 10.5px/1 var(--mono);color:var(--tx3);margin-top:6px;white-space:nowrap}
+.mtr{display:flex;align-items:center;gap:10px}
+.led{flex:1;display:grid;grid-template-columns:repeat(20,minmax(0,1fr));gap:2px;max-width:200px}
+.led i{height:10px;border-radius:1px;background:var(--off)}
+.led i.on{background:var(--grn)}
+.led.a i.on{background:var(--amb)}
+.led.n i.on{background:#5d6673}
+.mtr .pv{font:500 14px/1 var(--mono);width:40px;text-align:right;font-variant-numeric:tabular-nums}
+.mtr .pv small{font-size:10px;color:var(--tx3);margin-left:1px}
+.rst{font:500 10.5px/1 var(--mono);color:var(--tx3);margin-top:7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rst b{color:var(--tx2);font-weight:500}
+.auth{font-size:11.5px;color:var(--tx2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.auth .mono{font-size:10.5px;color:var(--tx3);margin-top:5px;display:block}
+.acts{display:flex;justify-content:flex-end;gap:6px}
+.excl{grid-column:span 3;display:flex;align-items:center;gap:14px;height:40px;padding:0 6px 0 14px;border:1px solid var(--red-b);background:var(--red-d);border-radius:4px}
+.excl .tx{font-size:12px;color:var(--tx2);flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.excl .tx b{color:var(--red);font-weight:600}
+.rdiv{display:flex;align-items:center;gap:12px;padding:0 16px;height:30px;border-bottom:1px solid var(--hl);background:repeating-linear-gradient(135deg,rgba(255,255,255,.012) 0 6px,transparent 6px 12px)}
+.rdiv .ln{flex:1;height:1px;background:repeating-linear-gradient(90deg,var(--hl3) 0 3px,transparent 3px 7px)}
+.rdiv .tx{font-size:11px;color:var(--tx3)}
+.row.rsv .seat .n{color:var(--tx2)}
+.fl{display:flex;flex-direction:column;gap:6px}
+.fl .mono{font-size:10.5px;color:var(--tx3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fcap{display:grid;grid-template-columns:44px 1fr 24px;align-items:center;gap:7px;font:500 10.5px/1 var(--mono);color:var(--tx2)}
+.fcap .ml{font-size:9px}
+.fcap .bar{height:4px;background:var(--off);border-radius:1px;overflow:hidden}
+.fcap .bar i{display:block;height:100%;background:var(--grn)}
+
+/* MODELS */
+.pagehead{display:flex;align-items:flex-end;gap:24px;margin-bottom:16px}
+.pagehead h1{font:600 20px/1.1 var(--sans);letter-spacing:-.01em}
+.pagehead p{font-size:12.5px;color:var(--tx2);margin-top:7px}
+.pagehead > .r{margin-left:auto;display:flex;align-items:center;gap:20px}
+.ro{display:flex;flex-direction:column;gap:6px;min-width:64px}
+.ro .num{font-size:20px;font-weight:500;line-height:1}
+.vsep{width:1px;align-self:stretch;background:var(--hl2)}
+.ovh{position:relative;border:1px solid var(--hl2);border-radius:var(--r);padding:22px 16px 16px;margin-top:22px;background:linear-gradient(var(--p1),var(--p1))}
+.ovh > .lg{position:absolute;top:-8px;left:14px;padding:0 8px;background:var(--bg);display:flex;align-items:center;gap:10px;font:700 11px/16px var(--sans);letter-spacing:.16em}
+.ovh > .lg .ml{font-size:9.5px}
+.ovh > .lgr{position:absolute;top:-8px;right:14px;padding:0 8px;background:var(--bg);font:500 10.5px/16px var(--mono);color:var(--tx3)}
+.mgrid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start}
+.mgrid .ovh{margin-top:8px}
+.mcol{display:flex;flex-direction:column;gap:16px}
+.swgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.cat .catrows{padding:6px 16px}
+.cat .catrows > div{display:flex;align-items:center;gap:12px;height:36px;border-bottom:1px solid var(--hl);font-size:12px;color:var(--tx2)}
+.cat .catrows > div:last-child{border-bottom:0}
+.cat .catrows .ml{width:96px;flex:none}
+.cat .catrows .mono{font-size:12px;color:var(--tx)}
+.tiers{display:flex;gap:6px;flex-wrap:wrap}
+.catnote{display:flex;gap:10px;padding:12px 16px 14px;border-top:1px solid var(--hl);font-size:11.5px;color:var(--tx3);line-height:1.5}
+.catnote svg{width:14px;height:14px;flex:none;margin-top:2px}
+.sw{border:1px solid var(--hl);border-radius:5px;background:var(--p2);padding:12px 14px 12px 12px;display:grid;grid-template-columns:30px minmax(0,1fr) auto;grid-template-areas:"lv nm tr" "lv by by";column-gap:14px;row-gap:9px;transition:border-color .15s,background .15s}
+.sw.off{background:var(--p1)}
+.sw .lever{grid-area:lv;display:flex;flex-direction:column;align-items:center;gap:7px;padding-top:1px}
+.sw .nmw{grid-area:nm;min-width:0}
+.sw .tierw{grid-area:tr}
+.sw .nm{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sw .id{font:500 10.5px/1 var(--mono);color:var(--tx3);margin-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sw.off .nm{color:var(--tx2)}
+.sw .by{grid-area:by;font-size:11px;color:var(--tx2);display:flex;flex-wrap:wrap;gap:3px 12px;align-items:center;padding-top:8px;border-top:1px solid var(--hl)}
+.sw .by span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.sw .by .lamp{width:5px;height:5px;box-shadow:none}
+.sw .by .ml{font-size:9px;color:var(--tx4);margin-right:2px}
+.sw .stx{display:flex;align-items:center;gap:4px;font:700 8.5px/1 var(--sans);letter-spacing:.1em;color:var(--tx4)}
+.sw.on .stx{color:var(--grn)}
+.sw .stx .lamp{width:5px;height:5px}
+.tgl{width:20px;height:34px;border-radius:4px;border:1px solid var(--hl3);background:var(--p0);position:relative;flex:none;transition:background .15s,border-color .15s}
+.tgl::after{content:"";position:absolute;left:2px;bottom:2px;width:14px;height:14px;border-radius:2px;background:var(--tx3);box-shadow:inset 0 -2px 0 rgba(0,0,0,.25);transition:transform .16s cubic-bezier(.3,.7,.3,1),background .15s}
+.tgl[aria-checked=true]{background:rgba(64,212,126,.14);border-color:var(--grn-b)}
+.tgl[aria-checked=true]::after{transform:translateY(-14px);background:var(--tx)}
+.tier{display:inline-flex;align-items:center;gap:6px;font:600 9px/1 var(--sans);letter-spacing:.1em;color:var(--tx2);height:18px;padding:0 6px;border:1px solid var(--hl2);border-radius:3px;white-space:nowrap}
+.tier .bars{display:flex;gap:1.5px;align-items:flex-end}
+.tier .bars i{width:2px;background:var(--tx4);border-radius:.5px}
+.tier .bars i:nth-child(1){height:4px}.tier .bars i:nth-child(2){height:6px}.tier .bars i:nth-child(3){height:8px}
+.tier .bars i.on{background:var(--tx)}
+.tier.ultra{color:var(--tx);border-color:var(--hl3)}
+.mfoot{display:flex;align-items:center;gap:10px;margin-top:18px;padding:12px 16px;border:1px solid var(--hl);border-radius:var(--r);font-size:12px;color:var(--tx2)}
+.mfoot svg{width:15px;height:15px;color:var(--tx3);flex:none}
+.mfoot .mono{font-size:11px;color:var(--tx3);margin-left:auto;white-space:nowrap}
+.blank{border:1px dashed var(--hl);border-radius:5px;min-height:128px}
+
+/* SIGN-INS */
+.si-grid{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:12px;align-items:start}
+.chips{display:flex;flex-wrap:wrap;gap:6px;padding:12px 16px;border-bottom:1px solid var(--hl)}
+.fchip{height:26px;padding:0 10px;border:1px solid var(--hl2);border-radius:4px;display:inline-flex;align-items:center;gap:7px;font-size:11.5px;color:var(--tx2);background:var(--p1);transition:all .12s}
+.fchip .mono{font-size:10px;color:var(--tx3)}
+.fchip:hover{border-color:var(--hl3);color:var(--tx)}
+.fchip[aria-pressed=true]{border-color:var(--cyn-b);background:var(--cyn-d);color:var(--cyn)}
+.fchip[aria-pressed=true] .mono{color:var(--cyn)}
+.fchip:disabled{opacity:.45;cursor:default}
+.fdr{font-family:var(--mono);font-size:12px}
+.fdr .day{display:flex;align-items:center;gap:12px;padding:14px 16px 6px;font:600 9.5px/1 var(--sans);letter-spacing:.14em;color:var(--tx3)}
+.fdr .day::after{content:"";flex:1;height:1px;background:var(--hl)}
+.ev{display:grid;grid-template-columns:52px 10px 128px minmax(0,1fr) 86px;align-items:center;column-gap:14px;padding:0 16px;height:36px;border-left:2px solid transparent}
+.ev:hover{background:rgba(255,255,255,.015)}
+.ev.hot{background:var(--red-d);border-left-color:var(--red)}
+.ev .tm{color:var(--tx2);font-variant-numeric:tabular-nums}
+.ev .ac{color:var(--tx);font-family:var(--sans);font-size:12.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ev .tx{font-family:var(--sans);font-size:12.5px;color:var(--tx2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ev .tx b{font-weight:600;color:var(--tx)}
+.ev.hot .tx b{color:var(--red)}
+.ev .src{justify-self:end}
+.fdr .end{padding:14px 16px 16px;font:500 10.5px/1 var(--mono);color:var(--tx4);display:flex;gap:10px;align-items:center}
+.fdr .end::before{content:"";width:10px;height:1px;background:var(--hl3)}
+.sa{display:grid;grid-template-columns:7px 1fr auto;column-gap:11px;align-items:center;padding:11px 16px;border-bottom:1px solid var(--hl)}
+.sa:last-child{border-bottom:0}
+.sa .n{font-size:12.5px;font-weight:600}
+.sa .m{font:500 10.5px/1 var(--mono);color:var(--tx3);margin-top:5px;white-space:nowrap}
+.pips{display:flex;gap:2px;justify-content:flex-end}
+.pips i{width:4px;height:10px;background:var(--off);border-radius:1px}
+.pips i.on{background:var(--tx2)}
+.sa .rc{display:flex;align-items:center;gap:9px}
+.sa .rc .mono{font-size:11px;color:var(--tx2);width:8px;text-align:right}
+.sa .ghd{grid-column:1/-1}
+.sa .act{grid-column:2/-1;margin-top:10px}
+
+/* TRACES */
+.fbar{display:flex;align-items:center;gap:18px;padding:10px 16px;border-bottom:1px solid var(--hl);flex-wrap:wrap}
+.seg{display:inline-flex;border:1px solid var(--hl2);border-radius:4px;overflow:hidden;height:26px}
+.seg button{padding:0 10px;font:600 9.5px/1 var(--sans);letter-spacing:.1em;color:var(--tx3);border-right:1px solid var(--hl2)}
+.seg button:last-child{border-right:0}
+.seg button:hover{color:var(--tx)}
+.seg button[aria-pressed=true]{background:var(--cyn-d);color:var(--cyn)}
+.fgrp{display:flex;align-items:center;gap:9px}
+.sel{height:26px;border:1px solid var(--hl2);border-radius:4px;background:var(--p1);padding:0 26px 0 9px;font:500 11px/1 var(--mono);color:var(--tx);-webkit-appearance:none;appearance:none;background-image:linear-gradient(45deg,transparent 50%,var(--tx3) 50%),linear-gradient(135deg,var(--tx3) 50%,transparent 50%);background-position:calc(100% - 13px) 11px,calc(100% - 9px) 11px;background-size:4px 4px;background-repeat:no-repeat}
+.live{display:inline-flex;height:22px;padding:0 9px;border:1px solid var(--grn-b);border-radius:3px;background:var(--grn-d);align-items:center;gap:8px;font:500 10.5px/1 var(--mono);color:var(--tx3);white-space:nowrap}
+.tcols{grid-template-columns:96px minmax(220px,1.6fr) minmax(110px,.8fr) 72px minmax(190px,1.2fr) 104px 16px;column-gap:18px}
+.thead{display:grid;padding:0 16px;height:32px;align-items:center;border-bottom:1px solid var(--hl);background:var(--p0)}
+.tr{display:grid;width:100%;text-align:left;padding:0 16px;height:38px;align-items:center;border-bottom:1px solid var(--hl);font:500 12px/1 var(--mono);color:var(--tx);font-variant-numeric:tabular-nums;transition:background .1s;border-left:2px solid transparent;padding-left:14px}
+.tr:hover{background:rgba(255,255,255,.02)}
+.tr[aria-expanded=true]{background:var(--cyn-d);border-left-color:var(--cyn)}
+.tr > *{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tr .tm{color:var(--tx2)}
+.tr .mp b{font-weight:500;color:var(--tx)}
+.tr .mp span{color:var(--tx3)}
+.tr .acc{font-family:var(--sans);font-size:12.5px;color:var(--tx2)}
+.code{display:inline-flex;align-items:center;gap:7px}
+.tierx{font-size:11px;letter-spacing:.04em;color:var(--tx2)}
+.tierx .arr{color:var(--tx4);margin:0 6px}
+.tierx .dn{color:var(--amb)}
+.tierx .na{color:var(--tx4)}
+.trn{font-family:var(--sans);font:600 9.5px/1 var(--sans);letter-spacing:.1em;color:var(--tx3)}
+.tr .chev{color:var(--tx4);overflow:visible}
+.tr .chev svg{width:12px;height:12px}
+.tfoot{display:flex;padding:11px 16px;font:500 10.5px/1 var(--mono);color:var(--tx4);gap:14px}
+.tsum{display:flex;gap:26px;align-items:center}
+.tsum .ro{min-width:84px}
+
+/* slide-over */
+.scrim{position:fixed;inset:0;background:rgba(4,5,7,.62);-webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px);opacity:0;pointer-events:none;transition:opacity .2s;z-index:40}
+.scrim.on{opacity:1;pointer-events:auto}
+.so{position:fixed;top:0;right:0;bottom:0;width:min(600px,62vw);background:var(--p1);border-left:1px solid var(--hl2);z-index:41;transform:translateX(100%);transition:transform .24s cubic-bezier(.2,.8,.2,1);display:flex;flex-direction:column;box-shadow:-24px 0 60px rgba(0,0,0,.45)}
+.so.on{transform:none}
+.so .hd{padding:16px 20px 14px;border-bottom:1px solid var(--hl)}
+.so .hd .top{display:flex;align-items:center;gap:10px}
+.so .hd h2{font:500 17px/1.2 var(--mono);margin-top:10px;letter-spacing:-.01em}
+.so .hd h2 span{color:var(--tx3)}
+.so .body{overflow:auto;padding:4px 20px 24px;flex:1}
+.kv{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:1px solid var(--hl);border-radius:5px;margin-top:16px}
+.kv > div{padding:10px 12px;border-right:1px solid var(--hl);border-bottom:1px solid var(--hl)}
+.kv > div:nth-child(3n){border-right:0}
+.kv > div:nth-last-child(-n+3){border-bottom:0}
+.kv .v{font:500 12px/1.2 var(--mono);margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.blk{margin-top:18px}
+.blk .bh{display:flex;align-items:center;gap:10px;margin-bottom:7px}
+.blk .bh .mono{font-size:10.5px;color:var(--tx3);margin-left:auto}
+pre{font:500 11.5px/1.6 var(--mono);background:var(--p0);border:1px solid var(--hl);border-radius:5px;padding:12px 14px;color:var(--tx2);overflow:auto;white-space:pre-wrap;word-break:break-word}
+pre .k{color:var(--tx3)}pre .s{color:var(--tx)}pre .e{color:var(--tx)}pre .c{color:var(--tx4)}
+
+/* modal */
+.mwrap{position:fixed;inset:0;display:grid;place-items:center;z-index:50;pointer-events:none}
+.modal{width:560px;max-width:calc(100vw - 48px);background:var(--p1);border:1px solid var(--hl2);border-radius:8px;box-shadow:0 30px 80px rgba(0,0,0,.6),0 0 0 1px rgba(0,0,0,.4);opacity:0;transform:translateY(8px) scale(.985);transition:opacity .18s,transform .22s cubic-bezier(.2,.8,.2,1);pointer-events:none}
+.modal:focus{outline:none}
+.modal.on{opacity:1;transform:none;pointer-events:auto}
+.modal .mh{padding:18px 22px 16px;border-bottom:1px solid var(--hl);display:flex;gap:14px;align-items:flex-start}
+.modal .mh h2{font:600 17px/1.2 var(--sans);margin-top:8px;letter-spacing:-.01em}
+.modal .mh p{font-size:12px;color:var(--tx3);margin-top:5px}
+.modal .mh p .mono{font-size:11px;color:var(--tx2)}
+.modal .mh .x{margin-left:auto}
+.proc{padding:8px 22px 6px}
+.step{display:grid;grid-template-columns:26px 1fr;column-gap:12px;padding:12px 0;position:relative}
+.step + .step{border-top:1px solid var(--hl)}
+.step .no{width:22px;height:22px;border-radius:4px;border:1px solid var(--hl2);display:grid;place-items:center;font:600 11px/1 var(--mono);color:var(--tx3)}
+.step.done .no{border-color:var(--grn-b);color:var(--grn);background:var(--grn-d)}
+.step.cur .no{border-color:var(--cyn);color:#03141a;background:var(--cyn)}
+.step .no svg{width:12px;height:12px}
+.cl{display:flex;align-items:center;gap:8px;height:22px}
+.cl .lbl{font:650 11px/1 var(--sans);letter-spacing:.12em;white-space:nowrap}
+.step.pend .lbl{color:var(--tx3)}
+.cl .dots{flex:1;height:1px;margin-top:5px;background:repeating-linear-gradient(90deg,var(--hl3) 0 1.5px,transparent 1.5px 5px)}
+.cl .res{font:700 9.5px/1 var(--sans);letter-spacing:.13em;white-space:nowrap;display:flex;align-items:center;gap:7px}
+.cl .res .mono{font-weight:500;color:var(--tx3);letter-spacing:.02em;font-size:10.5px}
+.step .exp{grid-column:2;font-size:12.5px;color:var(--tx2);margin-top:6px;line-height:1.5}
+.step .ctl{grid-column:2;margin-top:12px;display:flex;gap:8px;flex-wrap:wrap}
+.cur .res{color:var(--cyn)}
+.blink{animation:blink 1.1s steps(2,start) infinite}
+@keyframes blink{to{visibility:hidden}}
+.fallback{grid-column:2;margin-top:12px;border:1px solid var(--hl);border-radius:5px;background:var(--p0);padding:12px;display:none;gap:10px}
+.fallback.on{display:grid}
+.fallback .fr{display:grid;grid-template-columns:16px 1fr;gap:10px;align-items:start}
+.fallback .fr > .mono{font-size:10.5px;color:var(--tx3);padding-top:7px}
+.fallback .hint{font-size:11px;color:var(--tx3);margin-top:6px;line-height:1.45}
+.inp{width:100%;height:30px;background:var(--p1);border:1px solid var(--hl2);border-radius:4px;padding:0 10px;font:500 11.5px/1 var(--mono);color:var(--tx)}
+.inp::placeholder{color:var(--tx4)}
+.inp:focus{outline:none;border-color:var(--cyn);box-shadow:0 0 0 3px var(--cyn-d)}
+.modal .mf{padding:14px 22px 16px;border-top:1px solid var(--hl);display:flex;align-items:center;gap:16px;background:var(--p0);border-radius:0 0 8px 8px}
+.win{flex:1}
+.win .top{display:flex;align-items:baseline;gap:8px}
+.win .cd{font:500 15px/1 var(--mono);margin-left:auto;font-variant-numeric:tabular-nums}
+.win .cd span{color:var(--tx3);font-size:11px;margin-left:4px}
+.drain{height:4px;background:var(--off);border-radius:1px;margin-top:8px;overflow:hidden}
+.drain i{display:block;height:100%;background:var(--cyn);transform-origin:left;transition:transform 1s linear}
+.drain.low i{background:var(--amb)}
+.field{display:grid;gap:7px;margin-top:14px}
+.seg.big{height:34px}
+.seg.big button{padding:0 18px;font-size:10.5px}
+
+.tag{position:fixed;left:14px;bottom:12px;z-index:60;font:600 9px/1 var(--sans);letter-spacing:.14em;color:var(--tx3);background:var(--p0);border:1px solid var(--hl2);border-radius:3px;padding:6px 8px;text-transform:uppercase}
+.tag b{color:var(--cyn);font-weight:700}
+
+@media (max-width:1279px){
+  :root{--pad:20px}
+  .deck{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  .side{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  .ann .meta .upd{display:none}
+  .rcols{grid-template-columns:minmax(126px,1.1fr) 94px minmax(112px,1fr) minmax(112px,1fr) minmax(112px,.7fr) 140px 62px;column-gap:14px}
+  .fcap{grid-template-columns:40px 1fr 20px}
+  .acts .ibtn.hist{display:none}
+  .mgrid{grid-template-columns:minmax(0,1fr)}
+  .mcol{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:start}
+  .si-grid{grid-template-columns:minmax(0,1fr) 290px}
+  .rt-clients{gap:14px}
+  .dev .a{display:none}
+  .tcols{grid-template-columns:76px minmax(190px,1.6fr) minmax(90px,.8fr) 62px minmax(170px,1.2fr) 86px 12px;column-gap:12px}
+  .ctab{grid-template-columns:94px 20px minmax(0,1fr) 32px minmax(0,1fr) 32px;column-gap:8px}
+  .ep .mono{max-width:236px;overflow:hidden;text-overflow:ellipsis}
+  .ep > .ml{display:none}
+  .tab{padding:0 12px}
+  .rt-link .lg{display:none}
+  .rt-link .sh{display:inline}
+  .mcol{grid-template-columns:minmax(0,1fr)!important}
+}
+.boot *,.boot *::before,.boot *::after{transition:none!important}
+.so:focus{outline:none}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation:none!important;transition:none!important}
+}
+</style>
+</head>
+<body>
+
+<header class="ann" role="banner">
+  <div class="brand"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="14" cy="10" r="3.2" stroke="currentColor" stroke-width="1.4"/><path d="M2 4.5 10.8 10M2 10h8.8M2 15.5 10.8 10" stroke="#4fd2f2" stroke-width="1.4" stroke-linecap="round"/><path d="M17.2 10H19" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>PoolPilot</div>
+  <span class="sep"></span>
+  <div class="lights" role="status" aria-label="System status">
+    <span class="anc"><span class="lamp g"></span>HUB <span class="v">ONLINE</span></span>
+    <span class="anc"><span class="lamp g"></span>PROXY <span class="v">OK</span></span>
+    <span class="anc"><span class="lamp g"></span>TRACES <span class="v">OK</span></span>
+    <button class="anc warn" data-open-signin><span class="lamp r pulse"></span>SIGN-IN <span class="v">1</span></button>
+  </div>
+  <div class="meta">
+    <span class="mono upd">INV <b>14:31</b> · CAT <b>14:30</b> · TRC <b>14:32</b></span>
+    <span class="sep"></span>
+    <span class="clock" id="clock">WED 04 NOV <span>·</span> 14:32:00</span>
+  </div>
+</header>
+
+<nav class="nav" aria-label="Sections">
+  <div class="tabs">
+    <button class="tab" data-view="pool" aria-current="page">Pool <span class="k"><span class="kbd">G</span><span class="kbd">P</span></span></button>
+    <button class="tab" data-view="models">Models <span class="k"><span class="kbd">G</span><span class="kbd">M</span></span></button>
+    <button class="tab" data-view="signins">Sign-ins <span class="cnt">1</span> <span class="k"><span class="kbd">G</span><span class="kbd">S</span></span></button>
+    <button class="tab" data-view="traces">Traces <span class="k"><span class="kbd">G</span><span class="kbd">T</span></span></button>
+  </div>
+  <div class="right">
+    <div class="ep" title="Inference endpoint for every device"><span class="ml" style="font-size:9px">Endpoint</span><span class="mono">https://openclaws-mac-mini.tailc90c8f.ts.net:8317</span><button class="ibtn" aria-label="Copy endpoint" id="copyEp"></button></div>
+    <button class="btn out" data-open-add><span data-ic="plus"></span>Add account</button>
+  </div>
+</nav>
+
+<main>
+  <!-- POOL -->
+  <section class="view" id="v-pool" aria-label="Pool">
+    <div class="panel route" aria-label="Routing overview">
+      <div class="rt-seats">
+        <div class="rt-row"><span class="rt-k">CODEX</span><span class="lamp g" title="Duke Pro · Ready"></span><span class="lamp a" title="Pro Lite · At limit"></span><span class="lamp g" title="Team Seat · Ready"></span><span class="lamp h" title="Plus Personal · Reserve"></span><span class="mono">3 + 1 RSV</span></div>
+        <div class="rt-row"><span class="rt-k">CLAUDE</span><span class="lamp g" title="Claude Max · Ready"></span><span class="lamp r" title="Claude Pro · Sign-in required"></span><span class="lamp h" title="Claude Spare · Reserve"></span><span class="mono" style="margin-left:15px">2 + 1 RSV</span></div>
+      </div>
+      <div class="rt-link"><svg preserveAspectRatio="none" viewBox="0 0 100 30" aria-hidden="true"><line class="flow" x1="0" y1="15" x2="100" y2="15" vector-effect="non-scaling-stroke"/></svg><span class="ml lg">7 accounts · routed by quota</span><span class="ml sh">quota</span></div>
+      <div class="rt-hub">
+        <svg viewBox="0 0 26 26" fill="none" aria-hidden="true"><rect x="2.5" y="7.5" width="21" height="11" rx="2.5" stroke="currentColor" stroke-width="1.3"/><circle cx="19" cy="13" r="1" fill="#40d47e"/><path d="M6 21.5h14" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" opacity=".5"/></svg>
+        <div><div style="display:flex;align-items:center;gap:8px"><span class="nm">Mini</span><span class="chip" style="color:var(--grn);border-color:var(--grn-b)"><span class="lamp g" style="width:5px;height:5px;box-shadow:none"></span>Hub online</span></div><div class="mono">openclaws-mac-mini · :8317</div></div>
+      </div>
+      <div class="rt-link"><svg preserveAspectRatio="none" viewBox="0 0 100 30" aria-hidden="true"><line class="flow" x1="0" y1="15" x2="100" y2="15" vector-effect="non-scaling-stroke"/></svg><span class="ml lg">tailnet · 3 devices</span><span class="ml sh">tailnet</span></div>
+      <div class="rt-clients">
+        <div class="dev"><span data-ic="laptop"></span><div><div class="n">MacBook Pro</div><div class="a">Codex desktop · Claude Code</div></div></div>
+        <div class="dev"><span data-ic="studio"></span><div><div class="n">Mac Studio</div><div class="a">Codex CLI · Claude Code</div></div></div>
+        <div class="dev"><span data-ic="mini"></span><div><div class="n">Mini</div><div class="a">Codex CLI</div></div></div>
+      </div>
+    </div>
+
+    <div class="deck">
+      <div class="panel inst" id="inst-codex"></div>
+      <div class="panel inst" id="inst-claude"></div>
+      <div class="side">
+        <div class="panel mc">
+          <div class="ph"><span class="ttl">Needs attention</span><div class="r"><span class="mlight r">WARN <span class="mono">1</span></span><span class="mlight a">CAUT <span class="mono">1</span></span></div></div>
+          <div class="mci">
+            <span class="lamp r pulse"></span>
+            <div>
+              <div class="sev cr">WARNING · SIGN-IN REQUIRED</div>
+              <div class="t">Claude Pro <span>· Claude · Pro</span></div>
+              <div class="d">Signed out since <span class="mono">11:07</span> (<span class="mono">3 h 25 min</span>). Not counted in the Claude pool until reauthenticated.</div>
+              <div class="act"><button class="btn pri" data-open-signin><span data-ic="key"></span>Reauthenticate</button><button class="btn" data-goto="signins">History</button></div>
+            </div>
+          </div>
+          <div class="mci">
+            <span class="lamp a"></span>
+            <div>
+              <div class="sev ca">CAUTION · AT LIMIT</div>
+              <div class="t">Pro Lite <span>· Codex · Session 0%</span></div>
+              <div class="d">Returns <span class="mono">in 1 h 16 min · 15:48</span>. Requests route to Duke Pro and Team Seat. No action needed.</div>
+            </div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="ph"><span class="ttl">Telemetry</span><span class="ml">24 h</span><div class="r"><span class="mono t3" style="font-size:10.5px">ClickHouse · import 14:32</span></div></div>
+          <div class="tele">
+            <div class="tl"><div class="ml">Requests</div><div class="big">4,812</div><div class="sub">≈ 200 / hour</div></div>
+            <div class="tl"><div class="ml">Errors</div><div class="big">37<small>0.8%</small></div><div class="sub">of 4,812 requests</div></div>
+            <div class="tl"><div class="ml">Ultrafast</div><div class="big">612<small>12.7%</small></div><div class="sub">via Duke Pro</div></div>
+            <div class="tl"><div class="ml">Captured</div><div class="big">1.9<small>GB</small></div><div class="sub">request + response</div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sechead">
+      <span class="ttl">Seat roster</span><span class="mono t3" style="font-size:11px">7 accounts · 5 regular · 2 reserve</span>
+      <div class="r">
+        <span class="st g"><span class="lamp g"></span>READY</span><span class="st a"><span class="lamp a"></span>AT LIMIT</span><span class="st r"><span class="lamp r"></span>SIGN-IN</span><span class="st h"><span class="lamp h"></span>RESERVE</span>
+      </div>
+    </div>
+    <div class="panel roster" id="roster"></div>
+  </section>
+
+  <!-- MODELS -->
+  <section class="view" id="v-models" aria-label="Models">
+    <div class="pagehead">
+      <div><h1>Model catalog</h1><p>One shared catalog. Every device on the tailnet sees exactly the models switched on here.</p></div>
+      <div class="r">
+        <div class="ro"><span class="ml">Models</span><span class="num">16</span></div>
+        <div class="ro"><span class="ml">On</span><span class="num cg" id="mOn">9</span></div>
+        <div class="ro"><span class="ml">Off</span><span class="num t2" id="mOff">7</span></div>
+      </div>
+    </div>
+    <div class="mgrid">
+      <div class="ovh"><div class="lg">CODEX <span class="ml" id="cxCount"></span></div><div class="lgr">capability order · lamps = serving seats</div><div class="swgrid" id="sw-codex"></div></div>
+      <div class="mcol">
+        <div class="ovh"><div class="lg">CLAUDE <span class="ml" id="clCount"></span></div><div class="lgr">capability order</div><div class="swgrid" id="sw-claude"></div></div>
+        <div class="panel cat">
+          <div class="ph"><span class="ttl">Catalog</span><div class="r"><button class="btn" id="refreshCat"><span data-ic="refresh"></span>Refresh catalog</button></div></div>
+          <div class="catrows">
+            <div><span class="ml">Last refresh</span><span class="mono">14:30 <span class="t3">· 2 min ago</span></span></div>
+            <div><span class="ml">Applies to</span><span>MacBook Pro · Mac Studio · Mini</span></div>
+            <div><span class="ml">Speed tiers</span><span class="tiers"><span class="tier"><span class="bars"><i class="on"></i><i></i><i></i></span>STANDARD</span><span class="tier"><span class="bars"><i class="on"></i><i class="on"></i><i></i></span>FAST</span><span class="tier ultra"><span class="bars"><i class="on"></i><i class="on"></i><i class="on"></i></span>ULTRAFAST</span></span></div>
+          </div>
+          <div class="catnote"><span data-ic="info"></span><span>Clients with a cached model picker (Codex desktop, Claude Code) need a restart to pick up changes. Off models are hidden from every device.</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SIGN-INS -->
+  <section class="view" id="v-signins" aria-label="Sign-ins">
+    <div class="pagehead">
+      <div><h1>Sign-in recorder</h1><p>Every sign-in, reauthentication, token refresh and expiry across the pool.</p></div>
+      <div class="r">
+        <div class="ro"><span class="ml">Reauths · 30 d</span><span class="num">7</span></div>
+        <div class="ro"><span class="ml">Need sign-in now</span><span class="num cr">1</span></div>
+        <span class="vsep"></span>
+        <div class="ro"><span class="ml">Tracking since</span><span class="num" style="font-size:14px;margin-top:4px">Sep 30 2026</span></div>
+      </div>
+    </div>
+    <div class="si-grid">
+      <div class="panel">
+        <div class="ph"><span class="ttl">Event log</span><span class="mono t3" style="font-size:10.5px" id="evCount">10 events</span><div class="r"><span class="ml">Newest first</span></div></div>
+        <div class="chips" id="evChips" role="group" aria-label="Filter by account"></div>
+        <div class="fdr" id="fdr"></div>
+      </div>
+      <div class="panel">
+        <div class="ph"><span class="ttl">Seat auth</span><div class="r"><span class="ml">Reauths 30 d</span></div></div>
+        <div id="seatAuth"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TRACES -->
+  <section class="view" id="v-traces" aria-label="Traces">
+    <div class="pagehead">
+      <div><h1 style="display:flex;align-items:center;gap:14px">Traces <span class="live"><span class="lamp g pulse"></span>LIVE · last import 14:32</span></h1><p>Every request through the hub, with the captured payload. Select a row to inspect it.</p></div>
+      <div class="r tsum">
+        <div class="ro"><span class="ml">Requests · 24 h</span><span class="num">4,812</span></div>
+        <div class="ro"><span class="ml">Errors</span><span class="num">37 <span class="t3" style="font-size:12px">0.8%</span></span></div>
+        <div class="ro"><span class="ml">Ultrafast</span><span class="num">612</span></div>
+        <div class="ro"><span class="ml">Captured</span><span class="num">1.9 <span class="t3" style="font-size:12px">GB</span></span></div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="fbar">
+        <div class="fgrp"><span class="ml">Provider</span><div class="seg" data-f="prov"><button aria-pressed="true" data-v="">ALL</button><button data-v="codex">CODEX</button><button data-v="claude">CLAUDE</button></div></div>
+        <div class="fgrp"><span class="ml">Tier</span><div class="seg" data-f="tier"><button aria-pressed="true" data-v="">ALL</button><button data-v="ultrafast">ULTRAFAST</button><button data-v="priority">PRIORITY</button><button data-v="default">DEFAULT</button><button data-v="auto">AUTO</button></div></div>
+        <div class="fgrp"><label class="ml" for="fModel">Model</label><select class="sel" id="fModel"><option value="">all models</option></select></div>
+      </div>
+      <div class="thead tcols"><span class="ml">Time</span><span class="ml">Model · path</span><span class="ml">Account</span><span class="ml">Status</span><span class="ml">Tier · requested → upstream</span><span class="ml">Transport</span><span></span></div>
+      <div id="trows"></div>
+      <div class="tfoot"><span id="tcount">10 of 4,812 · 14:27 – 14:32</span><span style="margin-left:auto">↑ ↓ to move · ↵ to open · esc to close</span></div>
+    </div>
+  </section>
+</main>
+
+<div class="scrim" id="scrim"></div>
+<aside class="so" id="so" tabindex="-1" aria-label="Trace detail" aria-hidden="true"></aside>
+
+<!-- SIGN-IN MODAL -->
+<div class="mwrap">
+<div class="modal" id="mSignin" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="siT">
+  <div class="mh">
+    <div>
+      <div class="ml cc">Reauthenticate · procedure</div>
+      <h2 id="siT">Sign in to Claude Pro</h2>
+      <p>Claude · Pro · weight <span class="mono">1</span> · signed out since <span class="mono">11:07</span></p>
+    </div>
+    <button class="ibtn x" aria-label="Close" data-close><span data-ic="x"></span></button>
+  </div>
+  <div class="proc">
+    <div class="step done">
+      <span class="no"><span data-ic="check"></span></span>
+      <div class="cl"><span class="lbl">OPEN SIGN-IN</span><span class="dots"></span><span class="res cg"><span class="mono">14:31:12</span>DONE</span></div>
+    </div>
+    <div class="step cur">
+      <span class="no">2</span>
+      <div class="cl"><span class="lbl">SIGN IN WITH CLAUDE</span><span class="dots"></span><span class="res"><span class="lamp c"></span>AWAITING<span class="blink">_</span></span></div>
+      <div class="exp">PoolPilot on the Mini opens Claude’s sign-in page. Sign in as the Claude Pro account; the hub picks up the result automatically.</div>
+      <div class="ctl"><button class="btn pri lg" id="contHelper">Continue in PoolPilot <span data-ic="ext"></span></button><button class="btn lg" id="useBrowser" aria-expanded="false" aria-controls="fallback">Use browser without helper</button></div>
+      <div class="fallback" id="fallback">
+        <div class="fr"><span class="mono">a</span><div><button class="btn out"><span data-ic="ext"></span>Open provider sign-in link</button><div class="hint">Opens claude.ai in this browser. Sign in, then copy the address of the final page.</div></div></div>
+        <div class="fr"><span class="mono">b</span><div><label class="ml" for="cbUrl" style="display:block;margin-bottom:6px">Final callback URL</label><input class="inp" id="cbUrl" placeholder="http://localhost:54545/callback?code=…&amp;state=…"><div class="hint">Your browser may say it cannot connect to localhost. That is expected; paste the address anyway.</div></div></div>
+        <div class="fr"><span></span><div><button class="btn">Complete sign-in</button></div></div>
+      </div>
+    </div>
+    <div class="step pend">
+      <span class="no">3</span>
+      <div class="cl"><span class="lbl">READY ON HUB</span><span class="dots"></span><span class="res t3">PENDING</span></div>
+    </div>
+  </div>
+  <div class="mf">
+    <div class="win">
+      <div class="top"><span class="ml">Sign-in window</span><span class="cd" id="cd">4:12<span>of 5:00</span></span></div>
+      <div class="drain" id="drain"><i id="drainI"></i></div>
+    </div>
+    <button class="btn" data-close>Cancel</button>
+  </div>
+</div>
+</div>
+
+<!-- ADD ACCOUNT MODAL -->
+<div class="mwrap">
+<div class="modal" id="mAdd" role="dialog" aria-modal="true" aria-labelledby="adT" style="width:460px">
+  <div class="mh">
+    <div><div class="ml cc">Pool · add seat</div><h2 id="adT">Add account</h2><p>The new seat joins the pool as a regular seat once signed in.</p></div>
+    <button class="ibtn x" aria-label="Close" data-close><span data-ic="x"></span></button>
+  </div>
+  <div style="padding:6px 22px 20px">
+    <div class="field"><span class="ml">Provider</span><div class="seg big" id="addProv"><button aria-pressed="true">CODEX · CHATGPT</button><button>CLAUDE</button></div></div>
+    <div class="field"><label class="ml" for="addName">Label</label><input class="inp" id="addName" placeholder="e.g. Work Pro" style="height:34px;font-family:var(--sans);font-size:13px"></div>
+    <div style="display:flex;align-items:center;gap:10px;margin-top:14px;font-size:11.5px;color:var(--tx3)">Plan and weight are detected after sign-in<span class="mono" style="margin-left:auto;font-size:10.5px;color:var(--tx2)">PRO 25 · LITE 5 · PLUS/TEAM 1</span></div>
+  </div>
+  <div class="mf" style="justify-content:flex-end"><button class="btn" data-close>Cancel</button><button class="btn pri">Start sign-in</button></div>
+</div>
+</div>
+
+<div class="tag"><b>Direction 1</b> · Flight Deck</div>
+
+<script>
+const IC={
+ plus:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>',
+ copy:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3.5v-.5A1.5 1.5 0 0 0 9 1.5H4A1.5 1.5 0 0 0 2.5 3v5A1.5 1.5 0 0 0 4 9.5h.5"/></svg>',
+ key:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="10.5" r="3"/><path d="m7.6 8.4 6-6M11.5 4.5l1.8 1.8M10 6l1.3 1.3"/></svg>',
+ down:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7M5 6.8 8 9.8l3-3M2.5 11v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V11"/></svg>',
+ up:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 10V3M5 5.8 8 2.8l3 3M2.5 11v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V11"/></svg>',
+ hist:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8A5.5 5.5 0 1 0 4 4.2"/><path d="M2.3 2.2v2.6h2.6M8 5v3.2l2.2 1.4"/></svg>',
+ refresh:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8A5.5 5.5 0 1 1 11.8 4"/><path d="M13.8 1.8v3h-3"/></svg>',
+ ext:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5h6.5V10M12.3 3.7 3.5 12.5"/></svg>',
+ x:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="m4 4 8 8M12 4l-8 8"/></svg>',
+ check:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3.5 8.5 3 3 6-7"/></svg>',
+ chev:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg>',
+ bolt:'<svg viewBox="0 0 12 12" fill="currentColor"><path d="M6.8 1 2.5 7h3l-.6 4L9.5 5h-3z"/></svg>',
+ info:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="8" cy="8" r="6"/><path d="M8 7.2v3.6M8 5.1v.1" stroke-linecap="round" stroke-width="1.6"/></svg>',
+ laptop:'<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="3.5" y="4.5" width="13" height="8.5" rx="1.2"/><path d="M1.5 15.5h17" stroke-linecap="round"/></svg>',
+ studio:'<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="3.5" y="7" width="13" height="7.5" rx="1.8"/><path d="M6.5 12h3" stroke-linecap="round"/></svg>',
+ mini:'<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="3" y="9" width="14" height="5" rx="1.5"/><circle cx="14" cy="11.5" r=".6" fill="currentColor"/></svg>',
+};
+const ic=n=>IC[n]||'';
+document.querySelectorAll('[data-ic]').forEach(e=>{e.outerHTML=ic(e.dataset.ic)});
+document.getElementById('copyEp').innerHTML=ic('copy');
+
+/* ---------- data ---------- */
+const SEATS=[
+ {id:'duke',name:'Duke Pro',prov:'codex',plan:'Pro',w:25,state:'ready',ses:62,sesR:'15:10',sesRel:'38 min',wk:71,wkR:'Sat 09:00',wkRel:'2 d 18 h',ultra:true,last:'Oct 28',tok:'Nov 11',reauth:1,models:9},
+ {id:'lite',name:'Pro Lite',prov:'codex',plan:'Pro Lite',w:5,state:'limit',ses:0,sesR:'15:48',sesRel:'1 h 16 min',wk:23,wkR:'Fri 22:00',wkRel:'2 d 7 h',last:'Oct 30',reauth:0,models:9},
+ {id:'team',name:'Team Seat',prov:'codex',plan:'Team',w:1,state:'ready',ses:18,sesR:'15:05',sesRel:'33 min',wk:44,wkR:'Sun 11:30',wkRel:'3 d 21 h',last:'Oct 19',reauth:2,models:8},
+ {id:'plus',name:'Plus Personal',prov:'codex',plan:'Plus',w:1,state:'reserve',ses:100,wk:92,wkR:'Mon 08:00',wkRel:'4 d 17 h',last:'Oct 12',reauth:0,models:8},
+ {id:'max',name:'Claude Max',prov:'claude',plan:'Max 20×',w:25,state:'ready',ses:54,sesR:'16:40',sesRel:'2 h 08 min',wk:66,wkR:'Thu 18:00',wkRel:'1 d 3 h',opus:80,sonnet:71,last:'Nov 2',reauth:1,models:3},
+ {id:'cpro',name:'Claude Pro',prov:'claude',plan:'Pro',w:1,state:'signin',last:'Oct 21',reauth:3,models:0},
+ {id:'spare',name:'Claude Spare',prov:'claude',plan:'Pro',w:1,state:'reserve',ses:100,wk:97,wkR:'Tue 07:00',wkRel:'5 d 16 h',last:'Oct 25',reauth:0,models:3},
+];
+const STATE={ready:['g','READY'],limit:['a','AT LIMIT'],signin:['r','SIGN-IN REQUIRED'],reserve:['h','RESERVE']};
+const POOL={
+ codex:{label:'CODEX',ses:51,wk:62,sesNext:['33 min','15:05','Team Seat'],wkNext:['2 d 7 h','Fri 22:00','Pro Lite'],sum:{ses:'15.7',wk:'19.3',w:31}},
+ claude:{label:'CLAUDE',ses:54,wk:66,sesNext:['2 h 08 min','16:40','Claude Max'],wkNext:['1 d 3 h','Thu 18:00','Claude Max'],sum:{ses:'13.5',wk:'16.5',w:25}},
+};
+
+/* ---------- gauge ---------- */
+function gauge(p,label){
+ const cx=98,cy=84,r=64,A0=-120,SW=240;
+ const pt=(a,rr)=>{const t=a*Math.PI/180;return[cx+rr*Math.sin(t),cy-rr*Math.cos(t)]};
+ const arc=(a0,a1,rr)=>{const[x0,y0]=pt(a0,rr),[x1,y1]=pt(a1,rr);return`M${x0.toFixed(2)} ${y0.toFixed(2)}A${rr} ${rr} 0 ${a1-a0>180?1:0} 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`};
+ const av=A0+SW*p/100;const col=p<20?'var(--amb)':'var(--grn)';
+ let t='';
+ for(let i=0;i<=20;i++){const a=A0+SW*i/20,maj=i%5==0;const[x0,y0]=pt(a,r+8),[x1,y1]=pt(a,r+(maj?15:11));t+=`<line x1="${x0.toFixed(2)}" y1="${y0.toFixed(2)}" x2="${x1.toFixed(2)}" y2="${y1.toFixed(2)}" stroke="${maj?'#5a6370':'#2c333c'}" stroke-width="${maj?1.3:1}"/>`}
+ const[ix0,iy0]=pt(av,r-7),[ix1,iy1]=pt(av,r+7);
+ const[l0x,l0y]=pt(A0,r+23),[l1x,l1y]=pt(A0+SW,r+23);
+ return`<svg viewBox="0 0 196 142" role="img" aria-label="${label} ${p}% left">
+  <path d="${arc(A0,A0+SW*.2,r+19)}" stroke="var(--amb)" stroke-opacity=".55" stroke-width="1.5" fill="none"/>
+  ${t}
+  <path d="${arc(A0,A0+SW,r)}" stroke="var(--off)" stroke-width="9" fill="none"/>
+  ${p>0?`<path class="gfill" d="${arc(A0,av,r)}" pathLength="100" stroke-dasharray="100" stroke="${col}" stroke-width="9" fill="none"/>`:''}
+  <line x1="${ix0.toFixed(2)}" y1="${iy0.toFixed(2)}" x2="${ix1.toFixed(2)}" y2="${iy1.toFixed(2)}" stroke="var(--tx)" stroke-width="2" stroke-linecap="round"/>
+  <text class="gsc" x="${(l0x+2).toFixed(1)}" y="${(l0y+3).toFixed(1)}" text-anchor="middle">0</text>
+  <text class="gsc" x="${(l1x-2).toFixed(1)}" y="${(l1y+3).toFixed(1)}" text-anchor="middle">100</text>
+  <text class="gnum" x="${cx+3}" y="${cy+12}" text-anchor="middle">${p}<tspan class="gpct" dx="2" dy="-1">%</tspan></text>
+  <text class="glbl" x="${cx}" y="${cy+32}" text-anchor="middle">LEFT</text>
+ </svg>`;
+}
+function tape(w,frac,cls){let s='';for(let i=0;i<w;i++){const f=Math.max(0,Math.min(1,frac*w-i));s+=`<i class="${cls||''}" style="--f:${f.toFixed(3)}"></i>`}return`<div class="tape">${s}</div>`}
+function contribRow(s){
+ const reg=s.state!=='reserve',sign=s.state==='signin';
+ const lamp=`<span class="lamp ${STATE[s.state][0]}"></span>`;
+ if(sign) return `<div class="rw nm">${lamp}${s.name}</div><div class="rw w">${s.w}</div><div class="rw">${tape(s.w,0,'x')}</div><div class="rw val cr">EXCL</div><div class="rw">${tape(s.w,0,'x')}</div><div class="rw val cr">EXCL</div>`;
+ if(!reg) return `<div class="div"></div><div class="rw nm rsv" style="color:var(--tx3)">${lamp}${s.name}</div><div class="rw w rsv">${s.w}</div><div class="rw">${tape(s.w,0,'s')}</div><div class="rw val t3">STBY</div><div class="rw">${tape(s.w,0,'s')}</div><div class="rw val t3">STBY</div>`;
+ const cs=s.w*s.ses/100,cw=s.w*s.wk/100;
+ return `<div class="rw nm">${lamp}${s.name}</div><div class="rw w">${s.w}</div><div class="rw">${tape(s.w,s.ses/100,s.ses<20?'a':'')}</div><div class="rw val ${s.ses===0?'ca':''}">${cs.toFixed(1)}</div><div class="rw">${tape(s.w,s.wk/100,s.wk<20?'a':'')}</div><div class="rw val">${cw.toFixed(1)}</div>`;
+}
+function inst(prov){
+ const P=POOL[prov],seats=SEATS.filter(s=>s.prov===prov);
+ const reg=seats.filter(s=>s.state!=='reserve').length,rsv=seats.length-reg;
+ const counted=seats.filter(s=>s.state!=='reserve'&&s.state!=='signin');
+ const foot=prov==='codex'
+  ?`<span class="chip" style="color:var(--tx)">${ic('bolt')}Ultrafast seat</span><span>Duke Pro</span><span class="t3">· 612 ultrafast requests / 24 h</span>`
+  :`<span class="ml">Family caps · weekly</span><div class="r"><span class="fam"><span class="ml">Opus</span><span class="bar"><i style="width:80%"></i></span><span class="mono">80%</span></span><span class="fam"><span class="ml">Sonnet</span><span class="bar"><i style="width:71%"></i></span><span class="mono">71%</span></span></div>`;
+ return `<div class="ph"><span class="prov">${P.label}</span><span class="ml">Pool</span><div class="r"><span class="mono t3" style="font-size:10.5px">${counted.length} counted · ${reg-counted.length?`<span class="cr">${reg-counted.length} out</span> · `:''}${rsv} reserve · Σw ${P.sum.w}</span></div></div>
+ <div class="gauges">
+  <div class="gg"><div class="wl"><span class="ml" style="color:var(--tx2)">Session</span><span class="ml">5 h rolling</span></div>${gauge(P.ses,'Session')}<div class="ret"><div class="ml">Next capacity returns</div><div class="v">in ${P.sesNext[0]} <span>· ${P.sesNext[1]}</span></div><div class="s">${P.sesNext[2]} resets</div></div></div>
+  <div class="gg"><div class="wl"><span class="ml" style="color:var(--tx2)">Weekly</span><span class="ml">7 d</span></div>${gauge(P.wk,'Weekly')}<div class="ret"><div class="ml">Next capacity returns</div><div class="v">in ${P.wkNext[0]} <span>· ${P.wkNext[1]}</span></div><div class="s">${P.wkNext[2]} resets</div></div></div>
+ </div>
+ <div class="contrib">
+  <div class="ml">Weight contribution <span>· remaining × plan weight</span></div>
+  <div class="ctab">
+   <div class="hd ml">Seat</div><div class="hd ml" style="text-align:right">W</div><div class="hd ml">Session</div><div></div><div class="hd ml">Weekly</div><div></div>
+   ${seats.map(contribRow).join('')}
+   <div class="div solid"></div><div class="rw sum ml" style="display:flex">Pool</div><div class="rw sum w">${P.sum.w}</div>
+   <div class="rw sum span2"><span>${P.sum.ses} / ${P.sum.w}</span><span class="t4">=</span><b>${P.ses}%</b></div>
+   <div class="rw sum span2"><span>${P.sum.wk} / ${P.sum.w}</span><span class="t4">=</span><b>${P.wk}%</b></div>
+  </div>
+ </div>
+ <div class="instfoot">${foot}</div>`;
+}
+document.getElementById('inst-codex').innerHTML=inst('codex');
+document.getElementById('inst-claude').innerHTML=inst('claude');
+
+/* ---------- roster ---------- */
+function led(p,cls){const on=Math.round(p/5);let s='';for(let i=0;i<20;i++)s+=`<i class="${i<on?'on':''}" style="transition-delay:${i*18}ms"></i>`;return`<div class="led ${cls||''}" aria-hidden="true">${s}</div>`}
+function meter(p,rst,rel,isRsv,isSession){
+ const cls=isRsv?'n':(p<20?'a':'');
+ const pcol=p===0?'ca':(isRsv?'t2':'');
+ const r=rst?`↻ <b>${rel}</b> · ${rst}`:(isSession?'idle · full window':'—');
+ return `<div><div class="mtr">${led(p,cls)}<span class="pv ${pcol}">${p}<small>%</small></span></div><div class="rst">${r}</div></div>`;
+}
+function rosterRow(s){
+ const [lc,lt]=STATE[s.state];const rsv=s.state==='reserve';
+ const flag=s.ultra?`<span class="chip" style="color:var(--tx)">${ic('bolt')}Ultrafast</span>`:'';
+ const seat=`<div class="seat"><div class="n">${s.name}${flag}</div><div class="p"><b>${s.plan.toUpperCase()}</b> · W${s.w}</div></div>`;
+ let sub='';
+ if(s.state==='ready')sub=`${s.models} models`;
+ if(s.state==='limit')sub=`back ${s.sesR}`;
+ if(s.state==='signin')sub='since 11:07';
+ if(s.state==='reserve')sub='standby';
+ const st=`<div><span class="st ${lc}"><span class="lamp ${lc} ${s.state==='signin'?'pulse':''}"></span>${s.state==='signin'?'SIGN-IN REQ':lt}</span><div class="st-sub">${sub}</div></div>`;
+ let mid;
+ if(s.state==='signin'){
+  mid=`<div class="excl"><span class="tx"><b>Signed out</b> since 11:07 · not in pool</span><button class="btn pri" data-open-signin>${ic('key')}Reauthenticate</button></div>`;
+ } else {
+  const fam=s.prov==='claude'
+   ?(s.opus!=null?`<div class="fl"><div class="fcap"><span class="ml">Opus</span><span class="bar"><i style="width:${s.opus}%"></i></span><span>${s.opus}</span></div><div class="fcap"><span class="ml">Sonnet</span><span class="bar"><i style="width:${s.sonnet}%"></i></span><span>${s.sonnet}</span></div></div>`:`<div class="fl"><span class="mono">no family caps</span><span class="mono">${s.models} models</span></div>`)
+   :`<div class="fl"><span class="mono" style="color:var(--tx2)">${s.models} models</span></div>`;
+  mid=meter(s.ses,s.sesR,s.sesRel,rsv,true)+meter(s.wk,s.wkR,s.wkRel,rsv,false)+fam;
+ }
+ const auth=`<div class="auth">Signed in ${s.last}<span class="mono">${s.reauth} reauth${s.reauth===1?'':'s'}${s.tok?' · tkn '+s.tok:''}</span></div>`;
+ const acts=`<div class="acts">${s.state!=='signin'?`<button class="ibtn" title="Reauthenticate" aria-label="Reauthenticate ${s.name}">${ic('key')}</button>`:''}<button class="ibtn" title="${rsv?'Move back to regular':'Move to reserve'}" aria-label="${rsv?'Move back to regular':'Move to reserve'}">${ic(rsv?'up':'down')}</button><button class="ibtn hist" title="Sign-in history" aria-label="Sign-in history for ${s.name}" data-goto="signins" data-acct="${s.name}">${ic('hist')}</button></div>`;
+ return `<div class="row rcols ${rsv?'rsv':''}">${seat}${st}${mid}${auth}${acts}</div>`;
+}
+function group(prov){
+ const seats=SEATS.filter(s=>s.prov===prov);
+ const reg=seats.filter(s=>s.state!=='reserve'),rs=seats.filter(s=>s.state==='reserve');
+ const famH=prov==='claude'?'Family · weekly':'Models';
+ return `<div class="grp"><div class="ghd rcols"><div class="gp"><b>${prov.toUpperCase()}</b><span class="mono t3" style="font-size:10.5px">${seats.length} seats</span></div><span class="ml">State</span><span class="ml">Session left</span><span class="ml">Weekly left</span><span class="ml">${famH}</span><span class="ml">Auth · reauths 30 d</span><span class="ml" style="text-align:right">Actions</span></div>
+ ${reg.map(rosterRow).join('')}
+ <div class="rdiv"><span class="ml">Reserve</span><span class="tx">Takes work only when regular seats run out</span><span class="ln"></span></div>
+ ${rs.map(rosterRow).join('')}</div>`;
+}
+document.getElementById('roster').innerHTML=group('codex')+group('claude');
+
+/* ---------- models ---------- */
+const CX3=[['Duke Pro','g'],['Pro Lite','a'],['Team Seat','g']];
+const MODELS={
+ codex:[
+  ['GPT 6 Astra','gpt-6-astra',1,'ultra',CX3],['GPT 6.1 Sol','gpt-6.1-sol',1,'ultra',CX3],['GPT 6.1 Terra','gpt-6.1-terra',1,'fast',CX3],['GPT 6 Luna','gpt-6-luna',1,'fast',CX3],
+  ['GPT 6 Sol','gpt-6-sol',0,'fast',CX3],['GPT 5.6 Sol','gpt-5.6-sol',0,'std',CX3],['GPT 5.6 Terra','gpt-5.6-terra',0,'std',CX3],['GPT 5.6 Luna','gpt-5.6-luna',0,'std',CX3],
+  ['GPT Image 2','gpt-image-2',1,'std',CX3],['Codex Auto Review','codex-auto-review',1,'std',[['Duke Pro','g'],['Pro Lite','a']],'internal review'],
+ ],
+ claude:[
+  ['Claude Opus 5.5','claude-opus-5-5',1,'std',[['Claude Max','g']]],['Claude Sonnet 5.5','claude-sonnet-5-5',1,'fast',[['Claude Max','g']]],['Claude Haiku 5.5','claude-haiku-5-5',1,'std',[['Claude Max','g']]],
+  ['Claude Fable 5','claude-fable-5',0,'std',[['Claude Max','g']]],['Claude Fable 5.1','claude-fable-5-1',0,'std',[['Claude Max','g']]],['Claude Opus 5','claude-opus-5',0,'std',[['Claude Max','g']]],
+ ]};
+const TIER={std:['STANDARD',1],fast:['FAST',2],ultra:['ULTRAFAST',3]};
+function sw(m,pi,i){
+ const[nm,id,on,t,by,note]=m;const[tl,tb]=TIER[t];
+ return `<div class="sw ${on?'on':'off'}" data-p="${pi}" data-i="${i}">
+  <div class="lever"><button class="tgl" role="switch" aria-checked="${on?'true':'false'}" aria-label="${nm}"></button><span class="stx"><span class="lamp ${on?'g':''}"></span>${on?'ON':'OFF'}</span></div>
+  <div class="nmw"><div class="nm" title="${nm}">${nm}</div><div class="id">${id}</div></div>
+  <div class="tierw">${on?`<span class="tier ${t==='ultra'?'ultra':''}"><span class="bars">${[1,2,3].map(k=>`<i class="${k<=tb?'on':''}"></i>`).join('')}</span>${tl}</span>`:''}</div>
+  <div class="by">${on?by.map(([n,c])=>`<span><span class="lamp ${c}"></span>${n}</span>`).join('')+(note?`<span class="t3" style="margin-left:auto">${note}</span>`:''):'<span class="t3">Off · hidden from all devices</span>'}</div>
+ </div>`;
+}
+function renderModels(){
+ ['codex','claude'].forEach(p=>{const L=MODELS[p];document.getElementById('sw-'+p).innerHTML=L.map((m,i)=>sw(m,p,i)).join('');
+  const on=L.filter(m=>m[2]).length;document.getElementById(p==='codex'?'cxCount':'clCount').textContent=`${L.length} models · ${on} on`});
+ const all=[...MODELS.codex,...MODELS.claude],on=all.filter(m=>m[2]).length;
+ document.getElementById('mOn').textContent=on;document.getElementById('mOff').textContent=all.length-on;
+}
+renderModels();
+document.getElementById('v-models').addEventListener('click',e=>{const b=e.target.closest('.tgl');if(!b)return;const c=b.closest('.sw');const m=MODELS[c.dataset.p][+c.dataset.i];m[2]=m[2]?0:1;renderModels();const nb=document.querySelector(`.sw[data-p="${c.dataset.p}"][data-i="${c.dataset.i}"] .tgl`);nb&&nb.focus()});
+
+/* ---------- sign-ins ---------- */
+const EVENTS=[
+ ['WED 04 NOV','11:07','Claude Pro','r','<b>Reauthentication needed</b>','PROXY',1],
+ ['WED 04 NOV','09:58','Duke Pro','w','Token refresh reported','PROXY'],
+ ['TUE 03 NOV','22:14','Team Seat','g','Access token expired <span class="t3">→</span> renewed automatically <span class="mono" style="font-size:11px">22:15</span>','PROXY'],
+ ['MON 02 NOV','16:20','Claude Max','g','<b>Reauthenticated</b>','MAC APP'],
+ ['MON 02 NOV','16:19','Claude Max','w','Provider sign-in received','MAC APP'],
+ ['MON 02 NOV','16:18','Claude Max','w','Reauthentication started','WEB UI'],
+ ['FRI 30 OCT','10:02','Pro Lite','g','Account added','WEB UI'],
+ ['WED 28 OCT','08:41','Duke Pro','g','<b>Reauthenticated</b>','MAC MENU'],
+ ['TUE 27 OCT','19:30','Team Seat','a','Sign-in window expired','WEB UI'],
+ ['WED 21 OCT','13:12','Claude Pro','g','<b>Reauthenticated</b>','WEB UI'],
+];
+let evFilter='';
+function renderEvents(){
+ const names=['Claude Pro','Duke Pro','Pro Lite','Team Seat','Plus Personal','Claude Max','Claude Spare'];
+ const cnt=n=>EVENTS.filter(e=>e[2]===n).length;
+ document.getElementById('evChips').innerHTML=`<button class="fchip" aria-pressed="${!evFilter}" data-a="">All accounts <span class="mono">${EVENTS.length}</span></button>`+
+  SEATS.map(s=>`<button class="fchip" aria-pressed="${evFilter===s.name}" data-a="${s.name}" ${cnt(s.name)?'':'disabled'}><span class="lamp ${STATE[s.state][0]}" style="width:6px;height:6px;box-shadow:none"></span>${s.name} <span class="mono">${cnt(s.name)}</span></button>`).join('');
+ const L=EVENTS.filter(e=>!evFilter||e[2]===evFilter);let day='',h='';
+ L.forEach(e=>{if(e[0]!==day){day=e[0];h+=`<div class="day">${day}${day.includes('NOV')||day.includes('OCT')?' 2026':''}</div>`}
+  h+=`<div class="ev ${e[6]?'hot':''}"><span class="tm">${e[1]}</span><span class="lamp ${e[3]} ${e[6]?'pulse':''}"></span><span class="ac">${e[2]}</span><span class="tx">${e[4]}</span><span class="src chip">${e[5]}</span></div>`});
+ h+=`<div class="end">Tracking began Sep 30 2026</div>`;
+ document.getElementById('fdr').innerHTML=h;
+ document.getElementById('evCount').textContent=`${L.length} event${L.length===1?'':'s'}`;
+}
+renderEvents();
+document.getElementById('evChips').addEventListener('click',e=>{const b=e.target.closest('.fchip');if(!b||b.disabled)return;evFilter=b.dataset.a;renderEvents()});
+document.getElementById('seatAuth').innerHTML=SEATS.map(s=>{const[lc]=STATE[s.state];
+ const pips=`<div class="pips">${[0,1,2,3,4].map(i=>`<i class="${i<s.reauth?'on':''}"></i>`).join('')}</div>`;
+ return `<div class="sa"><span class="lamp ${lc}"></span><div><div class="n">${s.name}</div><div class="m">${s.state==='signin'?'<span class="cr">needs sign-in · since 11:07</span>':'last '+s.last+(s.tok?' · tkn '+s.tok:'')}</div></div><div class="rc"><span class="mono">${s.reauth}</span>${pips}</div>${s.state==='signin'?`<div class="act"><button class="btn pri" data-open-signin>${ic('key')}Reauthenticate</button></div>`:''}</div>`}).join('');
+
+/* ---------- traces ---------- */
+const TR=[
+ ['14:32:08','gpt-6.1-sol','/v1/responses','Duke Pro',200,'ultrafast','default','WebSocket'],
+ ['14:31:55','claude-sonnet-5-5','/v1/messages','Claude Max',200,'auto','default','HTTP'],
+ ['14:31:40','gpt-6-astra','/v1/responses','Duke Pro',200,'priority','priority','WebSocket'],
+ ['14:31:12','gpt-6.1-terra','/v1/responses','Team Seat',200,'default','default','HTTP'],
+ ['14:30:58','claude-opus-5-5','/v1/messages','Claude Max',529,'auto','default','HTTP'],
+ ['14:30:31','gpt-6-luna','/v1/responses','Pro Lite',429,'default',null,'HTTP'],
+ ['14:30:30','gpt-6-luna','/v1/responses','Team Seat',200,'default','default','HTTP'],
+ ['14:29:47',null,'/v1/models',null,200,null,null,'HTTP'],
+ ['14:28:02','gpt-6.1-sol','/v1/responses','Duke Pro',200,'ultrafast','default','WebSocket'],
+ ['14:27:19','claude-haiku-5-5','/v1/messages','Claude Max',200,'auto','default','HTTP'],
+];
+const provOf=t=>t[1]?(t[1].startsWith('claude')?'claude':'codex'):(t[2]==='/v1/models'?'codex':'');
+const tf={prov:'',tier:'',model:''};
+const sc=c=>c>=500?'r':c>=400?'a':'g';
+function tierCell(t){
+ if(!t[5])return`<span class="tierx"><span class="na">N/A</span></span>`;
+ const dn=t[5]==='ultrafast'&&t[6]&&t[6]!=='ultrafast';
+ return`<span class="tierx">${t[5].toUpperCase()}<span class="arr">→</span>${t[6]?`<span class="${dn?'dn':''}">${t[6].toUpperCase()}</span>${dn?' <span class="dn" title="Upstream served a lower tier">▾</span>':''}`:'<span class="na">N/A</span>'}</span>`;
+}
+let openIdx=-1;
+function renderTraces(){
+ const L=TR.map((t,i)=>[t,i]).filter(([t])=>(!tf.prov||provOf(t)===tf.prov)&&(!tf.tier||t[5]===tf.tier)&&(!tf.model||t[1]===tf.model));
+ document.getElementById('trows').innerHTML=L.map(([t,i])=>`<button class="tr tcols" data-i="${i}" aria-expanded="${openIdx===i}"><span class="tm">${t[0]}</span><span class="mp">${t[1]?`<b>${t[1]}</b> <span>· ${t[2]}</span>`:`<b style="color:var(--tx2)">${t[2]}</b>`}</span><span class="acc">${t[3]||'<span class="t4">—</span>'}</span><span class="code"><span class="lamp ${sc(t[4])}"></span><span class="${t[4]===200?'':'c'+sc(t[4])}">${t[4]}</span></span>${tierCell(t)}<span class="trn">${t[7].toUpperCase()}</span><span class="chev">${ic('chev')}</span></button>`).join('')||`<div style="padding:28px 16px;color:var(--tx3);font-size:12px">No traces match these filters in the last 5 minutes.</div>`;
+ document.getElementById('tcount').textContent=`${L.length} of 4,812 · 14:27 – 14:32`;
+}
+const fm=document.getElementById('fModel');[...new Set(TR.map(t=>t[1]).filter(Boolean))].forEach(m=>fm.insertAdjacentHTML('beforeend',`<option>${m}</option>`));
+fm.onchange=()=>{tf.model=fm.value;renderTraces()};
+document.querySelectorAll('.fbar .seg').forEach(g=>g.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;g.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));tf[g.dataset.f]=b.dataset.v;renderTraces()}));
+renderTraces();
+document.getElementById('trows').addEventListener('click',e=>{const b=e.target.closest('.tr');if(b)openTrace(+b.dataset.i)});
+
+function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;')}
+function jsonHL(o){return esc(JSON.stringify(o,null,2)).replace(/"([^"]+)":/g,'<span class="k">"$1"</span>:').replace(/: "([^"]*)"/g,': <span class="s">"$1"</span>')}
+function payload(t){
+ const cl=provOf(t)==='claude',code=t[4];
+ if(!t[1]) return {req:'<span class="c"># GET /v1/models · no body</span>',hdr:`HTTP/1.1 200 OK\ncontent-type: application/json\nx-poolpilot-catalog: 14:30 · 10 enabled`,body:jsonHL({object:'list',data:[{id:'gpt-6-astra'},{id:'gpt-6.1-sol'},{id:'…'}]}),bodyT:'Response body'};
+ const req=cl?{model:t[1],max_tokens:8192,messages:[{role:'user',content:'Summarise the failing test in QuotaPoller and propose a fix.'}],stream:true}
+  :{model:t[1],input:[{role:'user',content:'Refactor the retry loop in QuotaPoller to use exponential backoff.'}],service_tier:t[5],stream:true};
+ const acct=(t[3]||'').toLowerCase().replace(/ /g,'-');
+ let hdr,body,bodyT='Stream · SSE';
+ if(code===429){hdr=`HTTP/1.1 429 Too Many Requests\ncontent-type: application/json\nretry-after: 4620\nx-poolpilot-account: ${acct}\nx-poolpilot-retry: team-seat`;body=jsonHL({error:{type:'usage_limit_reached',message:'Session limit reached. Resets at 15:48.'}});bodyT='Response body'}
+ else if(code===529){hdr=`HTTP/1.1 529\ncontent-type: application/json\nx-poolpilot-account: ${acct}`;body=jsonHL({type:'error',error:{type:'overloaded_error',message:'Overloaded'}});bodyT='Response body'}
+ else if(cl){hdr=`HTTP/1.1 200 OK\ncontent-type: text/event-stream\nx-poolpilot-account: ${acct}\nx-poolpilot-tier: ${t[5]}→${t[6]}`;body=`<span class="e">event:</span> message_start\n<span class="k">data:</span> {"type":"message_start","message":{"model":"${t[1]}"}}\n\n<span class="e">event:</span> content_block_delta\n<span class="k">data:</span> {"delta":{"type":"text_delta","text":"The test fails because"}}\n\n<span class="e">event:</span> message_stop\n<span class="k">data:</span> {"type":"message_stop"}`}
+ else{hdr=`HTTP/1.1 ${t[7]==='WebSocket'?'101 Switching Protocols':'200 OK'}\n${t[7]==='WebSocket'?'upgrade: websocket':'content-type: text/event-stream'}\nx-poolpilot-account: ${acct}\nx-poolpilot-tier: ${t[5]}→${t[6]}`;body=`<span class="e">event:</span> response.created\n<span class="k">data:</span> {"id":"resp_7f3a19c2","service_tier":"${t[6]}"}\n\n<span class="e">event:</span> response.output_text.delta\n<span class="k">data:</span> {"delta":"Here is the backoff version"}\n\n<span class="e">event:</span> response.completed\n<span class="k">data:</span> {"usage":{"input_tokens":1284,"output_tokens":356}}`}
+ return {req:jsonHL(req),hdr:esc(hdr),body,bodyT};
+}
+const so=document.getElementById('so'),scrim=document.getElementById('scrim');
+function openTrace(i){
+ openIdx=i;renderTraces();const t=TR[i],P=payload(t),c=sc(t[4]);
+ const dn=t[5]==='ultrafast'&&t[6]!=='ultrafast';
+ so.innerHTML=`<div class="hd"><div class="top"><span class="ml">Trace · Wed 04 Nov</span><span class="chip"><span class="lamp ${c}" style="width:5px;height:5px;box-shadow:none"></span>${t[4]}</span><span class="chip">${t[7]}</span><button class="ibtn" style="margin-left:auto" aria-label="Close trace" id="soX">${ic('x')}</button></div><h2>${t[0]}<span>.412 · </span>${t[1]||t[2]}</h2></div>
+ <div class="body">
+  <div class="kv">
+   <div><div class="ml">Account</div><div class="v">${t[3]||'—'}</div></div>
+   <div><div class="ml">Path</div><div class="v">${t[1]?'POST':'GET'} ${t[2]}</div></div>
+   <div><div class="ml">Client</div><div class="v">${provOf(t)==='claude'?'Mac Studio · Claude Code':'MacBook Pro · Codex'}</div></div>
+   <div><div class="ml">Tier</div><div class="v">${t[5]?t[5].toUpperCase()+' → '+(t[6]?`<span class="${dn?'ca':''}">${t[6].toUpperCase()}</span>`:'N/A'):'N/A'}</div></div>
+   <div><div class="ml">Transport</div><div class="v">${t[7]}</div></div>
+   <div><div class="ml">Duration</div><div class="v">${t[4]===200?(t[1]?'3.84 s':'0.02 s'):'0.31 s'}</div></div>
+  </div>
+  ${dn?`<div style="margin-top:12px;font-size:11.5px;color:var(--tx2);display:flex;gap:8px;align-items:center"><span class="lamp a"></span>Requested ultrafast; upstream served default.</div>`:''}
+  <div class="blk"><div class="bh"><span class="ml" style="color:var(--tx2)">Request body</span><span class="mono">application/json</span></div><pre>${P.req}</pre></div>
+  <div class="blk"><div class="bh"><span class="ml" style="color:var(--tx2)">Response headers</span></div><pre>${P.hdr}</pre></div>
+  <div class="blk"><div class="bh"><span class="ml" style="color:var(--tx2)">${P.bodyT}</span><span class="mono">${P.bodyT.startsWith('Stream')?'3 of 214 events':''}</span></div><pre>${P.body}</pre></div>
+ </div>`;
+ so.classList.add('on');so.setAttribute('aria-hidden','false');scrim.classList.add('on');
+ document.getElementById('soX').onclick=closeTrace;so.focus({preventScroll:true});
+}
+function closeTrace(){so.classList.remove('on');so.setAttribute('aria-hidden','true');scrim.classList.remove('on');openIdx=-1;renderTraces()}
+scrim.onclick=()=>{closeTrace();closeModals()};
+
+/* ---------- modals ---------- */
+const mS=document.getElementById('mSignin'),mA=document.getElementById('mAdd');
+let cdT=252,cdI=null;
+function tickCd(){const m=Math.floor(cdT/60),s=String(cdT%60).padStart(2,'0');document.getElementById('cd').innerHTML=`${m}:${s}<span>of 5:00</span>`;document.getElementById('drainI').style.transform=`scaleX(${cdT/300})`;document.getElementById('drain').classList.toggle('low',cdT<60)}
+function openSignin(){closeModals(true);mS.classList.add('on');scrim.classList.add('on');cdT=252;tickCd();clearInterval(cdI);cdI=setInterval(()=>{if(cdT>0){cdT--;tickCd()}},1000);setTimeout(()=>mS.focus({preventScroll:true}),50)}
+function openAdd(){closeModals(true);mA.classList.add('on');scrim.classList.add('on');setTimeout(()=>document.getElementById('addName').focus({preventScroll:true}),50)}
+function closeModals(keep){[mS,mA].forEach(m=>m.classList.remove('on'));clearInterval(cdI);if(!keep&&!so.classList.contains('on'))scrim.classList.remove('on')}
+document.addEventListener('click',e=>{
+ if(e.target.closest('[data-open-signin]'))openSignin();
+ if(e.target.closest('[data-open-add]'))openAdd();
+ if(e.target.closest('[data-close]'))closeModals();
+ const g=e.target.closest('[data-goto]');if(g){if(g.dataset.acct){evFilter=g.dataset.acct;renderEvents()}go(g.dataset.goto)}
+});
+document.getElementById('useBrowser').onclick=e=>{const f=document.getElementById('fallback');const on=!f.classList.contains('on');f.classList.toggle('on',on);e.currentTarget.setAttribute('aria-expanded',on)};
+document.getElementById('addProv').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;b.parentNode.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b))});
+document.getElementById('refreshCat').onclick=e=>{const b=e.currentTarget;b.disabled=true;b.lastChild.textContent='Refreshing…';setTimeout(()=>{b.disabled=false;b.lastChild.textContent='Refresh catalog'},900)};
+
+/* ---------- nav ---------- */
+const VIEWS=['pool','models','signins','traces'];
+function go(v,push=true){
+ VIEWS.forEach(x=>{const el=document.getElementById('v-'+x);el.classList.toggle('on',x===v);el.classList.toggle('anim',push&&x===v)});
+ document.querySelectorAll('.tab').forEach(t=>{if(t.dataset.view===v)t.setAttribute('aria-current','page');else t.removeAttribute('aria-current')});
+ if(push)history.replaceState(null,'','#'+v);
+ window.scrollTo(0,0);
+}
+document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>go(t.dataset.view));
+let gArm=0;
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'){closeModals();closeTrace();return}
+ if(e.target.matches('input,select,textarea')||e.metaKey||e.ctrlKey)return;
+ const k=e.key.toLowerCase();
+ if(gArm&&Date.now()-gArm<1200){const m={p:'pool',m:'models',s:'signins',t:'traces'}[k];gArm=0;if(m){go(m);e.preventDefault()}return}
+ if(k==='g'){gArm=Date.now();return}
+ if(document.getElementById('v-traces').classList.contains('on')&&(k==='arrowdown'||k==='arrowup')){const rows=[...document.querySelectorAll('.tr')];const i=rows.indexOf(document.activeElement);const n=rows[Math.max(0,Math.min(rows.length-1,i+(k==='arrowdown'?1:-1)))];n&&n.focus();e.preventDefault()}
+});
+
+/* ---------- clock ---------- */
+const T0=new Date(2026,10,4,14,32,0).getTime(),L0=Date.now();
+function clock(){const d=new Date(T0+Date.now()-L0);const p=n=>String(n).padStart(2,'0');document.getElementById('clock').innerHTML=`WED 04 NOV <span>·</span> ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`}
+clock();setInterval(clock,1000);
+
+/* ---------- hash routing ---------- */
+function fromHash(){
+ const h=location.hash.slice(1)||'pool';
+ if(h==='signin-modal'||h==='signin-browser'){go('pool',false);openSignin();if(h==='signin-browser')document.getElementById('useBrowser').click();return}
+ if(h==='add-account'){go('pool',false);openAdd();return}
+ if(h==='trace-detail'){go('traces',false);openTrace(0);return}
+ go(VIEWS.includes(h)?h:'pool',false);
+}
+fromHash();
+requestAnimationFrame(()=>requestAnimationFrame(()=>document.documentElement.classList.remove("boot")));
+</script>
+</body>
+</html>

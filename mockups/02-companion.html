@@ -1,0 +1,1265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>PoolPilot · Mini</title>
+<style>
+/* ───────────────────────── Tokens: macOS system colours ───────────────────────── */
+:root{
+  color-scheme: light;
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --rounded: ui-rounded, "SF Pro Rounded", -apple-system, BlinkMacSystemFont, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, monospace;
+
+  --label: rgba(0,0,0,.85);
+  --label2: rgba(0,0,0,.55);
+  --label3: rgba(0,0,0,.32);
+  --label4: rgba(0,0,0,.12);
+  --sep: rgba(0,0,0,.09);
+  --sep-strong: rgba(0,0,0,.14);
+  --fill: rgba(0,0,0,.045);
+  --fill2: rgba(0,0,0,.075);
+  --track: rgba(0,0,0,.085);
+
+  --window: #f6f6f8;
+  --content: #f6f6f8;
+  --group: #ffffff;
+  --group-edge: rgba(0,0,0,.065);
+  --group-shadow: 0 .5px 1.5px rgba(0,0,0,.05);
+  --raised: #ffffff;
+  --inspector: #fbfbfc;
+  --sheet: rgba(250,250,252,.92);
+  --glass: rgba(255,255,255,.72);
+  --glass-edge: rgba(0,0,0,.075);
+  --glass-shadow: 0 1px 2px rgba(0,0,0,.06), 0 2px 10px rgba(0,0,0,.035);
+  --sidebar: rgba(250,250,252,.5);
+  --sidebar-edge: rgba(255,255,255,.75);
+  --sidebar-sel: rgba(0,0,0,.075);
+  --alt-row: rgba(0,0,0,.028);
+  --code-bg: #f7f7f9;
+  --scrim: rgba(0,0,0,.18);
+
+  --blue: #007aff;   --blue-ink: #0060df;
+  --green: #28cd41;  --green-ink: #1f8a3b;
+  --orange: #ff9500; --orange-ink: #c45100;
+  --red: #ff3b30;    --red-ink: #d70015;
+  --purple: #af52de; --purple-ink: #8944ab;
+  --indigo: #5856d6; --teal: #30b0c7; --gray: #8e8e93; --gray-ink: #6c6c70;
+  --yellow: #ffcc00;
+
+  --codex-a: #4a4a4f; --codex-b: #1d1d1f;
+  --claude-a: #e3896a; --claude-b: #c9643f;
+
+  --wall-1: #a9c8ff; --wall-2: #c8b6ff; --wall-3: #8fe1ff; --wall-4: #ffd9c2;
+  --focus: rgba(0,122,255,.5);
+}
+html[data-theme="dark"]{
+  color-scheme: dark;
+  --label: rgba(255,255,255,.88);
+  --label2: rgba(255,255,255,.56);
+  --label3: rgba(255,255,255,.3);
+  --label4: rgba(255,255,255,.12);
+  --sep: rgba(255,255,255,.09);
+  --sep-strong: rgba(255,255,255,.14);
+  --fill: rgba(255,255,255,.06);
+  --fill2: rgba(255,255,255,.1);
+  --track: rgba(255,255,255,.12);
+  --window: #1e1e20;
+  --content: #1e1e20;
+  --group: #2a2a2d;
+  --group-edge: rgba(255,255,255,.06);
+  --group-shadow: none;
+  --raised: #313134;
+  --inspector: #232326;
+  --sheet: rgba(44,44,47,.94);
+  --glass: rgba(255,255,255,.075);
+  --glass-edge: rgba(255,255,255,.1);
+  --glass-shadow: 0 1px 2px rgba(0,0,0,.3);
+  --sidebar: rgba(40,40,44,.55);
+  --sidebar-edge: rgba(255,255,255,.1);
+  --sidebar-sel: rgba(255,255,255,.1);
+  --alt-row: rgba(255,255,255,.03);
+  --code-bg: #1c1c1e;
+  --scrim: rgba(0,0,0,.4);
+  --blue: #0a84ff;   --blue-ink: #409cff;
+  --green: #32d74b;  --green-ink: #32d74b;
+  --orange: #ff9f0a; --orange-ink: #ffb340;
+  --red: #ff453a;    --red-ink: #ff6961;
+  --purple: #bf5af2; --purple-ink: #da8fff;
+  --indigo: #5e5ce6; --teal: #40c8e0; --gray: #98989d; --gray-ink: #aeaeb2;
+  --yellow: #ffd60a;
+  --codex-a: #6e6e73; --codex-b: #3a3a3c;
+  --wall-1: #1d3a7a; --wall-2: #3b2a74; --wall-3: #0f4f6b; --wall-4: #5a3346;
+  --focus: rgba(10,132,255,.6);
+}
+@media (prefers-color-scheme: dark){
+  html:not([data-theme="light"]){
+    color-scheme: dark;
+    --label: rgba(255,255,255,.88);
+    --label2: rgba(255,255,255,.56);
+    --label3: rgba(255,255,255,.3);
+    --label4: rgba(255,255,255,.12);
+    --sep: rgba(255,255,255,.09);
+    --sep-strong: rgba(255,255,255,.14);
+    --fill: rgba(255,255,255,.06);
+    --fill2: rgba(255,255,255,.1);
+    --track: rgba(255,255,255,.12);
+    --window: #1e1e20;
+    --content: #1e1e20;
+    --group: #2a2a2d;
+    --group-edge: rgba(255,255,255,.06);
+    --group-shadow: none;
+    --raised: #313134;
+    --inspector: #232326;
+    --sheet: rgba(44,44,47,.94);
+    --glass: rgba(255,255,255,.075);
+    --glass-edge: rgba(255,255,255,.1);
+    --glass-shadow: 0 1px 2px rgba(0,0,0,.3);
+    --sidebar: rgba(40,40,44,.55);
+    --sidebar-edge: rgba(255,255,255,.1);
+    --sidebar-sel: rgba(255,255,255,.1);
+    --alt-row: rgba(255,255,255,.03);
+    --code-bg: #1c1c1e;
+    --scrim: rgba(0,0,0,.4);
+    --blue: #0a84ff;   --blue-ink: #409cff;
+    --green: #32d74b;  --green-ink: #32d74b;
+    --orange: #ff9f0a; --orange-ink: #ffb340;
+    --red: #ff453a;    --red-ink: #ff6961;
+    --purple: #bf5af2; --purple-ink: #da8fff;
+    --indigo: #5e5ce6; --teal: #40c8e0; --gray: #98989d; --gray-ink: #aeaeb2;
+    --yellow: #ffd60a;
+    --codex-a: #6e6e73; --codex-b: #3a3a3c;
+    --wall-1: #1d3a7a; --wall-2: #3b2a74; --wall-3: #0f4f6b; --wall-4: #5a3346;
+    --focus: rgba(10,132,255,.6);
+  }
+}
+
+/* ───────────────────────── Base ───────────────────────── */
+*,*::before,*::after{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{
+  font: 13px/1.385 var(--font);
+  letter-spacing: -.08px;
+  color: var(--label);
+  background: var(--window);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  font-feature-settings: "tnum" 1;
+  font-variant-numeric: tabular-nums;
+}
+button{font:inherit;color:inherit;letter-spacing:inherit;background:none;border:0;padding:0;cursor:default}
+input,select{font:inherit;color:inherit;letter-spacing:inherit}
+svg{display:block;flex:none}
+:focus{outline:none}
+:focus-visible{outline:3px solid var(--focus);outline-offset:1px}
+.mono{font-family:var(--mono);font-size:11.5px;letter-spacing:0}
+.num{font-variant-numeric:tabular-nums}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+
+/* ───────────────────────── Window shell ───────────────────────── */
+.app{display:grid;grid-template-columns:248px minmax(0,1fr) auto;grid-template-rows:minmax(0,1fr);height:100vh;position:relative;overflow:hidden}
+.side-col{position:relative;padding:8px 0 8px 8px;overflow:hidden}
+.side-col::before{ /* wallpaper tint that the glass sidebar refracts */
+  content:"";position:absolute;inset:-40px;
+  background:
+    radial-gradient(60% 40% at 15% 8%, var(--wall-1), transparent 70%),
+    radial-gradient(55% 35% at 85% 35%, var(--wall-2), transparent 70%),
+    radial-gradient(60% 40% at 10% 70%, var(--wall-3), transparent 70%),
+    radial-gradient(50% 30% at 80% 100%, var(--wall-4), transparent 70%);
+  opacity:.95;
+  -webkit-mask-image:linear-gradient(90deg,#000 70%,transparent 100%);
+          mask-image:linear-gradient(90deg,#000 70%,transparent 100%);
+}
+.sidebar{
+  position:relative;height:100%;
+  display:flex;flex-direction:column;
+  border-radius:16px;
+  background:var(--sidebar);
+  -webkit-backdrop-filter:blur(40px) saturate(1.8);
+          backdrop-filter:blur(40px) saturate(1.8);
+  box-shadow: inset 0 0 0 .5px var(--sidebar-edge), 0 0 0 .5px rgba(0,0,0,.06), 0 6px 24px rgba(0,0,0,.07);
+  padding:14px 10px 10px;
+}
+.hub-id{display:flex;align-items:center;gap:10px;padding:2px 6px 14px}
+.hub-icon{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;color:#fff;
+  background:linear-gradient(180deg,#5a9bff,#1e64e6);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.25),0 1px 2px rgba(0,40,120,.25)}
+.hub-icon svg{width:22px;height:22px}
+.hub-id b{display:block;font-size:13px;font-weight:600;line-height:16px}
+.hub-id small{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--label2);line-height:14px;margin-top:1px}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--green);flex:none}
+.dot.live{box-shadow:0 0 0 0 rgba(40,205,65,.5);animation:pulse 2.4s ease-out infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--green) 55%,transparent)}70%,100%{box-shadow:0 0 0 5px transparent}}
+.side-h{font-size:11px;font-weight:600;color:var(--label3);padding:12px 10px 4px;letter-spacing:.06px}
+.nav{display:flex;flex-direction:column;gap:1px}
+.nav button{
+  display:flex;align-items:center;gap:8px;height:30px;padding:0 8px 0 9px;border-radius:8px;width:100%;
+  font-size:13px;text-align:left;color:var(--label);
+}
+.nav button svg{width:17px;height:17px;color:var(--blue)}
+.nav button:hover{background:color-mix(in srgb,var(--sidebar-sel) 55%,transparent)}
+.nav button[aria-current="page"]{background:var(--sidebar-sel);font-weight:500}
+.nav .badge{margin-left:auto;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--red);color:#fff;font-size:11px;font-weight:600;display:grid;place-items:center;line-height:1}
+.devices{display:flex;flex-direction:column;gap:2px;padding:0 0 0 1px}
+.device{display:flex;align-items:center;gap:9px;padding:4px 9px;border-radius:8px}
+.device svg{width:17px;height:17px;color:var(--label2)}
+.device b{font-weight:400;display:block;line-height:16px}
+.device small{display:block;font-size:11px;color:var(--label2);line-height:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.side-foot{margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 4px 0}
+.dir-tag{font-size:10px;color:var(--label3);font-weight:500;white-space:nowrap}
+.theme-seg{display:flex;padding:2px;border-radius:999px;background:var(--fill)}
+.theme-seg button{width:24px;height:20px;border-radius:999px;display:grid;place-items:center;color:var(--label2)}
+.theme-seg button svg{width:13px;height:13px}
+.theme-seg button[aria-pressed="true"]{background:var(--raised);color:var(--label);box-shadow:0 .5px 1.5px rgba(0,0,0,.18)}
+
+.main{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--content);position:relative}
+/* Toolbar */
+.toolbar{
+  height:56px;flex:none;display:flex;align-items:center;gap:10px;padding:0 16px 0 22px;
+  position:relative;z-index:5;
+  border-bottom:.5px solid transparent;transition:border-color .2s, background .2s;
+}
+.toolbar.scrolled{border-bottom-color:var(--sep);background:color-mix(in srgb,var(--content) 82%,transparent);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px)}
+.tb-title{min-width:0;margin-right:auto;display:flex;flex-direction:column;justify-content:center}
+.tb-title h1{margin:0;font-size:15px;font-weight:600;line-height:19px;letter-spacing:-.2px;white-space:nowrap}
+.tb-title p{margin:0;font-size:11px;line-height:14px;color:var(--label2);white-space:nowrap;display:flex;align-items:center;gap:4px}
+.tb-title p .arrow{color:var(--label3)}
+.glass{background:var(--glass);box-shadow:inset 0 0 0 .5px var(--glass-edge),var(--glass-shadow);-webkit-backdrop-filter:blur(20px) saturate(1.6);backdrop-filter:blur(20px) saturate(1.6)}
+.tb-group{display:flex;align-items:center;height:32px;border-radius:999px;padding:0 3px}
+.tb-btn{width:34px;height:28px;border-radius:999px;display:grid;place-items:center;color:var(--label)}
+.tb-btn svg{width:17px;height:17px}
+.tb-btn:hover{background:var(--fill)}
+.tb-btn:active{background:var(--fill2)}
+.tb-btn.spin svg{animation:spin .8s cubic-bezier(.4,0,.2,1)}
+@keyframes spin{to{transform:rotate(360deg)}}
+.tb-div{width:.5px;height:16px;background:var(--sep-strong)}
+.search{display:flex;align-items:center;gap:6px;height:32px;border-radius:999px;padding:0 12px 0 10px;width:210px;color:var(--label2)}
+.search svg{width:14px;height:14px}
+.search input{border:0;background:none;outline:none;min-width:0;flex:1;font-size:13px;color:var(--label)}
+.search input::placeholder{color:var(--label3)}
+.search:focus-within{box-shadow:inset 0 0 0 .5px var(--glass-edge),0 0 0 3px var(--focus)}
+.seg{display:flex;align-items:center;height:32px;padding:2px;border-radius:999px;background:var(--fill);position:relative}
+.seg button{height:28px;padding:0 13px;border-radius:999px;font-size:13px;font-weight:500;color:var(--label);position:relative;z-index:1;white-space:nowrap}
+.seg button[aria-pressed="true"]{background:var(--raised);box-shadow:0 .5px 2px rgba(0,0,0,.14),0 0 0 .5px rgba(0,0,0,.04)}
+html[data-theme="dark"] .seg button[aria-pressed="true"]{background:#5b5b5f}
+@media (prefers-color-scheme: dark){html:not([data-theme="light"]) .seg button[aria-pressed="true"]{background:#5b5b5f}}
+.popup{position:relative;display:flex;align-items:center;height:32px;border-radius:999px}
+.popup select{appearance:none;-webkit-appearance:none;border:0;background:none;height:32px;padding:0 30px 0 14px;border-radius:999px;font-size:13px;font-weight:500;color:var(--label)}
+.popup svg{position:absolute;right:10px;width:12px;height:12px;pointer-events:none;color:var(--label2)}
+.popup:focus-within{box-shadow:inset 0 0 0 .5px var(--glass-edge),0 0 0 3px var(--focus)}
+
+.scroll{flex:1;overflow:auto;overscroll-behavior:contain;scroll-behavior:smooth}
+.page{max-width:1120px;margin:0 auto;padding:6px 28px 48px}
+.page.wide{max-width:none}
+.page.enter{animation:pageIn .26s cubic-bezier(.2,.8,.2,1) both}
+@keyframes pageIn{from{opacity:0;transform:translateY(4px)}}
+
+/* ───────────────────────── Buttons ───────────────────────── */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:26px;padding:0 13px;border-radius:999px;font-size:13px;font-weight:500;white-space:nowrap;
+  background:var(--raised);box-shadow:0 0 0 .5px var(--sep-strong),0 .5px 1.5px rgba(0,0,0,.08);color:var(--label)}
+html[data-theme="dark"] .btn:not(.primary){background:#4a4a4e;box-shadow:inset 0 .5px 0 rgba(255,255,255,.12),0 .5px 1px rgba(0,0,0,.4)}
+@media (prefers-color-scheme: dark){html:not([data-theme="light"]) .btn:not(.primary){background:#4a4a4e;box-shadow:inset 0 .5px 0 rgba(255,255,255,.12),0 .5px 1px rgba(0,0,0,.4)}}
+.btn:active{filter:brightness(.94)}
+.btn svg{width:13px;height:13px}
+.btn.primary{background:var(--blue);color:#fff;box-shadow:inset 0 .5px 0 rgba(255,255,255,.18),0 .5px 1.5px rgba(0,60,180,.3)}
+.btn.primary:hover{background:color-mix(in srgb,var(--blue) 90%,#000)}
+.btn.lg{height:32px;padding:0 18px;font-size:13px}
+.btn.xl{height:36px;padding:0 20px;font-size:14px;width:100%}
+.btn.sm{height:22px;padding:0 10px;font-size:12px}
+.btn.plain{background:none;box-shadow:none;color:var(--blue)}
+.btn.plain:hover{background:var(--fill)}
+.btn.danger{color:var(--red-ink)}
+.btn[disabled]{opacity:.45;pointer-events:none}
+.link{color:var(--blue);font-weight:500;font-size:12px;border-radius:4px}
+.link:hover{text-decoration:underline}
+
+/* ───────────────────────── Banner ───────────────────────── */
+.banner{
+  display:flex;align-items:center;gap:14px;padding:12px 14px 12px 14px;margin:10px 0 18px;
+  border-radius:16px;background:var(--group);
+  box-shadow:0 0 0 .5px var(--group-edge),0 4px 16px rgba(0,0,0,.06),0 1px 3px rgba(0,0,0,.05);
+  position:relative;
+}
+.banner-ic{position:relative;flex:none}
+.banner-ic .badge-dot{position:absolute;right:-3px;bottom:-3px;width:17px;height:17px;border-radius:50%;background:var(--orange);color:#fff;display:grid;place-items:center;box-shadow:0 0 0 2px var(--group)}
+.banner-ic .badge-dot svg{width:11px;height:11px}
+.banner-txt{flex:1;min-width:0}
+.banner-txt b{display:block;font-size:13px;font-weight:600;line-height:17px}
+.banner-txt span{display:block;font-size:12px;color:var(--label2);line-height:16px;margin-top:1px}
+.banner-acts{display:flex;gap:8px;align-items:center}
+
+/* ───────────────────────── Avatars ───────────────────────── */
+.av{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;color:#fff;flex:none;box-shadow:inset 0 0 0 .5px rgba(255,255,255,.18),0 .5px 1px rgba(0,0,0,.15)}
+.av svg{width:60%;height:60%}
+.av.codex{background:linear-gradient(180deg,var(--codex-a),var(--codex-b))}
+.av.claude{background:linear-gradient(180deg,var(--claude-a),var(--claude-b))}
+.av.lg{width:40px;height:40px}
+.av.xl{width:52px;height:52px}
+.av.sm{width:20px;height:20px}
+.av.dim{filter:saturate(.4);opacity:.75}
+
+/* ───────────────────────── Summary cards ───────────────────────── */
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:26px}
+.card{container-type:inline-size;background:var(--group);border-radius:14px;box-shadow:0 0 0 .5px var(--group-edge),var(--group-shadow);padding:14px 16px 0;display:flex;flex-direction:column;min-width:0}
+.card-h{display:flex;align-items:center;gap:8px;min-height:22px}
+.card-h h3{margin:0;font-size:13px;font-weight:600}
+.card-h .acc{margin-left:auto;font-size:11px;color:var(--label2);display:flex;align-items:center;gap:5px;white-space:nowrap}
+.card-h .acc.ok{color:var(--green-ink);font-weight:600}
+.numerals{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:12px}
+.numeral small{display:block;font-size:11px;color:var(--label2);line-height:14px;font-weight:500}
+.numeral .big{height:34px;font-family:var(--rounded);font-size:30px;font-weight:600;line-height:34px;letter-spacing:-.4px;font-variant-numeric:tabular-nums;display:flex;align-items:baseline}
+.numeral .big i{font-style:normal;font-size:17px;font-weight:600;color:var(--label2);margin-left:1px;letter-spacing:0}
+.numeral .capsule{margin-top:8px}
+.numeral .cap{display:block;font-size:11px;line-height:14px;color:var(--label2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card-mid{margin-top:12px;display:flex;align-items:center;gap:10px;font-size:11.5px;color:var(--label2);min-height:20px}
+.card-mid .fam{display:flex;align-items:center;gap:6px;flex:1;min-width:0}
+.card-mid .fam b{font-weight:600;color:var(--label);font-size:11.5px}
+.card-mid .fam .capsule{flex:1;height:4px;min-width:20px}
+.card-mid .uf{display:flex;align-items:center;gap:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card-mid .uf svg{width:12px;height:12px;color:var(--purple)}
+.checks{display:flex;gap:12px;flex-wrap:nowrap;overflow:hidden}
+.check{display:flex;align-items:center;gap:4px;white-space:nowrap}
+.check svg{width:13px;height:13px;color:var(--green)}
+.card-f{margin-top:12px;border-top:.5px solid var(--sep);display:flex;align-items:center;gap:6px;height:36px;font-size:11.5px;color:var(--label2);white-space:nowrap;overflow:hidden}
+.card-f svg{width:13px;height:13px;flex:none}
+.card-f b{color:var(--label);font-weight:600}
+.card-f .flow{display:flex;align-items:center;gap:5px}
+.card-f .flow svg{color:var(--label2)}
+.card-f .flow .arr{color:var(--label3);font-size:11px}
+
+@container (max-width: 330px){ .card-f .flow svg{display:none} .card-h .acc{font-size:10.5px} }
+@container (max-width: 290px){ .checks .check:nth-child(3){display:none} .card-h .acc span.long{display:none} .card-mid{font-size:11px} }
+/* Capsule meter (matches the menu-bar popover) */
+.capsule{height:6px;border-radius:999px;background:var(--track);overflow:hidden;position:relative}
+.capsule i{position:absolute;inset:0 auto 0 0;width:var(--v);border-radius:inherit;background:var(--c,var(--green));transform-origin:left center;animation:fill .8s cubic-bezier(.2,.8,.2,1) both}
+.capsule.still i,.scrim.still,.scrim.still .sheet{animation:none !important}
+.capsule.empty{background:repeating-linear-gradient(135deg,var(--track) 0 3px,transparent 3px 6px)}
+@keyframes fill{from{transform:scaleX(0)}}
+
+/* ───────────────────────── Grouped inset lists ───────────────────────── */
+.sect{margin-bottom:22px}
+.sect-h{display:flex;align-items:center;gap:9px;padding:0 4px 8px 4px}
+.sect-h h2{margin:0;font-size:15px;font-weight:600;letter-spacing:-.2px}
+.sect-h .meta{font-size:12px;color:var(--label2)}
+.sect-h .right{margin-left:auto;display:flex;gap:6px;align-items:center}
+.sub-h{font-size:12px;font-weight:600;color:var(--label2);padding:14px 4px 6px;display:flex;align-items:center;gap:6px}
+.group{background:var(--group);border-radius:10px;box-shadow:0 0 0 .5px var(--group-edge),var(--group-shadow);overflow:hidden}
+.foot{font-size:11.5px;color:var(--label2);padding:7px 4px 0;line-height:15px;max-width:720px}
+
+.acct{
+  display:grid;grid-template-columns:28px minmax(150px,1fr) minmax(110px,148px) minmax(110px,148px) 128px 14px;
+  align-items:center;column-gap:14px;padding:10px 12px 10px 14px;min-height:56px;position:relative;width:100%;text-align:left;
+}
+.acct + .acct::before,.mrow + .mrow::before,.erow + .erow::before,.irow + .irow::before{content:"";position:absolute;top:0;right:0;left:56px;height:.5px;background:var(--sep)}
+.acct:hover{background:color-mix(in srgb,var(--fill) 70%,transparent)}
+.acct[aria-selected="true"]{background:color-mix(in srgb,var(--blue) 10%,transparent)}
+.acct-name{min-width:0}
+.acct-name b{display:flex;align-items:center;gap:6px;font-weight:600;font-size:13px;line-height:17px;white-space:nowrap}
+.acct-name small{display:block;font-size:11.5px;color:var(--label2);line-height:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.uf-tag{display:inline-flex;align-items:center;gap:2px;height:16px;padding:0 5px 0 4px;border-radius:5px;font-size:10px;font-weight:600;letter-spacing:.1px;color:var(--purple-ink);background:color-mix(in srgb,var(--purple) 13%,transparent)}
+.uf-tag svg{width:10px;height:10px}
+.mm{min-width:0}
+.mm-top{display:flex;justify-content:space-between;align-items:baseline;font-size:11px;line-height:14px;color:var(--label2);margin-bottom:4px}
+.mm-top b{font-weight:600;color:var(--label);font-size:11.5px}
+.mm-top b.zero{color:var(--red-ink)}
+.mm-top b.na{color:var(--label3);font-weight:500}
+.mm .capsule{height:4px}
+.acct .chev{width:13px;height:13px;color:var(--label3)}
+.acct-msg{grid-column:3 / span 2;display:flex;align-items:center;justify-content:space-between;gap:10px;overflow:hidden;font-size:11.5px;color:var(--label2);white-space:nowrap}
+
+.pill{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 8px 0 7px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap;justify-self:start}
+.pill::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.pill.ready{color:var(--green-ink);background:color-mix(in srgb,var(--green) 14%,transparent)}
+.pill.reserve{color:var(--gray-ink);background:var(--fill2)}
+.pill.reserve::before{background:none;box-shadow:inset 0 0 0 1.5px currentColor}
+.pill.limit{color:var(--orange-ink);background:color-mix(in srgb,var(--orange) 15%,transparent)}
+.pill.signin{color:var(--red-ink);background:color-mix(in srgb,var(--red) 12%,transparent)}
+.pill.off{color:var(--label2);background:var(--fill)}
+
+/* Hub info list */
+.irow{display:flex;align-items:center;gap:12px;min-height:40px;padding:8px 14px;position:relative}
+.irow + .irow::before{left:14px}
+.irow .k{flex:1;min-width:0}
+.irow .v{color:var(--label2);display:flex;align-items:center;gap:6px;white-space:nowrap}
+.irow .v.ok{color:var(--label2)}
+.irow .v svg{width:14px;height:14px}
+.irow .v .g{color:var(--green)}
+.copy{width:24px;height:22px;border-radius:6px;display:grid;place-items:center;color:var(--label2)}
+.copy:hover{background:var(--fill)}
+.copy svg{width:13px;height:13px}
+
+/* ───────────────────────── Inspector ───────────────────────── */
+.inspector{
+  width:0;overflow:hidden;background:var(--inspector);border-left:.5px solid var(--sep);
+  transition:width .32s cubic-bezier(.2,.8,.2,1);height:100vh;
+}
+.app.has-insp .inspector{width:340px}
+.insp-in{width:340px;height:100%;display:flex;flex-direction:column}
+.insp-bar{height:56px;flex:none;display:flex;align-items:center;justify-content:space-between;padding:0 12px 0 20px}
+.insp-bar span{font-size:13px;font-weight:600}
+.insp-body{flex:1;overflow:auto;padding:0 20px 24px}
+.insp-hero{display:flex;flex-direction:column;align-items:center;text-align:center;padding:6px 0 16px}
+.insp-hero h2{margin:10px 0 2px;font-size:17px;font-weight:600;letter-spacing:-.3px}
+.insp-hero p{margin:0 0 9px;font-size:12px;color:var(--label2)}
+.insp-alert{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:10px;background:color-mix(in srgb,var(--red) 9%,transparent);margin-bottom:14px;font-size:12px;line-height:16px}
+.insp-alert svg{width:16px;height:16px;color:var(--red);margin-top:1px}
+.insp-alert b{display:block;font-weight:600}
+.insp-alert span{color:var(--label2)}
+.insp-h{font-size:12px;font-weight:600;color:var(--label2);margin:16px 2px 6px}
+.insp .group{border-radius:10px}
+.q{padding:10px 12px;position:relative}
+.q + .q::before{content:"";position:absolute;top:0;left:12px;right:0;height:.5px;background:var(--sep)}
+.q-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.q-top b{font-weight:500}
+.q-top .pct{font-family:var(--rounded);font-weight:600;font-size:15px}
+.q-top .pct i{font-style:normal;font-size:11px;color:var(--label2);font-family:var(--font);font-weight:500;margin-left:3px}
+.q .capsule{margin:6px 0 5px}
+.q small{display:block;font-size:11px;color:var(--label2)}
+.kv{display:flex;justify-content:space-between;gap:12px;padding:8px 12px;position:relative;font-size:12.5px}
+.kv + .kv::before{content:"";position:absolute;top:0;left:12px;right:0;height:.5px;background:var(--sep)}
+.kv span:first-child{color:var(--label)}
+.kv span:last-child{color:var(--label2);text-align:right}
+.kv .warn{color:var(--orange-ink)}
+.insp-acts{display:flex;flex-direction:column;gap:8px;margin-top:18px}
+.insp-acts .btn{width:100%;height:30px}
+.insp-acts .row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+
+/* ───────────────────────── Models ───────────────────────── */
+.hero-grp{display:flex;align-items:center;gap:14px;padding:16px 16px;margin:10px 0 24px}
+.app-ic{width:42px;height:42px;border-radius:10px;display:grid;place-items:center;color:#fff;flex:none;box-shadow:inset 0 0 0 .5px rgba(255,255,255,.2),0 1px 2px rgba(0,0,0,.15)}
+.app-ic svg{width:24px;height:24px}
+.app-ic.blue{background:linear-gradient(180deg,#5aa2ff,#1667e8)}
+.app-ic.orange{background:linear-gradient(180deg,#ffb040,#ff8a00)}
+.hero-grp .t{flex:1;min-width:0}
+.hero-grp b{display:block;font-size:13px;font-weight:600;line-height:17px}
+.hero-grp span{display:block;font-size:12px;color:var(--label2);line-height:16px;margin-top:2px}
+.hero-grp .r{display:flex;align-items:center;gap:12px;font-size:11.5px;color:var(--label2);white-space:nowrap}
+.mrow{display:grid;grid-template-columns:minmax(180px,1.15fr) minmax(140px,1fr) 104px 40px;align-items:center;column-gap:16px;padding:9px 14px 9px 16px;min-height:50px;position:relative}
+.mrow + .mrow::before{left:16px}
+.mrow b{display:block;font-weight:500;line-height:17px}
+.mrow .id{display:block;font-family:var(--mono);font-size:11px;color:var(--label2);line-height:15px;letter-spacing:0}
+.mrow .served{font-size:12px;color:var(--label2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mrow .served em{font-style:normal;color:var(--label3)}
+.mrow.is-off b{color:var(--label2)}
+.mrow.is-off .id{color:var(--label3)}
+.tier{display:inline-flex;align-items:center;gap:4px;font-size:12px;font-weight:500;white-space:nowrap}
+.tier svg{width:12px;height:12px}
+.tier.uf{color:var(--purple-ink)}
+.tier.fast{color:var(--blue-ink)}
+.tier.std{color:var(--label2)}
+.tier.none{color:var(--label3);font-weight:400}
+.internal{display:inline-block;margin-left:6px;font-size:10px;font-weight:600;color:var(--label2);background:var(--fill2);border-radius:4px;padding:1px 5px;vertical-align:1px}
+/* macOS switch */
+.switch{width:38px;height:22px;border-radius:999px;background:var(--fill2);position:relative;justify-self:end;transition:background .2s;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.06)}
+.switch::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 .5px 1.5px rgba(0,0,0,.3),0 0 0 .5px rgba(0,0,0,.04);transition:transform .22s cubic-bezier(.3,.7,.3,1.2)}
+.switch[aria-checked="true"]{background:var(--blue)}
+.switch[aria-checked="true"]::after{transform:translateX(16px)}
+html[data-theme="dark"] .switch:not([aria-checked="true"]){background:rgba(255,255,255,.16)}
+@media (prefers-color-scheme: dark){html:not([data-theme="light"]) .switch:not([aria-checked="true"]){background:rgba(255,255,255,.16)}}
+.foot.info{display:flex;gap:6px;align-items:flex-start}
+.foot.info svg{width:13px;height:13px;margin-top:1px;flex:none}
+
+/* ───────────────────────── Sign-ins ───────────────────────── */
+.tiles{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:10px 0 24px}
+.tile{display:flex;align-items:center;gap:14px;padding:16px 18px;border-radius:14px;background:var(--group);box-shadow:0 0 0 .5px var(--group-edge),var(--group-shadow)}
+.tile .big{font-family:var(--rounded);font-size:34px;font-weight:600;line-height:38px;letter-spacing:-.5px;min-width:30px}
+.tile .t{flex:1;min-width:0}
+.tile .t b{display:block;font-size:13px;font-weight:600;line-height:17px}
+.tile .t span{display:block;font-size:12px;color:var(--label2);line-height:16px;margin-top:1px}
+.tile.attn .big{color:var(--red-ink)}
+.erow{display:grid;grid-template-columns:28px minmax(0,1fr) auto 52px;align-items:center;column-gap:12px;padding:8px 14px;min-height:48px;position:relative}
+.ev{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;color:#fff}
+.ev svg{width:15px;height:15px}
+.ev.red{background:var(--red)} .ev.green{background:var(--green)} .ev.blue{background:var(--blue)} .ev.gray{background:var(--gray)} .ev.orange{background:var(--orange)} .ev.teal{background:var(--teal)} .ev.indigo{background:var(--indigo)}
+.erow b{display:block;font-weight:500;line-height:17px}
+.erow b.strong{font-weight:600}
+.erow small{display:block;font-size:11.5px;color:var(--label2);line-height:15px}
+.src{font-size:11px;color:var(--label2);background:var(--fill);border-radius:5px;padding:2px 7px;font-weight:500;white-space:nowrap}
+.erow time{text-align:right;color:var(--label2);font-size:12px}
+.day-h{display:flex;align-items:baseline;gap:7px;padding:16px 4px 6px}
+.day-h b{font-size:13px;font-weight:600}
+.day-h span{font-size:12px;color:var(--label3)}
+
+/* ───────────────────────── Traces (Activity Monitor) ───────────────────────── */
+.tbl-wrap{overflow-x:auto;background:var(--group);border-radius:10px;box-shadow:0 0 0 .5px var(--group-edge),var(--group-shadow);overflow:hidden;margin-top:10px}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+thead th{position:sticky;top:0;background:var(--group);text-align:left;font-weight:500;font-size:11.5px;color:var(--label2);height:28px;padding:0;border-bottom:.5px solid var(--sep-strong);white-space:nowrap}
+thead th button{display:flex;align-items:center;gap:4px;width:100%;height:28px;padding:0 10px;text-align:left;border-left:.5px solid var(--sep)}
+thead th:first-child button{border-left:0;padding-left:14px}
+thead th button:hover{background:var(--fill)}
+thead th button svg{width:9px;height:9px;opacity:0}
+thead th[aria-sort] button{color:var(--label);font-weight:600}
+thead th[aria-sort] button svg{opacity:1}
+thead th[aria-sort="ascending"] button svg{transform:rotate(180deg)}
+thead th.r button{justify-content:flex-end}
+tbody td{height:28px;padding:0 10px;white-space:nowrap}
+tbody td:first-child{padding-left:14px}
+tbody tr:nth-child(even){background:var(--alt-row)}
+tbody tr{cursor:default}
+tbody tr:hover{background:color-mix(in srgb,var(--fill2) 70%,transparent)}
+tbody tr[aria-selected="true"]{background:var(--blue);color:#fff}
+tbody tr[aria-selected="true"] *{color:#fff !important}
+td.r{text-align:right}
+td .mono{font-size:11.5px;color:var(--label2)}
+td .model{font-weight:500}
+td .dim{color:var(--label3)}
+.st{font-weight:600;font-variant-numeric:tabular-nums}
+.st.ok{color:var(--green-ink)} .st.warn{color:var(--orange-ink)} .st.err{color:var(--red-ink)}
+.tierc{color:var(--label2)}
+.tierc b{font-weight:500;color:var(--label)}
+.tierc .a{color:var(--label3);margin:0 3px}
+.trans{display:inline-flex;align-items:center;gap:5px;color:var(--label2)}
+.trans svg{width:12px;height:12px}
+.am-panel{margin-top:14px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) minmax(220px,1.6fr);background:var(--group);border-radius:10px;box-shadow:0 0 0 .5px var(--group-edge),var(--group-shadow);overflow:hidden}
+.am-cell{padding:12px 16px;position:relative}
+.am-cell + .am-cell{border-left:.5px solid var(--sep)}
+.am-cell small{display:block;font-size:11px;color:var(--label2);font-weight:500}
+.am-cell b{display:block;font-family:var(--rounded);font-size:22px;font-weight:600;line-height:28px;letter-spacing:-.3px}
+.am-cell b i{font-style:normal;font-size:12px;color:var(--label2);font-family:var(--font);font-weight:500;margin-left:4px;letter-spacing:0}
+.spark{display:flex;align-items:flex-end;gap:2px;height:30px;margin-top:4px}
+.spark span{flex:1;background:color-mix(in srgb,var(--blue) 55%,transparent);border-radius:1.5px 1.5px 0 0;min-height:2px}
+.spark span.e{background:var(--red)}
+
+/* ───────────────────────── Sheets ───────────────────────── */
+.scrim{position:fixed;inset:0;z-index:50;background:var(--scrim);display:flex;justify-content:center;align-items:flex-start;padding-top:64px;animation:fadeIn .2s ease both}
+.scrim.closing{animation:fadeOut .18s ease both}
+@keyframes fadeIn{from{opacity:0}} @keyframes fadeOut{to{opacity:0}}
+.sheet{
+  width:min(520px,calc(100vw - 48px));max-height:calc(100vh - 96px);overflow:auto;
+  border-radius:22px;background:var(--sheet);
+  -webkit-backdrop-filter:blur(40px) saturate(1.8);backdrop-filter:blur(40px) saturate(1.8);
+  box-shadow:0 0 0 .5px rgba(0,0,0,.12),0 24px 64px rgba(0,0,0,.22),0 4px 16px rgba(0,0,0,.08);
+  animation:sheetIn .38s cubic-bezier(.2,.9,.25,1) both;transform-origin:top center;
+}
+html[data-theme="dark"] .sheet{box-shadow:0 0 0 .5px rgba(255,255,255,.12),0 24px 64px rgba(0,0,0,.5)}
+@media (prefers-color-scheme: dark){html:not([data-theme="light"]) .sheet{box-shadow:0 0 0 .5px rgba(255,255,255,.12),0 24px 64px rgba(0,0,0,.5)}}
+.scrim.closing .sheet{animation:sheetOut .2s ease both}
+@keyframes sheetIn{from{opacity:0;transform:translateY(-18px) scale(.98)}}
+@keyframes sheetOut{to{opacity:0;transform:translateY(-10px) scale(.985)}}
+.sheet:focus{outline:none}
+.sheet.wide{width:min(720px,calc(100vw - 48px))}
+.sh-body{padding:26px 28px 6px}
+.sh-head{display:flex;flex-direction:column;align-items:center;text-align:center}
+.sh-head h2{margin:12px 0 4px;font-size:17px;font-weight:600;letter-spacing:-.3px}
+.sh-head p{margin:0;font-size:12.5px;color:var(--label2);max-width:380px;line-height:17px}
+.av-key{position:relative}
+.av-key .k{position:absolute;right:-4px;bottom:-4px;width:22px;height:22px;border-radius:50%;background:var(--blue);display:grid;place-items:center;color:#fff;box-shadow:0 0 0 2.5px var(--sheet)}
+.av-key .k svg{width:12px;height:12px}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);margin:22px 0 18px;position:relative}
+.step{display:flex;flex-direction:column;align-items:center;gap:7px;font-size:11.5px;color:var(--label2);text-align:center;position:relative}
+.step::before{content:"";position:absolute;top:11px;right:50%;width:100%;height:2px;background:var(--track);z-index:0}
+.step:first-child::before{display:none}
+.step.done::before,.step.cur::before{background:var(--blue)}
+.step .c{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;background:var(--group);box-shadow:inset 0 0 0 1.5px var(--label4);position:relative;z-index:1;font-size:11px;font-weight:600;color:var(--label3)}
+html[data-theme="dark"] .step:not(.done) .c{background:#3a3a3d}
+@media (prefers-color-scheme: dark){html:not([data-theme="light"]) .step:not(.done) .c{background:#3a3a3d}}
+.step.done .c{background:var(--blue);box-shadow:none;color:#fff}
+.step.done .c svg{width:13px;height:13px}
+.step.cur .c{background:var(--group);box-shadow:inset 0 0 0 2px var(--blue);color:var(--blue)}
+.step.cur .c::after{content:"";position:absolute;inset:-5px;border-radius:50%;border:2px solid var(--blue);opacity:.25;animation:ring 1.8s ease-out infinite}
+@keyframes ring{from{transform:scale(.8);opacity:.45}to{transform:scale(1.25);opacity:0}}
+.step.cur{color:var(--label);font-weight:600}
+.waiting{display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:12px;background:var(--fill);margin-bottom:16px;font-size:12px;line-height:16px}
+.waiting b{display:block;font-weight:600;font-size:12.5px}
+.waiting span{color:var(--label2)}
+.spinner{width:18px;height:18px;flex:none;animation:spin 1s steps(8) infinite}
+.sh-acts{display:flex;flex-direction:column;gap:8px}
+.disclose{display:flex;align-items:center;justify-content:center;gap:5px;height:30px;border-radius:999px;color:var(--blue);font-weight:500;width:100%}
+.disclose:hover{background:var(--fill)}
+.disclose svg{width:11px;height:11px;transition:transform .2s}
+.disclose[aria-expanded="true"] svg{transform:rotate(90deg)}
+.manual{display:grid;grid-template-rows:0fr;transition:grid-template-rows .3s cubic-bezier(.2,.8,.2,1)}
+.manual.open{grid-template-rows:1fr}
+.manual > div{overflow:hidden}
+.manual-in{padding:6px 0 4px;display:flex;flex-direction:column;gap:10px}
+.mstep{display:flex;gap:10px;align-items:flex-start;font-size:12.5px}
+.mstep .n{width:18px;height:18px;border-radius:50%;background:var(--fill2);font-size:10.5px;font-weight:600;display:grid;place-items:center;flex:none;margin-top:1px;color:var(--label2)}
+.mstep .body{flex:1;min-width:0}
+.field{width:100%;height:28px;border-radius:7px;border:0;padding:0 9px;background:var(--group);box-shadow:inset 0 0 0 .5px var(--sep-strong),inset 0 .5px 1px rgba(0,0,0,.05);font-family:var(--mono);font-size:11.5px;margin-top:6px}
+.field::placeholder{color:var(--label3)}
+.field:focus{box-shadow:inset 0 0 0 .5px var(--sep-strong),0 0 0 3px var(--focus)}
+.sh-foot{display:flex;align-items:center;gap:10px;padding:14px 20px 16px 28px;margin-top:14px;border-top:.5px solid var(--sep)}
+.countdown{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--label2);margin-right:auto}
+.countdown svg{width:18px;height:18px}
+.countdown b{color:var(--label);font-weight:600;font-variant-numeric:tabular-nums}
+.form-row{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:12px;padding:10px 14px;position:relative}
+.form-row + .form-row::before{content:"";position:absolute;top:0;left:14px;right:0;height:.5px;background:var(--sep)}
+.form-row label{font-weight:500}
+.form-row .field{margin:0;font-family:var(--font);font-size:13px}
+.form-row .seg{height:28px;justify-self:start}
+.form-row .seg button{height:24px;font-size:12px}
+.form-row .popup{height:26px;justify-self:start}
+.form-row .popup select{height:26px;background:var(--raised);box-shadow:0 0 0 .5px var(--sep-strong),0 .5px 1.5px rgba(0,0,0,.08);border-radius:999px}
+
+/* Trace detail */
+.td-head{display:flex;align-items:center;gap:12px;padding:20px 22px 14px}
+.td-head .t{flex:1;min-width:0}
+.td-head h2{margin:0;font-size:15px;font-weight:600;font-family:var(--mono);letter-spacing:-.2px}
+.td-head p{margin:2px 0 0;font-size:12px;color:var(--label2)}
+.td-grid{display:grid;grid-template-columns:repeat(4,1fr);margin:0 22px;border-radius:10px;background:var(--fill);}
+.td-grid div{padding:9px 12px}
+.td-grid div + div{border-left:.5px solid var(--sep)}
+.td-grid small{display:block;font-size:11px;color:var(--label2)}
+.td-grid b{display:block;font-weight:500;font-size:12.5px;white-space:nowrap}
+.code-h{display:flex;align-items:baseline;gap:8px;margin:16px 24px 6px}
+.code-h b{font-size:12px;font-weight:600}
+.code-h span{font-size:11.5px;color:var(--label2)}
+.code{margin:0 22px;border-radius:10px;background:var(--code-bg);box-shadow:inset 0 0 0 .5px var(--sep);padding:12px 14px;font-family:var(--mono);font-size:11.5px;line-height:17px;white-space:pre;overflow:auto;max-height:280px;letter-spacing:0}
+.code .k{color:#b0368a} .code .s{color:#c41a16} .code .n{color:#1c00cf} .code .c{color:var(--label3)} .code .h{color:var(--label2)} .code .sse{color:var(--blue-ink)}
+html[data-theme="dark"] .code .k{color:#ff7ab2} html[data-theme="dark"] .code .s{color:#fc6a5d} html[data-theme="dark"] .code .n{color:#d0bf69}
+@media (prefers-color-scheme: dark){html:not([data-theme="light"]) .code .k{color:#ff7ab2} html:not([data-theme="light"]) .code .s{color:#fc6a5d} html:not([data-theme="light"]) .code .n{color:#d0bf69}}
+
+/* Toast */
+.toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:60;padding:8px 14px;border-radius:999px;font-size:12.5px;font-weight:500;display:flex;gap:7px;align-items:center;animation:toast 2.6s cubic-bezier(.2,.8,.2,1) both}
+.toast svg{width:14px;height:14px;color:var(--green)}
+@keyframes toast{0%{opacity:0;transform:translate(-50%,8px)}10%,85%{opacity:1;transform:translate(-50%,0)}100%{opacity:0}}
+
+/* ───────────────────────── Responsive ───────────────────────── */
+@media (max-width: 1240px){
+  .app{grid-template-columns:232px minmax(0,1fr) 0}
+  .inspector{position:absolute;right:8px;top:8px;bottom:8px;height:auto;border-radius:16px;border:0;z-index:20;
+    box-shadow:0 0 0 .5px var(--group-edge),0 18px 50px rgba(0,0,0,.18);transition:width .32s cubic-bezier(.2,.8,.2,1)}
+  .app.has-insp .inspector{width:340px}
+}
+@media (max-width: 1180px){
+  .page{padding-left:22px;padding-right:22px}
+  .acct{grid-template-columns:28px minmax(110px,1fr) 104px 104px 124px 12px;column-gap:12px}
+  .search{width:170px}
+  .am-panel{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .am-panel .am-graph{display:none}
+  .card{padding:13px 14px 0}
+  .numeral .big{font-size:27px}
+}
+@media (max-width: 1080px){
+  .tb-title p{display:none}
+  .col-id{display:none}
+  tbody td,thead th button{padding-left:8px;padding-right:8px}
+  thead th:first-child button,tbody td:first-child{padding-left:12px}
+  .trans span.lbl{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+  .search{width:150px}
+}
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{animation-duration:.001ms !important;animation-iteration-count:1 !important;transition-duration:.001ms !important;scroll-behavior:auto !important}
+}
+</style>
+</head>
+<body>
+
+<!-- SF Symbols-style icon sprite -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-pool" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3.6 3.6 7.9 12 12.2l8.4-4.3Z"/><path d="m3.6 12 8.4 4.3 8.4-4.3"/><path d="m3.6 16 8.4 4.3 8.4-4.3"/></symbol>
+    <symbol id="i-models" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M12 2.9 19.8 7.3v9.4L12 21.1l-7.8-4.4V7.3Z"/><path d="m4.4 7.4 7.6 4.3 7.6-4.3M12 11.7v9.2"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><circle cx="8" cy="12" r="4.2"/><path d="M12.2 12h8.3M17.4 12v3.2M20.4 12v2.4"/><circle cx="7.4" cy="12" r=".6" fill="currentColor"/></symbol>
+    <symbol id="i-traces" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M2.6 12.5h3.8l2.1-5.6 3.6 11 2.9-8 1.6 2.6h4.8"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.3"/><path d="m15.3 15.3 5 5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19.4 12.6A7.5 7.5 0 1 1 17 6.4"/><path d="M17.6 2.9v4h-4"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m9.5 5.5 6.5 6.5-6.5 6.5"/></symbol>
+    <symbol id="i-chev-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 9 6.5 6.5L18.5 9"/></symbol>
+    <symbol id="i-updown" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 9.5 12 5l4.5 4.5M7.5 14.5 12 19l4.5-4.5"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m7 7 10 10M17 7 7 17"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 12.5 4.2 4.2 8.8-9.4"/></symbol>
+    <symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="currentColor"/><path d="m7.6 12.3 3 3 5.8-6.2" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-exclaim" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 5.5v8"/><circle cx="12" cy="18.3" r=".7" fill="currentColor"/></symbol>
+    <symbol id="i-warn-fill" viewBox="0 0 24 24"><path d="M10.3 3.9a2 2 0 0 1 3.4 0l8 13.9a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3Z" fill="currentColor"/><path d="M12 9v5" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="17.2" r="1.2" fill="#fff"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.6"/><path d="M12 7v5l3.2 2"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13.4 2.2 4.6 13.3c-.3.4 0 .9.4.9h5.8l-1.3 7.5c-.1.5.6.8.9.4l8.8-11.1c.3-.4 0-.9-.4-.9h-5.8l1.3-7.5c.1-.5-.6-.8-.9-.4Z" fill="currentColor"/></symbol>
+    <symbol id="i-gauge" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3.8 16.5a8.4 8.4 0 1 1 16.4 0"/><path d="m12 15 4.2-5"/><circle cx="12" cy="15.2" r="1.4" fill="currentColor"/></symbol>
+    <symbol id="i-ext" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 16.5 16.5 7.5M9 7.5h7.5V15"/></symbol>
+    <symbol id="i-laptop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><rect x="4.6" y="5.6" width="14.8" height="10" rx="1.6"/><path d="M2.4 18.4h19.2"/></symbol>
+    <symbol id="i-studio" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><rect x="4.5" y="8" width="15" height="10.5" rx="2.4"/><path d="M8.5 14.6h2.4"/><path d="M5.3 9.6h13.4" opacity=".55"/></symbol>
+    <symbol id="i-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><rect x="3.2" y="9" width="17.6" height="6.8" rx="2.2"/><circle cx="17.2" cy="12.5" r=".7" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-mini-fill" viewBox="0 0 24 24"><rect x="2.5" y="10.5" width="19" height="7.6" rx="2.8" fill="currentColor" opacity=".55"/><rect x="2.5" y="6.2" width="19" height="9.4" rx="3.4" fill="currentColor"/><circle cx="12" cy="10.9" r="1.6" fill="none" stroke="#000" stroke-opacity=".14" stroke-width=".9"/><circle cx="18" cy="16.9" r=".6" fill="#8ff0a0"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14.6A8.6 8.6 0 0 1 9.4 3.5a8.6 8.6 0 1 0 11.1 11.1Z" fill="currentColor"/></symbol>
+    <symbol id="i-auto" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 3.6a8.4 8.4 0 0 1 0 16.8Z" fill="currentColor"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="8.5" y="8.5" width="11" height="11" rx="2.2"/><path d="M15.5 5.6V5a1.9 1.9 0 0 0-1.9-1.9H6.1A2 2 0 0 0 4.1 5v7.5a1.9 1.9 0 0 0 1.9 1.9h.6"/></symbol>
+    <symbol id="i-renew" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.6 10.4a7.6 7.6 0 0 1 13.6-3l1.3 1.5"/><path d="M19.6 4.6v4.4h-4.4"/><path d="M19.4 13.6a7.6 7.6 0 0 1-13.6 3l-1.3-1.5"/><path d="M4.4 19.4V15h4.4"/></symbol>
+    <symbol id="i-person-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9.5" cy="8" r="3.6"/><path d="M3 19.5c.7-3.3 3.3-5.2 6.5-5.2 1.7 0 3.2.5 4.3 1.5"/><path d="M18.5 13v6M15.5 16h6"/></symbol>
+    <symbol id="i-timer" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13.5" r="7.5"/><path d="M12 9.5v4.2M9.8 2.8h4.4"/></symbol>
+    <symbol id="i-seal" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6.8 12.4 3.4 3.4 7-7.4"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8.5 6.3v11.4c0 .7.8 1.1 1.3.7l8.4-5.7c.5-.3.5-1.1 0-1.4L9.8 5.6c-.5-.4-1.3 0-1.3.7Z" fill="currentColor"/></symbol>
+    <symbol id="i-arrow-in" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5v12M6.5 11.5l5.5 5.5 5.5-5.5"/><path d="M5 20h14"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.8"/><path d="M12 11v5.4"/><circle cx="12" cy="7.8" r=".6" fill="currentColor"/></symbol>
+    <symbol id="i-ws" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h14l-3.5-3.5M20 15H6l3.5 3.5"/></symbol>
+    <symbol id="i-http" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15l-4-4M19 12l-4 4"/></symbol>
+    <symbol id="i-ellipsis" viewBox="0 0 24 24" fill="currentColor"><circle cx="6" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18" cy="12" r="1.7"/></symbol>
+    <symbol id="i-codex" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="m6.5 8 4.2 4-4.2 4"/><path d="M12.8 16.2h5"/></symbol>
+    <symbol id="i-claude" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 3.6v5.2M12 15.2v5.2M3.6 12h5.2M15.2 12h5.2M6.1 6.1l3.5 3.5M14.4 14.4l3.5 3.5M6.1 17.9l3.5-3.5M14.4 9.6l3.5-3.5"/></symbol>
+    <symbol id="i-sidebar-reserve" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="4" y="5" width="16" height="14" rx="3"/><path d="M10 9.5v5M14 9.5v5"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 12a7.8 7.8 0 1 0 2.3-5.5L4 9"/><path d="M4 4.5V9h4.5"/><path d="M12 8v4.3l2.8 1.7"/></symbol>
+    <symbol id="i-spinner" viewBox="0 0 24 24" fill="currentColor"><rect x="11" y="2" width="2" height="6" rx="1" opacity="1"/><rect x="11" y="2" width="2" height="6" rx="1" transform="rotate(45 12 12)" opacity=".85"/><rect x="11" y="2" width="2" height="6" rx="1" transform="rotate(90 12 12)" opacity=".72"/><rect x="11" y="2" width="2" height="6" rx="1" transform="rotate(135 12 12)" opacity=".6"/><rect x="11" y="2" width="2" height="6" rx="1" transform="rotate(180 12 12)" opacity=".48"/><rect x="11" y="2" width="2" height="6" rx="1" transform="rotate(225 12 12)" opacity=".36"/><rect x="11" y="2" width="2" height="6" rx="1" transform="rotate(270 12 12)" opacity=".26"/><rect x="11" y="2" width="2" height="6" rx="1" transform="rotate(315 12 12)" opacity=".18"/></symbol>
+  </defs>
+</svg>
+
+<div class="app" id="app">
+  <div class="side-col">
+    <aside class="sidebar" aria-label="Sidebar">
+      <div class="hub-id">
+        <div class="hub-icon"><svg><use href="#i-mini-fill"/></svg></div>
+        <div>
+          <b>Mini</b>
+          <small><span class="dot live" aria-hidden="true"></span>Online</small>
+        </div>
+      </div>
+      <nav class="nav" aria-label="Sections" id="nav">
+        <button data-page="pool"><svg><use href="#i-pool"/></svg>Pool</button>
+        <button data-page="models"><svg><use href="#i-models"/></svg>Models</button>
+        <button data-page="signins"><svg><use href="#i-key"/></svg>Sign-ins<span class="badge" aria-label="1 needs attention">1</span></button>
+        <button data-page="traces"><svg><use href="#i-traces"/></svg>Traces</button>
+      </nav>
+      <div class="side-h">Devices · last 24 h</div>
+      <div class="devices">
+        <div class="device"><svg><use href="#i-laptop"/></svg><div><b>MacBook Pro</b><small>Codex desktop, Claude Code</small></div></div>
+        <div class="device"><svg><use href="#i-studio"/></svg><div><b>Mac Studio</b><small>Codex CLI, Claude Code</small></div></div>
+        <div class="device"><svg><use href="#i-mini"/></svg><div><b>Mini</b><small>Codex CLI</small></div></div>
+      </div>
+      <div class="side-foot">
+        <span class="dir-tag">Direction 2 · Companion</span>
+        <div class="theme-seg" role="group" aria-label="Appearance">
+          <button data-theme-set="auto" aria-label="Automatic appearance" title="Automatic"><svg><use href="#i-auto"/></svg></button>
+          <button data-theme-set="light" aria-label="Light appearance" title="Light"><svg><use href="#i-sun"/></svg></button>
+          <button data-theme-set="dark" aria-label="Dark appearance" title="Dark"><svg><use href="#i-moon"/></svg></button>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <div class="main">
+    <header class="toolbar" id="toolbar"></header>
+    <div class="scroll" id="scroll"><div class="page" id="page"></div></div>
+  </div>
+
+  <aside class="inspector insp" id="inspector" aria-label="Account inspector"></aside>
+</div>
+<div id="overlay"></div>
+
+<script>
+/* ───────────────────────── Fixture data ───────────────────────── */
+const ACCOUNTS = [
+  {id:'duke-pro', p:'codex', name:'Duke Pro', plan:'Pro', w:25, state:'ready', uf:true,
+   s:{v:62, at:'15:10', rel:'in 38 min'}, wk:{v:71, at:'Sat Nov 7, 09:00', rel:'in 2 d 18 h'},
+   last:'Oct 28', exp:'Nov 11', expRel:'in 7 days', reauths:1, models:9},
+  {id:'pro-lite', p:'codex', name:'Pro Lite', plan:'Pro Lite', w:5, state:'limit',
+   s:{v:0, at:'15:48', rel:'in 1 h 16 min'}, wk:{v:23, at:'Fri Nov 6, 22:00', rel:'in 2 d 7 h'},
+   last:'Oct 30', exp:'Nov 13', expRel:'in 9 days', reauths:0, models:9},
+  {id:'team-seat', p:'codex', name:'Team Seat', plan:'Team', w:1, state:'ready',
+   s:{v:18, at:'15:05', rel:'in 33 min'}, wk:{v:44, at:'Sun Nov 8, 11:30', rel:'in 3 d 21 h'},
+   last:'Oct 19', exp:'Nov 9', expRel:'in 5 days', reauths:2, models:8},
+  {id:'plus-personal', p:'codex', name:'Plus Personal', plan:'Plus', w:1, state:'reserve',
+   s:{v:100, at:null, rel:'Not in use'}, wk:{v:92, at:'Mon Nov 9, 08:00', rel:'in 4 d 17 h'},
+   last:'Oct 12', exp:'Nov 12', expRel:'in 8 days', reauths:0, models:8},
+  {id:'claude-max', p:'claude', name:'Claude Max', plan:'Max 20×', w:25, state:'ready',
+   s:{v:54, at:'16:40', rel:'in 2 h 8 min'}, wk:{v:66, at:'Thu Nov 5, 18:00', rel:'in 1 d 3 h'},
+   opus:80, sonnet:71, last:'Nov 2', exp:'Nov 9', expRel:'in 5 days', reauths:1, models:3},
+  {id:'claude-pro', p:'claude', name:'Claude Pro', plan:'Pro', w:1, state:'signin',
+   since:'11:07', sinceRel:'3 h 25 min ago', last:'Oct 21', exp:'Expired', expRel:'', reauths:3, models:0},
+  {id:'claude-spare', p:'claude', name:'Claude Spare', plan:'Pro', w:1, state:'reserve',
+   s:{v:100, at:null, rel:'Not in use'}, wk:{v:97, at:'Tue Nov 10, 07:00', rel:'in 5 d 16 h'},
+   last:'Oct 25', exp:'Nov 15', expRel:'in 11 days', reauths:0, models:3},
+];
+const STATE_LABEL = {ready:'Ready', reserve:'Reserve', limit:'At limit', signin:'Sign-in required'};
+
+const MODELS = [
+  {p:'codex', name:'GPT 6 Astra', id:'gpt-6-astra', on:true, tier:'uf', by:'Duke Pro, Pro Lite, Team Seat'},
+  {p:'codex', name:'GPT 6.1 Sol', id:'gpt-6.1-sol', on:true, tier:'uf', by:'Duke Pro, Pro Lite, Team Seat'},
+  {p:'codex', name:'GPT 6.1 Terra', id:'gpt-6.1-terra', on:true, tier:'fast', by:'Duke Pro, Pro Lite, Team Seat'},
+  {p:'codex', name:'GPT 6 Luna', id:'gpt-6-luna', on:true, tier:'fast', by:'Duke Pro, Pro Lite, Team Seat'},
+  {p:'codex', name:'GPT 6 Sol', id:'gpt-6-sol', on:false},
+  {p:'codex', name:'GPT 5.6 Sol', id:'gpt-5.6-sol', on:false},
+  {p:'codex', name:'GPT 5.6 Terra', id:'gpt-5.6-terra', on:false},
+  {p:'codex', name:'GPT 5.6 Luna', id:'gpt-5.6-luna', on:false},
+  {p:'codex', name:'GPT Image 2', id:'gpt-image-2', on:true, tier:'std', by:'Duke Pro, Pro Lite'},
+  {p:'codex', name:'Codex Auto Review', id:'codex-auto-review', on:true, tier:'std', by:'Duke Pro, Pro Lite, Team Seat', internal:true},
+  {p:'claude', name:'Claude Opus 5.5', id:'claude-opus-5-5', on:true, tier:'std', by:'Claude Max'},
+  {p:'claude', name:'Claude Sonnet 5.5', id:'claude-sonnet-5-5', on:true, tier:'fast', by:'Claude Max'},
+  {p:'claude', name:'Claude Haiku 5.5', id:'claude-haiku-5-5', on:true, tier:'std', by:'Claude Max'},
+  {p:'claude', name:'Claude Fable 5', id:'claude-fable-5', on:false},
+  {p:'claude', name:'Claude Fable 5.1', id:'claude-fable-5-1', on:false},
+  {p:'claude', name:'Claude Opus 5', id:'claude-opus-5', on:false},
+];
+
+const EVENTS = [
+  {day:'Today', sub:'Wednesday, Nov 4', t:'11:07', acct:'Claude Pro', title:'Reauthentication needed', detail:'Refresh token rejected by provider', src:'Proxy', ic:'exclaim', c:'red', strong:true},
+  {day:'Today', sub:'Wednesday, Nov 4', t:'09:58', acct:'Duke Pro', title:'Token refresh reported', detail:'Access token rotated', src:'Proxy', ic:'renew', c:'gray'},
+  {day:'Yesterday', sub:'Tuesday, Nov 3', t:'22:14', acct:'Team Seat', title:'Access token expired', detail:'Renewed automatically at 22:15', src:'Proxy', ic:'clock', c:'teal'},
+  {day:'Nov 2', sub:'Monday', t:'16:20', acct:'Claude Max', title:'Reauthenticated', detail:'Back in the pool', src:'Mac app', ic:'seal', c:'green', strong:true},
+  {day:'Nov 2', sub:'Monday', t:'16:19', acct:'Claude Max', title:'Provider sign-in received', detail:'Callback accepted by Mini', src:'Mac app', ic:'arrow-in', c:'blue'},
+  {day:'Nov 2', sub:'Monday', t:'16:18', acct:'Claude Max', title:'Reauthentication started', detail:'Five-minute sign-in window opened', src:'Web UI', ic:'play', c:'gray'},
+  {day:'Oct 30', sub:'Friday', t:'10:02', acct:'Pro Lite', title:'Account added', detail:'Joined the Codex pool · weight 5', src:'Web UI', ic:'person-plus', c:'indigo'},
+  {day:'Oct 28', sub:'Wednesday', t:'08:41', acct:'Duke Pro', title:'Reauthenticated', detail:'Back in the pool', src:'Mac menu', ic:'seal', c:'green'},
+  {day:'Oct 27', sub:'Tuesday', t:'19:30', acct:'Team Seat', title:'Sign-in window expired', detail:'No callback within five minutes', src:'Web UI', ic:'timer', c:'orange'},
+  {day:'Oct 21', sub:'Wednesday', t:'13:12', acct:'Claude Pro', title:'Reauthenticated', detail:'Back in the pool', src:'Web UI', ic:'seal', c:'green'},
+];
+
+const TRACES = [
+  {id:'tr_9c41e2', t:'14:32:08', model:'gpt-6.1-sol', path:'/v1/responses', acct:'Duke Pro', st:200, req:'ultrafast', up:'default', tr:'WebSocket', p:'codex'},
+  {id:'tr_9c41d7', t:'14:31:55', model:'claude-sonnet-5-5', path:'/v1/messages', acct:'Claude Max', st:200, req:'auto', up:'default', tr:'HTTP', p:'claude'},
+  {id:'tr_9c41c0', t:'14:31:40', model:'gpt-6-astra', path:'/v1/responses', acct:'Duke Pro', st:200, req:'priority', up:'priority', tr:'WebSocket', p:'codex'},
+  {id:'tr_9c41a8', t:'14:31:12', model:'gpt-6.1-terra', path:'/v1/responses', acct:'Team Seat', st:200, req:'default', up:'default', tr:'HTTP', p:'codex'},
+  {id:'tr_9c4193', t:'14:30:58', model:'claude-opus-5-5', path:'/v1/messages', acct:'Claude Max', st:529, req:'auto', up:'default', tr:'HTTP', p:'claude'},
+  {id:'tr_9c4187', t:'14:30:31', model:'gpt-6-luna', path:'/v1/responses', acct:'Pro Lite', st:429, req:'default', up:null, tr:'HTTP', p:'codex'},
+  {id:'tr_9c4186', t:'14:30:30', model:'gpt-6-luna', path:'/v1/responses', acct:'Team Seat', st:200, req:'default', up:'default', tr:'HTTP', p:'codex'},
+  {id:'tr_9c4161', t:'14:29:47', model:null, path:'/v1/models', acct:null, st:200, req:null, up:null, tr:'HTTP', p:'any'},
+  {id:'tr_9c40f2', t:'14:28:02', model:'gpt-6.1-sol', path:'/v1/responses', acct:'Duke Pro', st:200, req:'ultrafast', up:'default', tr:'WebSocket', p:'codex'},
+  {id:'tr_9c40b5', t:'14:27:19', model:'claude-haiku-5-5', path:'/v1/messages', acct:'Claude Max', st:200, req:'auto', up:'default', tr:'HTTP', p:'claude'},
+];
+
+/* ───────────────────────── State ───────────────────────── */
+const S = {page:'pool', filter:'all', mFilter:'all', tFilter:'all', tTier:'any', tModel:'any', acctFilter:'all',
+           q:'', sel:null, traceSel:null, sort:{k:'t', dir:'desc'}, models:MODELS.map(m=>m.on), boot:true};
+
+const $ = (s,el=document)=>el.querySelector(s);
+const ic = (id,cls='')=>`<svg class="${cls}" aria-hidden="true"><use href="#i-${id}"/></svg>`;
+const esc = s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const av = (p,cls='')=>`<span class="av ${p} ${cls}" aria-hidden="true">${ic(p)}</span>`;
+const fillColor = v => v<=0 ? 'var(--red)' : v<25 ? 'var(--orange)' : 'var(--green)';
+const capsule = (v, c, extra='') => `<div class="capsule ${extra} ${S.boot?'still':''}" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${v}"><i style="--v:${v}%;--c:${c||fillColor(v)}"></i></div>`;
+
+/* ───────────────────────── Theme ───────────────────────── */
+function setTheme(t, persist=true){
+  if(t==='auto') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme', t);
+  document.querySelectorAll('[data-theme-set]').forEach(b=>b.setAttribute('aria-pressed', String(b.dataset.themeSet===t)));
+}
+
+/* ───────────────────────── Toolbar ───────────────────────── */
+const TITLES = {
+  pool:['Pool', `7 accounts <span class="arrow">→</span> Mini <span class="arrow">→</span> 3 devices`],
+  models:['Models',()=>`${S.models.filter(Boolean).length} of 16 on · one catalog for every device`],
+  signins:['Sign-ins','Tracking since Sep 30, 2026'],
+  traces:['Traces','Last import 14:32 · ClickHouse'],
+};
+function seg(name, cur, opts){
+  return `<div class="seg" role="group" aria-label="${name}">${opts.map(([v,l])=>`<button data-seg="${name}" data-v="${v}" aria-pressed="${v===cur}">${l}</button>`).join('')}</div>`;
+}
+function popup(name, cur, opts, label){
+  return `<label class="popup glass"><span class="sr">${label}</span><select data-popup="${name}">${opts.map(([v,l])=>`<option value="${v}" ${v===cur?'selected':''}>${l}</option>`).join('')}</select>${ic('updown')}</label>`;
+}
+const search = ph => `<label class="search glass">${ic('search')}<span class="sr">Search</span><input id="q" type="search" placeholder="${ph}" value="${esc(S.q)}" autocomplete="off"></label>`;
+function renderToolbar(){
+  const [t,subv] = TITLES[S.page]; const sub = typeof subv==='function'?subv():subv;
+  let mid = '';
+  if(S.page==='pool') mid = seg('filter', S.filter, [['all','All'],['codex','Codex'],['claude','Claude']]) + search('Search') +
+    `<div class="tb-group glass"><button class="tb-btn" id="refresh" aria-label="Refresh" title="Refresh">${ic('refresh')}</button><span class="tb-div"></span><button class="tb-btn" data-action="add" aria-label="Add Account" title="Add Account">${ic('plus')}</button></div>`;
+  if(S.page==='models') mid = seg('mFilter', S.mFilter, [['all','All'],['codex','Codex'],['claude','Claude']]) + search('Search') +
+    `<div class="tb-group glass"><button class="tb-btn" id="refresh" aria-label="Refresh Catalog" title="Refresh Catalog">${ic('refresh')}</button></div>`;
+  if(S.page==='signins') mid = popup('acctFilter', S.acctFilter, [['all','All Accounts'], ...ACCOUNTS.map(a=>[a.name,a.name])], 'Account') + search('Search');
+  if(S.page==='traces') mid = seg('tFilter', S.tFilter, [['all','All'],['codex','Codex'],['claude','Claude']]) +
+    popup('tTier', S.tTier, [['any','Any Tier'],['ultrafast','Ultrafast'],['priority','Priority'],['default','Default'],['auto','Auto']], 'Tier') +
+    popup('tModel', S.tModel, [['any','Any Model'], ...[...new Set(TRACES.filter(x=>x.model).map(x=>x.model))].map(m=>[m,m])], 'Model') + search('Search') +
+    `<div class="tb-group glass"><button class="tb-btn" id="refresh" aria-label="Refresh" title="Refresh">${ic('refresh')}</button></div>`;
+  $('#toolbar').innerHTML = `<div class="tb-title"><h1>${t}</h1><p>${sub}</p></div>${mid}`;
+}
+
+/* ───────────────────────── Pool ───────────────────────── */
+function acctRow(a){
+  const sub = {
+    ready: `${a.plan} · weight ${a.w}`,
+    limit: `${a.plan} · weight ${a.w} · back at ${a.s?.at}`,
+    reserve: `${a.plan} · weight ${a.w} · standing by`,
+    signin: `${a.plan} · weight ${a.w} · signed out since ${a.since}`,
+  }[a.state];
+  const mm = (label, q, dim) => {
+    const c = dim ? 'var(--gray)' : fillColor(q.v);
+    return `<div class="mm"><div class="mm-top"><span>${label}</span><b class="${q.v===0?'zero':''}">${q.v}%</b></div>${capsule(q.v,c)}</div>`;
+  };
+  const meters = a.state==='signin'
+    ? `<div class="acct-msg"><span>Quota unknown</span><span class="btn sm primary" data-action="signin" role="button" tabindex="0">Sign In…</span></div>`
+    : mm('Session', a.s, a.state==='reserve') + mm('Weekly', a.wk, a.state==='reserve');
+  return `<div class="acct" role="button" tabindex="0" data-acct="${a.id}" aria-selected="${S.sel===a.id}">
+    ${av(a.p, a.state==='reserve'?'dim':'')}
+    <div class="acct-name"><b>${a.name}${a.uf?` <span class="uf-tag">${ic('bolt')}Ultrafast</span>`:''}</b><small>${sub}</small></div>
+    ${meters}
+    <span class="pill ${a.state}">${STATE_LABEL[a.state]}</span>
+    ${ic('chev','chev')}
+  </div>`;
+}
+function provSection(p){
+  const all = ACCOUNTS.filter(a=>a.p===p && match(a.name+' '+a.plan));
+  const reg = all.filter(a=>a.state!=='reserve'), res = all.filter(a=>a.state==='reserve');
+  if(!all.length) return '';
+  const name = p==='codex'?'Codex':'Claude';
+  const meta = p==='codex' ? 'ChatGPT seats · 4 accounts' : 'Claude seats · 3 accounts';
+  return `<section class="sect" data-prov="${p}">
+    <div class="sect-h">${av(p,'sm')}<h2>${name}</h2><span class="meta">${meta}</span>
+      <div class="right"><button class="btn sm" data-action="add" data-prov="${p}">${ic('plus')}Add Account…</button></div></div>
+    ${reg.length?`<div class="group" role="list">${reg.map(acctRow).join('')}</div>`:''}
+    ${res.length?`<div class="sub-h">Reserve</div><div class="group">${res.map(acctRow).join('')}</div>
+    <p class="foot">Reserve seats take work only when every regular ${name} seat is at its limit or signed out. They don’t count toward pool capacity.</p>`:''}
+  </section>`;
+}
+function match(s){ return !S.q || s.toLowerCase().includes(S.q.toLowerCase()); }
+function renderPool(){
+  const prov = S.filter;
+  const hubCard = `<article class="card" aria-label="Hub status">
+    <div class="card-h"><span class="av sm" style="background:linear-gradient(180deg,#5a9bff,#1e64e6)">${ic('mini-fill')}</span><h3>Mini</h3>
+      <span class="acc ok"><span class="dot"></span>Online</span></div>
+    <div class="numerals">
+      <div class="numeral"><small>Requests · 24 h</small><div class="big">4,812</div><span class="cap">612 Ultrafast · 1.9 GB</span></div>
+      <div class="numeral"><small>Errors · 24 h</small><div class="big">0.8<i>%</i></div><span class="cap">37 failed</span></div>
+    </div>
+    <div class="card-mid"><div class="checks">
+      <span class="check">${ic('check-circle')}Proxy</span><span class="check">${ic('check-circle')}Trace storage</span><span class="check">${ic('check-circle')}Catalog</span></div></div>
+    <div class="card-f"><span class="flow">${ic('pool')}<b>7</b> accounts <span class="arr">→</span> ${ic('mini')}Mini <span class="arr">→</span> ${ic('laptop')}<b>3</b> devices</span></div>
+  </article>`;
+  const poolCard = (p) => {
+    const codex = p==='codex';
+    const sess = codex?51:54, wk = codex?62:66;
+    return `<article class="card" aria-label="${codex?'Codex':'Claude'} pool">
+      <div class="card-h">${av(p,'sm')}<h3>${codex?'Codex':'Claude'} pool</h3><span class="acc">${codex?'2 of 3 seats serving':'1 of 2 seats serving'}</span></div>
+      <div class="numerals">
+        <div class="numeral"><small>Session left</small><div class="big">${sess}<i>%</i></div>${capsule(sess,'var(--green)')}</div>
+        <div class="numeral"><small>Weekly left</small><div class="big">${wk}<i>%</i></div>${capsule(wk,'var(--green)')}</div>
+      </div>
+      <div class="card-mid">${codex
+        ? `<span class="uf">${ic('bolt')}<span><b style="color:var(--label);font-weight:600">612</b> Ultrafast today on Duke Pro</span></span>`
+        : `<span class="fam"><b>Opus</b>${capsule(80,'var(--green)')}<span>80%</span></span><span class="fam"><b>Sonnet</b>${capsule(71,'var(--green)')}<span>71%</span></span>`}</div>
+      <div class="card-f">${ic('clock')}<span>More capacity <b>${codex?'in 33 min':'in 2 h 8 min'}</b> · ${codex?'15:05':'16:40'}</span></div>
+    </article>`;
+  };
+  const showBanner = prov!=='codex';
+  return `
+    ${showBanner?`<div class="banner" role="status">
+      <div class="banner-ic">${av('claude','lg')}<span class="badge-dot">${ic('exclaim')}</span></div>
+      <div class="banner-txt"><b>Claude Pro needs you to sign in again</b><span>Since 11:07 · Requests skip this seat until it’s reauthenticated.</span></div>
+      <div class="banner-acts"><button class="btn lg" data-acct-open="claude-pro">Details</button><button class="btn lg primary" data-action="signin">Sign In…</button></div>
+    </div>`:''}
+    <div class="cards">${hubCard}${poolCard('codex')}${poolCard('claude')}</div>
+    ${prov!=='claude'?provSection('codex'):''}
+    ${prov!=='codex'?provSection('claude'):''}
+    <section class="sect">
+      <div class="sect-h"><h2>Hub</h2><span class="meta">openclaws-mac-mini</span></div>
+      <div class="group">
+        <div class="irow"><span class="k">Inference endpoint</span><span class="v"><span class="mono" style="color:var(--label)">https://openclaws-mac-mini.tailc90c8f.ts.net:8317</span><button class="copy" data-action="copy" aria-label="Copy endpoint" title="Copy">${ic('copy')}</button></span></div>
+        <div class="irow"><span class="k">Proxy</span><span class="v">${ic('check-circle','g')}Reachable</span></div>
+        <div class="irow"><span class="k">Trace storage</span><span class="v">${ic('check-circle','g')}ClickHouse · last import 14:32</span></div>
+        <div class="irow"><span class="k">Account inventory</span><span class="v">Refreshed 14:31</span></div>
+        <div class="irow"><span class="k">Model catalog</span><span class="v">Refreshed 14:30</span></div>
+      </div>
+      <p class="foot">Pool capacity is the remaining quota of regular seats, weighted by plan: Pro and Max count 25, Pro Lite 5, Plus and Team 1.</p>
+    </section>`;
+}
+
+/* ───────────────────────── Inspector ───────────────────────── */
+function renderInspector(){
+  const el = $('#inspector'); const a = ACCOUNTS.find(x=>x.id===S.sel);
+  $('#app').classList.toggle('has-insp', !!a);
+  if(!a){ return; }
+  const q = (label, x, dim) => `<div class="q"><div class="q-top"><b>${label}</b><span class="pct">${x.v}%<i>left</i></span></div>${capsule(x.v, dim?'var(--gray)':fillColor(x.v))}<small>${x.at?`Resets ${x.rel} · ${x.at}`:x.rel}</small></div>`;
+  const quota = a.state==='signin' ? `<div class="group"><div class="q"><div class="q-top"><b>Session</b><span class="pct" style="color:var(--label3)">—</span></div>${capsule(0,'','empty')}<small>Unknown until signed in</small></div><div class="q"><div class="q-top"><b>Weekly</b><span class="pct" style="color:var(--label3)">—</span></div>${capsule(0,'','empty')}<small>Unknown until signed in</small></div></div>`
+    : `<div class="group">${q('Session · 5 h', a.s, a.state==='reserve')}${q('Weekly', a.wk, a.state==='reserve')}
+      ${a.opus?`<div class="q"><div class="q-top"><b>Opus · weekly</b><span class="pct">${a.opus}%<i>left</i></span></div>${capsule(a.opus)}</div><div class="q"><div class="q-top"><b>Sonnet · weekly</b><span class="pct">${a.sonnet}%<i>left</i></span></div>${capsule(a.sonnet)}</div>`:''}</div>`;
+  const reserveBtn = a.state==='reserve' ? 'Move to Regular' : 'Move to Reserve';
+  el.innerHTML = `<div class="insp-in">
+    <div class="insp-bar"><span>Account</span><button class="tb-btn" data-action="close-insp" aria-label="Close inspector">${ic('x')}</button></div>
+    <div class="insp-body">
+      <div class="insp-hero">${av(a.p,'xl')}<h2>${a.name}</h2><p>${a.p==='codex'?'Codex':'Claude'} · ${a.plan} · weight ${a.w}</p><div style="display:flex;gap:6px;align-items:center"><span class="pill ${a.state}">${STATE_LABEL[a.state]}</span>${a.uf?`<span class="uf-tag" style="height:20px;border-radius:999px;padding:0 8px 0 6px;font-size:11px">${ic('bolt')}Ultrafast seat</span>`:''}</div></div>
+      ${a.state==='signin'?`<div class="insp-alert">${ic('warn-fill')}<div><b>Signed out since 11:07</b><span>The provider rejected the refresh token ${a.sinceRel}. Mini is routing Claude work to Claude Max.</span></div></div>`:''}
+      ${a.state==='limit'?`<div class="insp-alert" style="background:color-mix(in srgb,var(--orange) 11%,transparent)">${ic('clock')}<div><b>Session limit reached</b><span>Mini skips this seat until 15:48. Weekly quota is unaffected.</span></div></div>`:''}
+      <div class="insp-h">Quota</div>${quota}
+      <div class="insp-h">Details</div>
+      <div class="group">
+        <div class="kv"><span>Plan</span><span>${a.plan} · weight ${a.w}</span></div>
+        <div class="kv"><span>Ultrafast seat</span><span>${a.uf?'Yes':'No'}</span></div>
+        <div class="kv"><span>Models served</span><span>${a.models||'None'}</span></div>
+        <div class="kv"><span>Last sign-in</span><span>${a.last}</span></div>
+        <div class="kv"><span>Access token</span><span class="${a.state==='signin'?'warn':''}">${a.state==='signin'?'Expired':`Expires ${a.exp} · ${a.expRel}`}</span></div>
+        <div class="kv"><span>Reauths · 30 days</span><span>${a.reauths}</span></div>
+      </div>
+      <div class="insp-acts">
+        <button class="btn ${a.state==='signin'?'primary':''}" data-action="signin">Reauthenticate…</button>
+        <div class="row"><button class="btn" data-action="reserve">${reserveBtn}</button><button class="btn" data-action="history" data-name="${a.name}">Sign-in History</button></div>
+      </div>
+    </div></div>`;
+}
+
+/* ───────────────────────── Models ───────────────────────── */
+const tierHtml = t => ({uf:`<span class="tier uf">${ic('bolt')}Ultrafast</span>`, fast:`<span class="tier fast">${ic('gauge')}Fast</span>`, std:`<span class="tier std">Standard</span>`})[t] || `<span class="tier none">—</span>`;
+function renderModels(){
+  const sect = p => {
+    const rows = MODELS.map((m,i)=>({m,i})).filter(({m})=>m.p===p && match(m.name+' '+m.id));
+    if(!rows.length) return '';
+    const on = MODELS.filter((m,i)=>m.p===p && S.models[i]).length, tot = MODELS.filter(m=>m.p===p).length;
+    return `<section class="sect">
+      <div class="sect-h">${av(p,'sm')}<h2>${p==='codex'?'Codex':'Claude'}</h2><span class="meta">${on} of ${tot} on · capability order</span></div>
+      <div class="group">${rows.map(({m,i})=>{ const onNow=S.models[i]; return `<div class="mrow ${onNow?'':'is-off'}">
+        <div><b>${m.name}${m.internal?'<span class="internal">Internal</span>':''}</b><span class="id">${m.id}</span></div>
+        <div class="served">${onNow ? (m.by?`Served by ${m.by}`:'Served by ready seats') : '<em>Hidden from every device</em>'}</div>
+        <div>${onNow?tierHtml(m.tier):'<span class="pill off">Off</span>'}</div>
+        <button class="switch" role="switch" aria-checked="${onNow}" data-model="${i}" aria-label="${m.name}"></button>
+      </div>`;}).join('')}</div>
+      ${p==='codex'?`<p class="foot">Codex Auto Review is used internally by Codex to check its own patches.</p>`:''}
+    </section>`;
+  };
+  const onCount = S.models.filter(Boolean).length;
+  return `
+    <div class="group hero-grp" style="border-radius:14px">
+      <div class="app-ic blue">${ic('models')}</div>
+      <div class="t"><b>One catalog for every device</b><span>${onCount} of 16 models are on. Changes reach Codex desktop, Codex CLI and Claude Code through Mini.</span></div>
+      <div class="r"><span>Refreshed 14:30</span><button class="btn" data-action="refresh-cat">${ic('refresh')}Refresh Catalog</button></div>
+    </div>
+    ${S.mFilter!=='claude'?sect('codex'):''}
+    ${S.mFilter!=='codex'?sect('claude'):''}
+    <p class="foot info" style="margin-top:-8px">${ic('info')}<span>Clients with a cached model picker, such as Codex desktop and Claude Code, need a restart before they show changes.</span></p>`;
+}
+
+/* ───────────────────────── Sign-ins ───────────────────────── */
+function renderSignins(){
+  const evs = EVENTS.filter(e=>(S.acctFilter==='all'||e.acct===S.acctFilter) && match(e.acct+' '+e.title+' '+e.src));
+  const days = [...new Set(evs.map(e=>e.day))];
+  return `
+    <div class="tiles">
+      <div class="tile"><div class="app-ic blue">${ic('history')}</div><div class="t"><b>Reauthentications · 30 days</b><span>Across 7 accounts since Oct 5</span></div><div class="big">7</div></div>
+      <div class="tile attn"><div class="app-ic orange">${ic('key')}</div><div class="t"><b>Need sign-in now</b><span>Claude Pro · since 11:07</span></div><div class="big">1</div><button class="btn primary" data-action="signin">Sign In…</button></div>
+    </div>
+    ${days.length?days.map(d=>{ const list = evs.filter(e=>e.day===d); return `
+      <div class="day-h"><b>${d}</b><span>${list[0].sub}</span></div>
+      <div class="group">${list.map(e=>`<div class="erow">
+        <span class="ev ${e.c}">${ic(e.ic)}</span>
+        <div><b class="${e.strong?'strong':''}">${e.title}</b><small>${e.acct} · ${e.detail}</small></div>
+        <span class="src">${e.src}</span>
+        <time>${e.t}</time>
+      </div>`).join('')}</div>`;}).join('') : `<div class="group" style="padding:28px;text-align:center;color:var(--label2)">No sign-in events for ${esc(S.acctFilter)}.</div>`}
+    <p class="foot" style="margin-top:6px">Tracking began Sep 30, 2026. Automatic token refreshes are recorded by the proxy and don’t count as reauthentications.</p>`;
+}
+
+/* ───────────────────────── Traces ───────────────────────── */
+const COLS = [['t','Time'],['id','Trace ID','col-id'],['model','Model'],['path','Path'],['acct','Account'],['st','Status','r'],['req','Tier requested → upstream'],['tr','Transport']];
+function renderTraces(){
+  let rows = TRACES.filter(x=>(S.tFilter==='all'||x.p===S.tFilter) && (S.tTier==='any'||x.req===S.tTier) && (S.tModel==='any'||x.model===S.tModel) && match([x.id,x.model,x.path,x.acct,x.st].join(' ')));
+  const {k,dir} = S.sort;
+  rows = rows.slice().sort((a,b)=>{ const A=a[k]??'', B=b[k]??''; return (A>B?1:A<B?-1:0)*(dir==='asc'?1:-1); });
+  const stc = s => s<300?'ok':s===429?'warn':'err';
+  const bars = [38,30,22,16,12,10,11,18,34,62,88,96,104,92,98,110,120,116,102,90,84,70,58,46];
+  return `
+    <div class="tbl-wrap"><table>
+      <thead><tr>${COLS.map(([key,l,cls])=>`<th class="${cls||''}" ${k===key?`aria-sort="${dir==='asc'?'ascending':'descending'}"`:''}><button data-sort="${key}">${l}${ic('chev-down')}</button></th>`).join('')}</tr></thead>
+      <tbody>${rows.map(x=>`<tr tabindex="0" data-trace="${x.id}" aria-selected="${S.traceSel===x.id}">
+        <td>${x.t}</td>
+        <td class="col-id"><span class="mono">${x.id}</span></td>
+        <td>${x.model?`<span class="model">${x.model}</span>`:'<span class="dim">—</span>'}</td>
+        <td><span class="mono">${x.path}</span></td>
+        <td>${x.acct||'<span class="dim">—</span>'}</td>
+        <td class="r"><span class="st ${stc(x.st)}">${x.st}</span></td>
+        <td class="tierc">${x.req?`<b>${x.req}</b><span class="a">→</span>${x.up||'<span class="dim">not sent</span>'}`:'<span class="dim">—</span>'}</td>
+        <td><span class="trans" title="${x.tr}">${ic(x.tr==='WebSocket'?'ws':'http')}<span class="lbl">${x.tr}</span></span></td>
+      </tr>`).join('')}</tbody>
+    </table>${rows.length?'':'<div style="padding:28px;text-align:center;color:var(--label2)">No traces match these filters.</div>'}</div>
+    <div class="am-panel">
+      <div class="am-cell"><small>Requests · 24 h</small><b>4,812</b></div>
+      <div class="am-cell"><small>Errors</small><b>37<i>0.8%</i></b></div>
+      <div class="am-cell"><small>Ultrafast</small><b>612</b></div>
+      <div class="am-cell"><small>Captured</small><b>1.9<i>GB</i></b></div>
+      <div class="am-cell am-graph"><small>Requests per hour</small><div class="spark">${bars.map((b,i)=>`<span class="${i===13||i===20?'e':''}" style="height:${Math.round(b/120*100)}%"></span>`).join('')}</div></div>
+    </div>
+    <p class="foot">Showing the 10 most recent of 4,812 requests. Select a row to inspect the captured payload.</p>`;
+}
+function traceSheet(id){
+  const x = TRACES.find(t=>t.id===id); if(!x) return;
+  const isClaude = x.p==='claude';
+  const stTxt = {200:'200 OK',429:'429 Too Many Requests',529:'529 Overloaded'}[x.st];
+  const req = isClaude
+    ? `<span class="c">POST ${x.path} · via Mini → ${x.acct}</span>
+{
+  <span class="k">"model"</span>: <span class="s">"${x.model}"</span>,
+  <span class="k">"max_tokens"</span>: <span class="n">8192</span>,
+  <span class="k">"messages"</span>: [{ <span class="k">"role"</span>: <span class="s">"user"</span>, <span class="k">"content"</span>: <span class="s">"Summarise ci.log"</span> }],
+  <span class="k">"stream"</span>: <span class="n">true</span>
+}`
+    : `<span class="c">POST ${x.path} · ${x.tr==='WebSocket'?'WebSocket frame':'HTTP/1.1'} · via Mini → ${x.acct||'—'}</span>
+{
+  <span class="k">"model"</span>: <span class="s">"${x.model||''}"</span>,
+  <span class="k">"input"</span>: <span class="s">"Refactor the retry loop in router.go to use backoff"</span>,
+  <span class="k">"service_tier"</span>: <span class="s">"${x.req||'default'}"</span>,
+  <span class="k">"stream"</span>: <span class="n">true</span>
+}`;
+  const res = x.st===200 ? `<span class="h">HTTP/1.1 ${stTxt}
+content-type: text/event-stream
+x-poolpilot-account: ${(x.acct||'').toLowerCase().replace(/ /g,'-')}
+x-poolpilot-tier: ${x.req} → ${x.up}
+x-request-id: req_4b7e21c09f</span>
+
+<span class="sse">event:</span> ${isClaude?'message_start':'response.created'}
+<span class="sse">data:</span> {<span class="k">"id"</span>:<span class="s">"${isClaude?'msg_01HZ7':'resp_7f3a2c'}"</span>,<span class="k">"status"</span>:<span class="s">"in_progress"</span>}
+
+<span class="sse">event:</span> ${isClaude?'content_block_delta':'response.output_text.delta'}
+<span class="sse">data:</span> {<span class="k">"delta"</span>:<span class="s">"${isClaude?'Three tests fail in':'I’ll wrap the loop in'}"</span>}
+
+<span class="sse">event:</span> ${isClaude?'message_stop':'response.completed'}
+<span class="sse">data:</span> {<span class="k">"usage"</span>:{<span class="k">"input_tokens"</span>:<span class="n">1284</span>,<span class="k">"output_tokens"</span>:<span class="n">356</span>}}`
+  : `<span class="h">HTTP/1.1 ${stTxt}
+content-type: application/json
+x-poolpilot-account: ${(x.acct||'').toLowerCase().replace(/ /g,'-')}
+${x.st===429?'retry-after: 4560\nx-poolpilot-retried-on: team-seat':'x-poolpilot-retry: scheduled'}</span>
+
+{
+  <span class="k">"error"</span>: { <span class="k">"type"</span>: <span class="s">"${x.st===429?'usage_limit_reached':'overloaded_error'}"</span>,
+             <span class="k">"message"</span>: <span class="s">"${x.st===429?'Session limit reached. Resets at 15:48.':'Upstream is temporarily overloaded.'}"</span> }
+}`;
+  openSheet(`<div class="sheet wide" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="td-title">
+    <div class="td-head">${x.p==='any'?`<span class="av" style="background:linear-gradient(180deg,#5a9bff,#1e64e6)">${ic('mini-fill')}</span>`:av(x.p,'lg')}
+      <div class="t"><h2 id="td-title">${x.model?x.model+' · ':''}${x.path}</h2><p>${x.t} · Nov 4 · <span class="mono">${x.id}</span></p></div>
+      <button class="tb-btn" data-action="close" aria-label="Close">${ic('x')}</button></div>
+    <div class="td-grid">
+      <div><small>Account</small><b>${x.acct||'—'}</b></div>
+      <div><small>Status</small><b class="st ${x.st<300?'ok':x.st===429?'warn':'err'}">${stTxt}</b></div>
+      <div><small>Tier</small><b>${x.req?`${x.req} → ${x.up||'not sent'}`:'—'}</b></div>
+      <div><small>Transport</small><b>${x.tr}</b></div>
+    </div>
+    <div class="code-h"><b>Request</b><span>${x.tr==='WebSocket'?'WebSocket frame':'HTTP/1.1'} · 412 B</span></div>
+    <pre class="code">${req}</pre>
+    <div class="code-h"><b>Response</b><span>${stTxt} · ${x.st===200?'streamed in 2.4 s':'returned in 180 ms'}</span></div>
+    <pre class="code">${res}</pre>
+    <div class="sh-foot" style="padding-left:22px"><span class="countdown" style="margin-right:auto">Captured payloads are kept for 14 days</span><button class="btn" data-action="copy">${ic('copy')}Copy</button><button class="btn primary" data-action="close">Done</button></div>
+  </div>`);
+}
+
+/* ───────────────────────── Sheets ───────────────────────── */
+let countdownTimer = null;
+function openSheet(html){
+  closeSheet(true);
+  const o = $('#overlay');
+  o.innerHTML = `<div class="scrim ${S.boot?'still':''}" id="scrim">${html}</div>`;
+  const f = o.querySelector('.sheet input[data-focus]') || o.querySelector('.sheet');
+  setTimeout(()=>f && f.focus({preventScroll:true}), 30);
+}
+function closeSheet(instant){
+  clearInterval(countdownTimer);
+  const sc = $('#scrim'); if(!sc) return;
+  if(instant){ sc.remove(); return; }
+  sc.classList.add('closing'); setTimeout(()=>sc.remove(), 200);
+  if(location.hash.includes('signin-modal')||location.hash.includes('add-account')||location.hash.includes('trace=')) history.replaceState(null,'','#'+S.page);
+}
+function signinSheet(){
+  let left = 4*60+12; const total = 300;
+  const ring = () => { const r=7.5, C=2*Math.PI*r, f=left/total; return `<svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="${r}" fill="none" stroke="var(--track)" stroke-width="2.4"/><circle cx="10" cy="10" r="${r}" fill="none" stroke="var(--blue)" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="${C}" stroke-dashoffset="${C*(1-f)}" transform="rotate(-90 10 10)"/></svg>`; };
+  const fmt = () => `${Math.floor(left/60)}:${String(left%60).padStart(2,'0')}`;
+  openSheet(`<div class="sheet" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="si-title">
+    <div class="sh-body">
+      <div class="sh-head"><div class="av-key">${av('claude','xl')}<span class="k">${ic('key')}</span></div>
+        <h2 id="si-title">Sign in to Claude Pro</h2>
+        <p>Mini stores the new token and puts this seat back in the Claude pool. Your other accounts keep serving requests meanwhile.</p></div>
+      <ol class="steps" aria-label="Progress">
+        <li class="step done"><span class="c">${ic('check')}</span>Open sign-in</li>
+        <li class="step cur" aria-current="step"><span class="c">2</span>Sign in with Claude</li>
+        <li class="step"><span class="c">3</span>Ready on the hub</li>
+      </ol>
+      <div class="waiting">${ic('spinner','spinner')}<div><b>Waiting for Claude…</b><span>Finish signing in with the Claude Pro account in the PoolPilot window.</span></div></div>
+      <div class="sh-acts">
+        <button class="btn xl primary" data-focus data-action="continue">Continue in PoolPilot ${ic('ext')}</button>
+        <button class="disclose" aria-expanded="false" aria-controls="manual" data-action="manual">${ic('chev')}Use Browser Instead</button>
+        <div class="manual" id="manual"><div><div class="manual-in">
+          <div class="mstep"><span class="n">1</span><div class="body">Open the Claude sign-in page in any browser.<div style="margin-top:6px"><button class="btn sm">${ic('ext')}Open Claude Sign-in</button></div></div></div>
+          <div class="mstep"><span class="n">2</span><div class="body">After signing in, paste the final <span class="mono">localhost</span> address from the address bar.
+            <input class="field" id="cb" placeholder="http://localhost:54545/callback?code=…" aria-label="Callback URL"></div></div>
+          <div style="display:flex;justify-content:flex-end"><button class="btn primary" id="complete" disabled>Complete Sign-In</button></div>
+        </div></div></div>
+      </div>
+    </div>
+    <div class="sh-foot"><span class="countdown" id="cd">${ring()}<span><b>${fmt()}</b> left in this sign-in window</span></span><button class="btn lg" data-action="close">Cancel</button></div>
+  </div>`);
+  countdownTimer = setInterval(()=>{ left = Math.max(0,left-1); const cd = $('#cd'); if(cd) cd.innerHTML = `${ring()}<span><b>${fmt()}</b> left in this sign-in window</span>`; }, 1000);
+}
+function addSheet(prov='codex'){
+  openSheet(`<div class="sheet" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="add-title">
+    <div class="sh-body">
+      <div class="sh-head"><div class="app-ic blue" style="width:52px;height:52px;border-radius:13px">${ic('person-plus')}</div><h2 id="add-title">Add an Account</h2><p>Mini signs the account in, then routes work to it based on its plan weight.</p></div>
+      <div class="group" style="margin-top:20px">
+        <div class="form-row"><label>Provider</label>${seg('addProv', prov, [['codex','Codex'],['claude','Claude']])}</div>
+        <div class="form-row"><label for="an">Name</label><input class="field" id="an" data-focus placeholder="e.g. Work Pro"></div>
+        <div class="form-row"><label>Plan</label><label class="popup"><select aria-label="Plan">${(prov==='codex'?['Pro · weight 25','Pro Lite · weight 5','Plus · weight 1','Team · weight 1']:['Max 20× · weight 25','Pro · weight 1']).map(o=>`<option>${o}</option>`).join('')}</select>${ic('updown')}</label></div>
+        <div class="form-row"><label>Role</label>${seg('addRole','regular',[['regular','Regular'],['reserve','Reserve']])}</div>
+      </div>
+    </div>
+    <div class="sh-foot"><span class="countdown">You’ll sign in on the next step</span><button class="btn lg" data-action="close">Cancel</button><button class="btn lg primary" data-action="continue-add">Continue</button></div>
+  </div>`);
+}
+function toast(msg){
+  const t = document.createElement('div'); t.className='toast glass'; t.innerHTML = ic('check-circle')+msg; t.setAttribute('role','status');
+  document.body.appendChild(t); setTimeout(()=>t.remove(), 2700);
+}
+
+/* ───────────────────────── Router & render ───────────────────────── */
+function renderPage(animate){
+  const pg = $('#page');
+  pg.className = 'page' + (S.page==='traces'?' wide':'') + (animate&&!S.boot?' enter':'');
+  pg.innerHTML = {pool:renderPool, models:renderModels, signins:renderSignins, traces:renderTraces}[S.page]();
+}
+function go(page, opts={}){
+  const changed = page!==S.page || opts.force;
+  S.page = page; if(changed){ S.q=''; }
+  document.querySelectorAll('#nav button').forEach(b=>b.setAttribute('aria-current', b.dataset.page===page?'page':'false'));
+  if(page!=='pool'){ S.sel=null; }
+  renderToolbar(); renderPage(changed); renderInspector();
+  if(changed) $('#scroll').scrollTop = 0;
+}
+function fromHash(){
+  const tokens = location.hash.replace(/^#/,'').split(/[&,+\/]/).filter(Boolean);
+  if(tokens.includes('dark')) setTheme('dark'); else if(tokens.includes('light')) setTheme('light');
+  const page = tokens.find(t=>['pool','models','signins','traces'].includes(t)) || 'pool';
+  const acct = tokens.find(t=>ACCOUNTS.some(a=>a.id===t));
+  S.sel = acct || null;
+  if(tokens.includes('inspector') && !acct) S.sel='duke-pro';
+  go(page, {force:true});
+  if(tokens.includes('signin-modal')) signinSheet();
+  else if(tokens.includes('add-account')) addSheet();
+  else { const tr = tokens.find(t=>t==='trace'||t.startsWith('trace=')); if(tr){ const id = tr.split('=')[1] || TRACES[0].id; if(page!=='traces') go('traces'); S.traceSel=id; renderPage(false); traceSheet(id);} }
+}
+
+/* ───────────────────────── Events ───────────────────────── */
+document.addEventListener('click', e=>{
+  const t = e.target.closest('button,[data-acct],[data-trace],[role="button"],[data-acct-open]'); if(!t) return;
+  if(t.matches('#scrim') ) return;
+  if(t.dataset.page){ history.replaceState(null,'','#'+t.dataset.page); go(t.dataset.page); return; }
+  if(t.dataset.themeSet){ setTheme(t.dataset.themeSet); return; }
+  if(t.dataset.seg){
+    const name=t.dataset.seg, v=t.dataset.v;
+    t.parentElement.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed', String(b===t)));
+    if(name==='addProv'){ addSheet(v); return; }
+    if(name in S){ S[name]=v; renderPage(false); }
+    return;
+  }
+  if(t.dataset.tab){
+    t.parentElement.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed', String(b===t)));
+    const c=$('#code'); c.innerHTML = decodeURIComponent(c.dataset[t.dataset.tab]); return;
+  }
+  if(t.dataset.sort){ const k=t.dataset.sort; S.sort = {k, dir: S.sort.k===k && S.sort.dir==='desc' ? 'asc':'desc'}; renderPage(false); return; }
+  if(t.dataset.model){ const i=+t.dataset.model; S.models[i]=!S.models[i]; renderPage(false); return; }
+  const act = t.dataset.action;
+  if(act==='signin'){ e.stopPropagation(); history.replaceState(null,'','#'+S.page+'&signin-modal'); signinSheet(); return; }
+  if(act==='add'){ addSheet(t.dataset.prov||'codex'); return; }
+  if(act==='close'){ closeSheet(); return; }
+  if(act==='close-insp'){ S.sel=null; renderInspector(); document.querySelectorAll('.acct').forEach(r=>r.setAttribute('aria-selected','false')); return; }
+  if(act==='manual'){ const ex = t.getAttribute('aria-expanded')!=='true'; t.setAttribute('aria-expanded',ex); $('#manual').classList.toggle('open',ex); if(ex) setTimeout(()=>$('#cb')?.focus(),250); return; }
+  if(act==='continue'){ toast('Opened PoolPilot sign-in'); return; }
+  if(act==='continue-add'){ closeSheet(); toast('Account added · sign-in started'); return; }
+  if(act==='copy'){ toast('Copied'); return; }
+  if(act==='reserve'){ toast('Moved'); return; }
+  if(act==='history'){ S.acctFilter = t.dataset.name; history.replaceState(null,'','#signins'); go('signins'); return; }
+  if(act==='refresh-cat' || t.id==='refresh'){ const b = t.id==='refresh'?t:null; if(b){ b.classList.remove('spin'); void b.offsetWidth; b.classList.add('spin'); } toast(S.page==='models'||act==='refresh-cat'?'Catalog refreshed':'Up to date'); return; }
+  if(t.dataset.acctOpen){ S.sel=t.dataset.acctOpen; renderInspector(); document.querySelectorAll('.acct').forEach(r=>r.setAttribute('aria-selected', String(r.dataset.acct===S.sel))); return; }
+  if(t.dataset.acct){ S.sel = S.sel===t.dataset.acct ? null : t.dataset.acct; document.querySelectorAll('.acct').forEach(r=>r.setAttribute('aria-selected', String(r.dataset.acct===S.sel))); renderInspector(); return; }
+  if(t.dataset.trace){ S.traceSel=t.dataset.trace; document.querySelectorAll('tr[data-trace]').forEach(r=>r.setAttribute('aria-selected', String(r.dataset.trace===S.traceSel))); traceSheet(S.traceSel); return; }
+});
+document.addEventListener('mousedown', e=>{ if(e.target.id==='scrim') closeSheet(); });
+document.addEventListener('keydown', e=>{
+  if(e.key==='Escape'){ if($('#scrim')) closeSheet(); else if(S.sel){ S.sel=null; renderInspector(); document.querySelectorAll('.acct').forEach(r=>r.setAttribute('aria-selected','false')); } }
+  if((e.key==='Enter'||e.key===' ') && e.target.matches('[data-acct],[data-trace],[role="button"]:not(button)')){ e.preventDefault(); e.target.click(); }
+});
+document.addEventListener('input', e=>{
+  if(e.target.id==='q'){ S.q=e.target.value; renderPage(false); }
+  if(e.target.id==='cb'){ $('#complete').disabled = !/^https?:\/\/(localhost|127\.0\.0\.1)/.test(e.target.value.trim()); }
+});
+document.addEventListener('change', e=>{ const n=e.target.dataset.popup; if(n){ S[n]=e.target.value; renderPage(false); } });
+$('#scroll').addEventListener('scroll', e=>$('#toolbar').classList.toggle('scrolled', e.target.scrollTop>2), {passive:true});
+window.addEventListener('hashchange', fromHash);
+
+setTheme('auto');
+fromHash();
+S.boot=false;
+</script>
+</body>
+</html>
