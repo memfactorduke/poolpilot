@@ -40,3 +40,14 @@ FROM poolpilot.traces;
 -- grow past 2 GiB alone, so background merges fit inside a small server's memory cap.
 ALTER TABLE poolpilot.traces MODIFY SETTING
     max_parts_to_merge_at_once = 4, merge_max_block_size = 128, max_bytes_to_merge_at_max_space_in_pool = 2147483648;
+
+-- Trace bodies compress about 4x with ZSTD against 1.3x with the default LZ4. Existing parts recompress as they merge.
+ALTER TABLE poolpilot.traces MODIFY COLUMN trace String CODEC(ZSTD(3));
+
+-- Keep full bodies 14 days. Whole parts are dropped, which needs no merge memory. trace_metadata has no TTL, so
+-- stats, routing history and alerts outlive the bodies.
+ALTER TABLE poolpilot.traces MODIFY SETTING ttl_only_drop_parts = 1;
+ALTER TABLE poolpilot.traces MODIFY TTL toDateTime(started_at) + INTERVAL 14 DAY SETTINGS materialize_ttl_after_modify = 0;
+
+-- The dashboard warns before the data disk fills.
+GRANT SELECT ON system.disks TO poolpilot_traces;

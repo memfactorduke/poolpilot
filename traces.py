@@ -48,10 +48,13 @@ CREATE TABLE IF NOT EXISTS {TRACE_TABLE} (
     size_bytes UInt64,
     client_ip String DEFAULT '',
     user_agent String DEFAULT '',
-    trace String
+    trace String CODEC(ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(started_at)
 ORDER BY (started_at, trace_id)
+TTL toDateTime(started_at) + INTERVAL 14 DAY
+SETTINGS ttl_only_drop_parts = 1, max_parts_to_merge_at_once = 4, merge_max_block_size = 128,
+         max_bytes_to_merge_at_max_space_in_pool = 2147483648
 """
 _INSERT = f"INSERT INTO {TRACE_TABLE} ({', '.join(COLUMNS)}) FORMAT TabSeparated"
 _SECTION = re.compile(rb"^=== ([A-Z][A-Z 0-9]*) ===\r?$", re.M)

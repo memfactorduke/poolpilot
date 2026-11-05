@@ -4,6 +4,7 @@ import stat
 import tempfile
 import time
 import unittest
+from collections import deque
 from pathlib import Path
 from threading import Lock
 
@@ -44,6 +45,10 @@ def dashboard(rows=(), accounts=(), alerts=(), config=None):
     app.tailnet_names = {"100.77.42.88": {"name": "Studio", "os": "macOS", "self": False}}
     app.tailnet_checked = float("inf")
     app.ingest_ok = True
+    app.ingest_passes = deque(maxlen=100)
+    app.last_ingest_success = time.time()
+    app.storage_space = None
+    app.disk_checked = 0.0
     app.auth_history = FakeHistory(alerts)
     app.snapshot = {"proxy_ok": True, "updated_at": 1, "accounts": list(accounts), "models": {}}
     return app
@@ -144,11 +149,37 @@ class EventsTest(unittest.TestCase):
 
     def test_storage_outage_is_reported_not_hidden(self):
         app = dashboard()
-        app.ingest_ok = False
+        app.last_ingest_success = time.time() - 300
+        app.record_ingest(False)
         app.db.rows = lambda *args: (_ for _ in ()).throw(OSError("down"))
         feed = app.events(0)
         self.assertFalse(feed["traces_ok"])
         self.assertEqual(feed["open_issues"][0]["kind"], "traces_unavailable")
+
+    def test_storage_that_fails_intermittently_is_still_reported(self):
+        app = dashboard()
+        start = time.time()
+        for index in range(40):
+            app.record_ingest(index % 3 != 0, now=start + index * 3)
+        self.assertEqual(app.trace_health(start + 120), "flaky")
+        issue = next(item for item in app.open_issues(app.snapshot) if item["kind"] == "traces_unavailable")
+        self.assertEqual(issue["severity"], "warning")
+        for index in range(100):
+            app.record_ingest(True, now=start + 200 + index * 3)
+        self.assertEqual(app.trace_health(start + 500), "ok")
+        self.assertEqual(app.trace_health(start + 500 + 121), "failing", "no successful save for two minutes")
+
+    def test_low_trace_disk_is_reported(self):
+        app = dashboard()
+        app.db.result = [{"free_space": "6000000000", "total_space": "63000000000"}]
+        app.check_storage_space(now=1000)
+        issue = next(item for item in app.open_issues(app.snapshot) if item["kind"] == "trace_storage_low")
+        self.assertEqual(issue["severity"], "warning")
+        self.assertIn("90% full", issue["message"])
+        app.storage_space = (2 * 2**30, 63 * 2**30)
+        self.assertEqual(next(item for item in app.open_issues(app.snapshot) if item["kind"] == "trace_storage_low")["severity"], "error")
+        app.storage_space = (30 * 2**30, 63 * 2**30)
+        self.assertNotIn("trace_storage_low", [item["kind"] for item in app.open_issues(app.snapshot)])
 
     def test_strict_mode_says_requests_are_rejected(self):
         directory = tempfile.TemporaryDirectory()

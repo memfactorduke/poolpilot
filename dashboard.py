@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Private account, model, and trace dashboard for a local CLIProxyAPI instance."""
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +33,14 @@ RESERVE_PRIORITY = -100
 FALLBACK_SQL = "requested_tier = 'ultrafast' AND effective_tier != 'ultrafast' AND account != ''"
 # Errors that aren't worth an alert: the client hung up (499), or something probed a path that isn't an API
 # (404 with no model or provider, such as a local app polling /api/hello). They still show in Traces.
+# Trace storage health: the ingester runs every few seconds, so judge it over recent passes. A single good pass
+# must not hide storage that fails most of the time.
+INGEST_WINDOW = 100
+INGEST_STALE_SECONDS = 120
+INGEST_FLAKY_SHARE = 0.2
+DISK_CHECK_SECONDS = 300
+DISK_WARN_FREE = 0.15
+DISK_CRITICAL_FREE = 0.05
 NOISE_SQL = "status = 499 OR (status = 404 AND model = '' AND provider = '')"
 TIER_NAMES = {"priority": "Fast", "fast": "Fast", "ultrafast": "Ultrafast", "flex": "Flex"}
 EVENT_WINDOW = 7 * 86400
@@ -300,6 +309,10 @@ class Dashboard:
         self.last_import = None
         self.ingest_ok = False
         self.deferred_oversize_traces = 0
+        self.ingest_passes = deque(maxlen=INGEST_WINDOW)
+        self.last_ingest_success = None
+        self.storage_space = None
+        self.disk_checked = 0.0
         self.db_ready = False
         self.label_lock = Lock()
         self.labels_file = self.state / 'account-labels.json'
@@ -580,11 +593,41 @@ class Dashboard:
                 imported, self.deferred_oversize_traces = traces.ingest_logs(self.db, self.logs, self.state)
                 if imported:
                     self.last_import = int(time.time())
-                self.ingest_ok = True
+                self.record_ingest(True)
             except Exception as error:
-                self.ingest_ok = False
+                self.record_ingest(False)
                 print(f"Trace ingestion failed: {type(error).__name__}", file=sys.stderr, flush=True)
+            self.check_storage_space()
             time.sleep(3)
+
+    def record_ingest(self, ok, now=None):
+        now = time.time() if now is None else now
+        self.ingest_passes.append(ok)
+        if ok:
+            self.last_ingest_success = now
+        self.ingest_ok = self.trace_health(now) == "ok"
+
+    def trace_health(self, now=None):
+        """"ok", "failing" (nothing saved for two minutes) or "flaky" (a fifth or more of recent passes failed)."""
+        now = time.time() if now is None else now
+        if self.last_ingest_success is None or now - self.last_ingest_success > INGEST_STALE_SECONDS:
+            return "failing" if self.ingest_passes else "ok"
+        passes = list(self.ingest_passes)
+        if len(passes) >= 10 and passes.count(False) / len(passes) >= INGEST_FLAKY_SHARE:
+            return "flaky"
+        return "ok"
+
+    def check_storage_space(self, now=None):
+        """Free space on ClickHouse's data disk, every few minutes. Needs SELECT on system.disks."""
+        now = time.time() if now is None else now
+        if now - self.disk_checked < DISK_CHECK_SECONDS:
+            return
+        self.disk_checked = now
+        try:
+            rows = self.db.rows("SELECT free_space, total_space FROM system.disks WHERE name = 'default'")
+            self.storage_space = (int(rows[0]["free_space"]), int(rows[0]["total_space"])) if rows else None
+        except (OSError, ValueError, KeyError, IndexError):
+            self.storage_space = None
 
     def status(self):
         with self.lock:
@@ -882,9 +925,20 @@ class Dashboard:
         if not snapshot.get("proxy_ok"):
             issues.append({"kind": "proxy_down", "severity": "error",
                            "message": "The proxy on the hub isn't responding, so every request is failing."})
-        if not self.ingest_ok:
+        health = self.trace_health()
+        if health == "failing":
+            issues.append({"kind": "traces_unavailable", "severity": "error",
+                           "message": "Trace storage isn't saving traces, so request errors and fallbacks can't be reported."})
+        elif health == "flaky":
             issues.append({"kind": "traces_unavailable", "severity": "warning",
-                           "message": "Trace storage is unavailable, so request errors and fallbacks can't be reported."})
+                           "message": "Trace storage is failing often, so some request errors and fallbacks may go unreported."})
+        if self.storage_space and self.storage_space[1] > 0:
+            free, total = self.storage_space
+            share = free / total
+            if share < DISK_WARN_FREE:
+                issues.append({"kind": "trace_storage_low", "severity": "error" if share < DISK_CRITICAL_FREE else "warning",
+                               "message": f"Trace storage is {round((1 - share) * 100)}% full ({free / 2**30:.1f} GiB free). "
+                                          "Full traces are kept 14 days; shorten that if the disk keeps filling."})
         accounts = [account for account in snapshot.get("accounts", []) if account.get("enabled")]
         for provider in sorted({account["provider"] for account in accounts}):
             members = [account for account in accounts if account["provider"] == provider]

@@ -19,4 +19,6 @@
   <text_log remove="1"/>
   <trace_log remove="1"/>
   <query_log remove="1"/>
+  <!-- The default trace-level log reached hundreds of MB a day on the 60 GiB data disk. -->
+  <logger><level>warning</level><size>100M</size><count>3</count></logger>
 </clickhouse>
