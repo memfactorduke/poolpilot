@@ -51,6 +51,7 @@ def dashboard(rows=(), accounts=(), alerts=(), config=None):
     app.disk_checked = 0.0
     app.auth_history = FakeHistory(alerts)
     app.snapshot = {"proxy_ok": True, "updated_at": 1, "accounts": list(accounts), "models": {}}
+    app.request_fidelity = lambda force=False: None  # RequestFidelityTest covers the real query
     return app
 
 
@@ -197,6 +198,45 @@ class EventsTest(unittest.TestCase):
         row = app.describe_trace({**trace("d" * 64), "account": "ib.json"})
         self.assertEqual(row["fallback"], "Fast")
         self.assertEqual(app.describe_trace({**trace("e" * 64, effective="ultrafast")})["fallback"], "")
+
+
+class RequestFidelityTest(unittest.TestCase):
+    def sums(self, **windows):
+        row = {"since": "1793800000"}
+        for key in ("7d", "30d"):
+            values = windows.get(key, {})
+            for column in ("turns", "changed_turns", "speed_changed", "model_changed", "effort_changed",
+                           "ultrafast_turns", "ultrafast_fallbacks"):
+                row[f"{column}_{key}"] = str(values.get(column, 0))
+        return row
+
+    def app(self, row):
+        app = dashboard([row])
+        del app.request_fidelity
+        app.fidelity_cache = (0.0, None)
+        return app
+
+    def test_percentages_messages_and_cache(self):
+        week = {"turns": 5906, "changed_turns": 41, "speed_changed": 41, "ultrafast_turns": 389, "ultrafast_fallbacks": 41}
+        app = self.app(self.sums(**{"7d": week, "30d": week}))
+        result = app.request_fidelity()
+        window = result["windows"]["7d"]
+        self.assertEqual((window["percent"], window["ultrafast_percent"], window["fell_back"]), (0.7, 10.5, 41))
+        self.assertEqual(window["message"], "0.7% of requests in the last 7 days (41 of 5,906) didn't run as asked: "
+                                            "41 at another speed. 10.5% of Ultrafast requests (41 of 389) ran as Fast.")
+        self.assertEqual(result["since"], 1793800000)
+        self.assertIn("FINAL", app.db.calls[0][0])
+        app.request_fidelity()
+        self.assertEqual(len(app.db.calls), 1)
+
+    def test_empty_and_clean_windows(self):
+        result = self.app(self.sums(**{"7d": {"turns": 12}, "30d": {"turns": 12}})).request_fidelity()
+        self.assertEqual(result["windows"]["7d"]["message"],
+                         "All 12 requests in the last 7 days ran at the speed, model and effort they asked for.")
+        empty = self.app(self.sums()).request_fidelity()
+        self.assertIsNone(empty["since"])
+        self.assertIsNone(empty["windows"]["30d"]["percent"])
+        self.assertEqual(empty["windows"]["30d"]["message"], "No requests reached a provider in the last 30 days.")
 
 
 if __name__ == "__main__":

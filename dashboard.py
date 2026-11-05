@@ -44,6 +44,30 @@ DISK_CRITICAL_FREE = 0.05
 NOISE_SQL = "status = 499 OR (status = 404 AND model = '' AND provider = '')"
 TIER_NAMES = {"priority": "Fast", "fast": "Fast", "ultrafast": "Ultrafast", "flex": "Flex"}
 EVENT_WINDOW = 7 * 86400
+# "Served as requested" windows, in days, and how long one ClickHouse read of them is reused.
+FIDELITY_WINDOWS = {"7d": 7, "30d": 30}
+FIDELITY_CACHE_SECONDS = 300
+
+
+def percent_of(part, whole):
+    return round(100 * part / whole, 1) if whole else None
+
+
+def fidelity_message(window):
+    """One relayable sentence for a "served as requested" window."""
+    days, turns = window["days"], window["requests"]
+    if not turns:
+        return f"No requests reached a provider in the last {days} days."
+    if not window["fell_back"]:
+        return f"All {turns:,} requests in the last {days} days ran at the speed, model and effort they asked for."
+    parts = [f"{count:,} at another {name}" for name, count in
+             (("speed", window["speed"]), ("model", window["model"]), ("effort", window["effort"])) if count]
+    text = (f"{window['percent']}% of requests in the last {days} days ({window['fell_back']:,} of {turns:,}) "
+            f"didn't run as asked: {', '.join(parts)}.")
+    if window["ultrafast_fell_back"]:
+        text += (f" {window['ultrafast_percent']}% of Ultrafast requests ({window['ultrafast_fell_back']:,} of "
+                 f"{window['ultrafast']:,}) ran as Fast.")
+    return text
 
 
 def tier_name(tier):
@@ -319,6 +343,7 @@ class Dashboard:
         if self.labels_file.exists():
             self.labels = {**json.loads(self.labels_file.read_text()), **self.labels}
         self.speed_lock = Lock()
+        self.fidelity_cache = (0.0, None)
         self.tailnet_lock = Lock()
         self.tailnet_names = {}
         self.tailnet_checked = float("-inf")
@@ -919,6 +944,38 @@ class Dashboard:
             SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096,
                      optimize_read_in_order = 0, optimize_distinct_in_order = 0""")[0]
 
+    def request_fidelity(self, force=False):
+        """Share of requests the hub sent upstream at a different speed, model or effort than asked, per window.
+
+        Counts turns (each WebSocket turn is a request) from traces' turn columns. `since` is the oldest trace in
+        the longest window, so a hub with less history can say what the 30-day figure actually covers."""
+        cached_at, cached = self.fidelity_cache
+        if cached is not None and not force and time.time() - cached_at < FIDELITY_CACHE_SECONDS:
+            return cached
+        sums = ", ".join(
+            f"sumIf({column}, started_at >= now() - INTERVAL {days} DAY) AS {column}_{key}"
+            for key, days in FIDELITY_WINDOWS.items()
+            for column in ("turns", "changed_turns", "speed_changed", "model_changed", "effort_changed",
+                           "ultrafast_turns", "ultrafast_fallbacks"))
+        row = self.db.rows(f"""
+            SELECT toUnixTimestamp(min(started_at)) AS since, {sums}
+            FROM trace_metadata FINAL
+            WHERE started_at >= now() - INTERVAL {max(FIDELITY_WINDOWS.values())} DAY
+            SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096""")[0]
+        windows = {}
+        for key, days in FIDELITY_WINDOWS.items():
+            value = lambda column: int(row[f"{column}_{key}"])
+            window = {"days": days, "requests": value("turns"), "fell_back": value("changed_turns"),
+                      "speed": value("speed_changed"), "model": value("model_changed"), "effort": value("effort_changed"),
+                      "ultrafast": value("ultrafast_turns"), "ultrafast_fell_back": value("ultrafast_fallbacks")}
+            window["percent"] = percent_of(window["fell_back"], window["requests"])
+            window["ultrafast_percent"] = percent_of(window["ultrafast_fell_back"], window["ultrafast"])
+            window["message"] = fidelity_message(window)
+            windows[key] = window
+        result = {"since": int(row["since"]) if windows["30d"]["requests"] else None, "windows": windows}
+        self.fidelity_cache = (time.time(), result)
+        return result
+
     def open_issues(self, snapshot):
         """What is wrong right now, worst first, in sentences a person or a bot can relay as is."""
         issues = []
@@ -1033,8 +1090,12 @@ class Dashboard:
         except OSError:
             pass
         items.sort(key=lambda item: item["recorded_at"], reverse=True)
+        try:
+            fidelity = self.request_fidelity() if traces_ok else None
+        except (OSError, ValueError, KeyError):
+            fidelity = None
         return {"generated_at": now, "cursor": cursor, "traces_ok": traces_ok,
-                "open_issues": self.open_issues(snapshot), "events": items[:limit]}
+                "open_issues": self.open_issues(snapshot), "events": items[:limit], "request_fidelity": fidelity}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1127,7 +1188,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('Invalid history filter')
                 self.respond(200, self.app.auth_history.events(account, int(before)))
             elif path.path == "/api/stats":
-                self.respond(200, self.app.stats())
+                self.respond(200, {**self.app.stats(), "request_fidelity": self.app.request_fidelity()})
             elif path.path == "/api/routing":
                 self.respond(200, self.app.routing(parse_qs(path.query).get("window", ["1h"])[0]))
             elif re.fullmatch(r'/api/reauth/[A-Za-z0-9_-]{43}', path.path):
@@ -1241,7 +1302,14 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("config", type=Path)
-    config = json.loads(parser.parse_args().config.read_text())
+    parser.add_argument("--fidelity-backfill", action="store_true",
+                        help="print trace_metadata rows with turn counts for older traces, then exit")
+    args = parser.parse_args()
+    config = json.loads(args.config.read_text())
+    if args.fidelity_backfill:
+        for row in traces.fidelity_backfill_rows(ClickHouse(config["clickhouse"])):
+            print(json.dumps(row))
+        return
     app = Dashboard(config)
     Handler.app = app
     with ThreadingHTTPServer(("127.0.0.1", int(config.get("port", 8319))), Handler) as server:

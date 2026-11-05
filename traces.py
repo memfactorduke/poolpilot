@@ -6,6 +6,7 @@ left intact so an interrupted insert can be retried. ClickHouse stores the full
 trace as a binary-safe String with credential-bearing transport headers redacted.
 """
 
+import base64
 from datetime import datetime, timezone
 from hashlib import sha256
 import ipaddress
@@ -20,11 +21,19 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 TRACE_TABLE = "traces"
 MARKER = b"PoolPilot Trace: atomic-v1"
 MAX_IMPORT_BYTES = 32 * 1024 * 1024
+# Per-trace turn counts for "served as requested": how many turns reached upstream, and how many of them went at a
+# different speed, model or reasoning effort than the client asked for.
+FIDELITY_COLUMNS = (
+    "turns", "ultrafast_turns", "changed_turns", "speed_changed", "model_changed", "effort_changed",
+    "ultrafast_fallbacks",
+)
+_STANDARD_TIERS = {"", "default", "auto", "standard"}
+_BACKFILL_BATCH_BYTES = 8 * 1024 * 1024  # trace bytes per read; ClickHouse is capped at 1 GiB on the hub
 COLUMNS = (
     "trace_id", "started_at", "request_id", "source_file", "method", "path",
     "status", "model", "provider", "account", "requested_tier", "effective_tier",
     "response_tier", "downstream_transport", "upstream_transport", "size_bytes",
-    "client_ip", "user_agent", "trace",
+    "client_ip", "user_agent", *FIDELITY_COLUMNS, "trace",
 )
 
 _CREATE = f"""
@@ -48,6 +57,13 @@ CREATE TABLE IF NOT EXISTS {TRACE_TABLE} (
     size_bytes UInt64,
     client_ip String DEFAULT '',
     user_agent String DEFAULT '',
+    turns UInt32 DEFAULT 0,
+    ultrafast_turns UInt32 DEFAULT 0,
+    changed_turns UInt32 DEFAULT 0,
+    speed_changed UInt32 DEFAULT 0,
+    model_changed UInt32 DEFAULT 0,
+    effort_changed UInt32 DEFAULT 0,
+    ultrafast_fallbacks UInt32 DEFAULT 0,
     trace String CODEC(ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(started_at)
@@ -76,6 +92,11 @@ def init_schema(db):
         if column in columns:
             continue
         db.query(f"ALTER TABLE {TRACE_TABLE} ADD COLUMN IF NOT EXISTS {column} String DEFAULT '' AFTER size_bytes")
+    previous = "user_agent"
+    for column in FIDELITY_COLUMNS:
+        if column not in columns:
+            db.query(f"ALTER TABLE {TRACE_TABLE} ADD COLUMN IF NOT EXISTS {column} UInt32 DEFAULT 0 AFTER {previous}")
+        previous = column
 
 
 def _text(value):
@@ -204,6 +225,55 @@ def _model_tier(value):
     return model if isinstance(model, str) else "", tier if isinstance(tier, str) else ""
 
 
+def _speed(body):
+    tier = body.get("service_tier") or body.get("serviceTier")
+    tier = tier.lower() if isinstance(tier, str) else ""
+    return "" if tier in _STANDARD_TIERS else "priority" if tier == "fast" else tier
+
+
+def _effort(body):
+    for key in ("reasoning", "output_config"):
+        value = body.get(key)
+        if isinstance(value, dict) and isinstance(value.get("effort"), str):
+            return value["effort"].lower()
+    return ""
+
+
+def fidelity(asked, sent):
+    """Count turns the hub sent upstream at a different speed, model or effort than the client asked for.
+
+    `asked` holds the client's request bodies (one per turn), `sent` every upstream attempt, retries included.
+    A trace with no upstream attempt served nothing and counts no turns. Standard, `default` and `auto` are the
+    same speed. A field the client left out isn't compared. Each count is capped at the number of turns."""
+    counts = dict.fromkeys(FIDELITY_COLUMNS, 0)
+    if not asked or not sent:
+        return counts
+    speeds = {_speed(body) for body in asked}
+    models = {body["model"] for body in asked if isinstance(body.get("model"), str) and body["model"]}
+    efforts = {_effort(body) for body in asked} - {""}
+    for body in sent:
+        speed = _speed(body) not in speeds
+        model = bool(models) and isinstance(body.get("model"), str) and body["model"] not in models
+        effort = bool(efforts) and _effort(body) not in efforts
+        counts["speed_changed"] += speed
+        counts["model_changed"] += model
+        counts["effort_changed"] += effort
+        counts["changed_turns"] += speed or model or effort
+        counts["ultrafast_fallbacks"] += speed and "ultrafast" in speeds and _speed(body) != "ultrafast"
+    counts["turns"] = len(asked)
+    counts["ultrafast_turns"] = sum(_speed(body) == "ultrafast" for body in asked)
+    for key in ("changed_turns", "speed_changed", "model_changed", "effort_changed"):
+        counts[key] = min(counts[key], counts["turns"])
+    counts["ultrafast_fallbacks"] = min(counts["ultrafast_fallbacks"], counts["ultrafast_turns"])
+    return counts
+
+
+def _ws_requests(section):
+    for match in _WS_REQUEST.finditer(section):
+        end = _WS_EVENT.search(section, match.end())
+        yield from _json_events(section[match.end():end.start() if end else len(section)])
+
+
 def _timestamp(raw, fallback_ns):
     value = _text(raw)
     value = re.sub(r"\.(\d+)(?=Z|[+-])", lambda m: "." + m[1][:6].ljust(6, "0"), value)
@@ -233,6 +303,7 @@ def _row(name, raw, modified_ns):
     model = provider = account = requested_tier = effective_tier = response_tier = ""
     client_ip = user_agent = ""
     status = 101 if downstream == "websocket" else 0
+    asked, sent = [], []
 
     for label, section in _parts(raw):
         if label == b"HEADERS":
@@ -241,33 +312,33 @@ def _row(name, raw, modified_ns):
             client_ip = _client_ip(headers.get(b"x-forwarded-for", b""))
             user_agent = _text(headers.get(b"user-agent", b""))[:256]
         elif label == b"REQUEST BODY":
-            model, requested_tier = _model_tier(_json(section))
+            body = _json(section)
+            model, requested_tier = _model_tier(body)
+            if body:
+                asked.append(body)
         elif label.startswith(b"API REQUEST") or label == b"API WEBSOCKET TIMELINE":
             for auth in _AUTH.findall(section):
                 fields = dict(part.partition(b"=")[::2] for part in auth.split(b", ") if b"=" in part)
                 provider = _text(fields.get(b"provider", b"")) or provider
                 account = _text(fields.get(b"auth_id", b"")) or account
-            bodies = [section.partition(b"\nBody:\n")[2]] if label.startswith(b"API REQUEST") else [
-                section[match.end():_WS_EVENT.search(section, match.end()).start() if _WS_EVENT.search(section, match.end()) else len(section)]
-                for match in _WS_REQUEST.finditer(section)
-            ]
-            for body in bodies:
-                for event in _json_events(body):
-                    upstream_model, tier = _model_tier(event)
-                    model = model or upstream_model
-                    effective_tier = tier or effective_tier
+            events = _json_events(section.partition(b"\nBody:\n")[2]) if label.startswith(b"API REQUEST") \
+                else _ws_requests(section)
+            for event in events:
+                sent.append(event)
+                upstream_model, tier = _model_tier(event)
+                model = model or upstream_model
+                effective_tier = tier or effective_tier
         elif label in {b"RESPONSE", b"WEBSOCKET TIMELINE"} or label.startswith(b"API RESPONSE"):
             if label == b"RESPONSE":
                 status_match = _STATUS.search(section.partition(b"\n\n")[0])
                 if status_match:
                     status = int(status_match.group(1))
             if label == b"WEBSOCKET TIMELINE":
-                for match in _WS_REQUEST.finditer(section):
-                    end = _WS_EVENT.search(section, match.end())
-                    for event in _json_events(section[match.end():end.start() if end else len(section)]):
-                        ws_model, ws_tier = _model_tier(event)
-                        model = ws_model or model
-                        requested_tier = ws_tier or requested_tier
+                for event in _ws_requests(section):
+                    asked.append(event)
+                    ws_model, ws_tier = _model_tier(event)
+                    model = ws_model or model
+                    requested_tier = ws_tier or requested_tier
             response = section.partition(b"\n\n")[2] if label == b"RESPONSE" else section
             for event in _json_events(response):
                 if event.get("type") == "response.create":
@@ -295,6 +366,7 @@ def _row(name, raw, modified_ns):
         "size_bytes": len(raw),
         "client_ip": client_ip,
         "user_agent": user_agent,
+        **fidelity(asked, sent),
         "trace": _redact(raw),
     }
 
@@ -389,3 +461,37 @@ def ingest_logs(db, logs_dir, state_dir):
     finally:
         connection.close()
     return imported, deferred
+
+
+def fidelity_backfill_rows(db):
+    """Yield trace_metadata rows with turn counts for traces ingested before the counts existed.
+
+    Reads with the dashboard's ClickHouse user. Pipe the rows, one JSON object per line, into
+    `INSERT INTO poolpilot.trace_metadata FORMAT JSONEachRow` as a ClickHouse admin. Each row keeps its
+    `ingested_at`, so it replaces the old row on merge without the event feed delivering old events again."""
+    pending = db.rows("SELECT trace_id, size_bytes FROM trace_metadata FINAL WHERE turns = 0 AND provider != ''")
+    batch, size = [], 0
+    for row in pending:
+        batch.append(row["trace_id"])
+        size += int(row["size_bytes"])
+        if size >= _BACKFILL_BATCH_BYTES:
+            yield from _backfill_batch(db, batch)
+            batch, size = [], 0
+    if batch:
+        yield from _backfill_batch(db, batch)
+
+
+def _backfill_batch(db, ids):
+    params = {"ids": "[" + ",".join("'" + re.sub(r"[^0-9a-f]", "", trace_id) + "'" for trace_id in ids) + "]"}
+    counts = {}
+    raw = db.query("SELECT trace_id, base64Encode(trace) FROM traces WHERE trace_id IN {ids:Array(String)} "
+                   "LIMIT 1 BY trace_id SETTINGS max_threads = 1, max_block_size = 8, output_format_parallel_formatting = 0 FORMAT TSV", params) or b""
+    for line in raw.splitlines():
+        trace_id, _, encoded = line.partition(b"\t")
+        row = _row("backfill.log", base64.b64decode(encoded), 0) if encoded else None
+        if row:
+            counts[trace_id.decode()] = {key: row[key] for key in FIDELITY_COLUMNS}
+    for meta in db.rows("SELECT * FROM trace_metadata FINAL WHERE trace_id IN {ids:Array(String)}", params):
+        found = counts.get(meta["trace_id"])
+        if found and any(found.values()):
+            yield {**meta, **found}
