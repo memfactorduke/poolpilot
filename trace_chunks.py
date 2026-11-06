@@ -224,15 +224,17 @@ def compact(db, index, columns, log=print, wait=time.sleep):
     insert = f"INSERT INTO traces ({', '.join(['ingested_at', *meta_columns, 'trace', 'chunks'])}) FORMAT TabSeparated"
     done_parts, failures = set(), 0
     while True:
+        # `bytes` counts only traces not converted yet: an earlier try may have converted most of a part.
         parts = [part for part in db.rows(
-            "SELECT _part AS part, count() AS rows, sum(size_bytes) AS bytes FROM traces WHERE empty(chunks) "
+            "SELECT _part AS part, count() AS rows, sum(size_bytes) AS total, sumIf(size_bytes, trace_id NOT IN "
+            "(SELECT trace_id FROM traces WHERE notEmpty(chunks))) AS bytes FROM traces WHERE empty(chunks) "
             "GROUP BY _part ORDER BY bytes") if part["part"] not in done_parts]
         if not parts:
             return
         free = _free_space(db)
-        # The biggest part whose chunks fit frees the most space; with no room for any, wait for the smallest.
+        # Of the parts whose chunks fit, the biggest frees the most space; with room for none, wait for the smallest.
         fits = [part for part in parts if _room_needed(part) <= free]
-        part = fits[-1] if fits else parts[0]
+        part = max(fits, key=lambda part: int(part["total"])) if fits else parts[0]
         for _ in range(120):
             if free >= _room_needed(part):
                 break
@@ -250,7 +252,7 @@ def compact(db, index, columns, log=print, wait=time.sleep):
             continue
         failures = 0
         done_parts.add(part["part"])
-        log(f"Compacted {converted} of {listed} traces in part {part['part']} ({int(part['bytes']) / 1e9:.2f} GB raw).")
+        log(f"Compacted {converted} of {listed} traces in part {part['part']} ({int(part['total']) / 1e9:.2f} GB raw).")
 
 
 def _compact_part(db, index, part, meta_columns, insert, wait):

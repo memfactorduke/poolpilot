@@ -47,11 +47,12 @@ class FakeClickHouse:
         if "FROM system.disks" in sql:
             return [{"free_space": str(self.free)}]
         if "GROUP BY _part" in sql:
-            parts = {}
+            parts, chunked = {}, {row["trace_id"] for row in self.traces if row["chunks"]}
             for row in legacy:
-                part = parts.setdefault(row["part"], {"part": row["part"], "rows": 0, "bytes": 0})
+                part = parts.setdefault(row["part"], {"part": row["part"], "rows": 0, "bytes": 0, "total": 0})
                 part["rows"] += 1
-                part["bytes"] += int(row["size_bytes"])
+                part["total"] += int(row["size_bytes"])
+                part["bytes"] += 0 if row["trace_id"] in chunked else int(row["size_bytes"])
             return sorted(parts.values(), key=lambda part: part["bytes"])
         if "SELECT count() AS n FROM traces WHERE _part" in sql:
             return [{"n": str(sum(row["part"] == params["p"] for row in self.traces))}]
