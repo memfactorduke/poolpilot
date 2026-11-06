@@ -16,7 +16,7 @@ cd poolpilot
 
 Use `--menu-only` to install the menu without changing Codex or Claude Code configuration. The installer preserves existing client settings in timestamped backups, installs the menu in `~/Applications`, and configures login startup. The key file is the hub's inference client key. Keep it out of Git. Provider OAuth credentials and the management key stay on the hub.
 
-The menu includes account quotas, Compact/Full views, account actions, Open Web UI, Settings, and Quit. The account pool is the default web page. The web UI controls account sign-in and shared model availability.
+The menu includes account quotas, Compact/Full views, account actions, Open Web UI, Settings, and Quit. The menu bar item shows each pool's own mark, taken from the ChatGPT (Codex) and Claude apps on that Mac. A Mac without one of those apps shows a plain drawn glyph for that pool. The account pool is the default web page. The web UI controls account sign-in and shared model availability.
 
 ## Web dashboard
 
@@ -33,6 +33,14 @@ Click an account in the menu and choose **Reauthenticate…**. PoolPilot opens p
 The account pool also has **Reauthenticate…**. **Open PoolPilot** uses the installed native helper. **Sign in in browser** works without the helper. Complete provider sign-in, then paste the final localhost callback URL into the dialog. The local callback page may fail to load when the helper is absent. Close the dialog to cancel. Sessions expire after about five minutes. Success requires the proxy to report both persistence and adoption under the original credential ID.
 
 Codex reauthentication passes the account's email and workspace to OpenAI sign-in, as native Codex workspace login does. A browser already signed in to another pool account is then steered to the right one. Adding a Codex account asks OpenAI for a fresh sign-in. If an add signs in to an account that is already pooled, the dialog names that account and reports that its sign-in was refreshed. When the result is a wrong account, a declined consent, or a failed save, the dialog says which. If PoolPilot does not open within a few seconds, or its callback port is in use (for example by `codex login`), the dialog switches to the browser path in the same session. The native helper keeps waiting through brief network or hub interruptions. Closing the dialog after the provider has answered lets the hub finish saving. The account list refreshes as soon as a sign-in completes.
+
+## Use a banked reset
+
+Some ChatGPT plans give an account free usage resets. A reset sets the account's weekly and 5-hour limits back to full right away. The hub checks each signed-in Codex account's banked resets every 10 minutes. It shows only the count and the soonest expiry; credit IDs stay on the hub.
+
+In the web UI, a Codex account card with banked resets shows ↺ and the count. Select the account and choose **Use reset**, then **Confirm** within five seconds. In the menu, the count appears next to the account, and turns blue when the account is out. Click the account and choose **Use banked reset…**.
+
+The hub redeems the credit that expires soonest. A retry after a dropped connection reuses the same redeem request ID, so one click can't spend two credits. After a successful reset, the hub clears the proxy's cooldown for the account and reads its quota again. When ChatGPT reports that the account doesn't need a reset, the credit is kept and the action says so. PoolPilot never buys a reset. Each attempt is logged to `resets.jsonl` in the dashboard state directory. `POST /api/accounts/<id>/reset` does the same for scripts on an authorized device.
 
 ## Sign-in history
 

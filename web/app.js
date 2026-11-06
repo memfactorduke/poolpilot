@@ -41,6 +41,8 @@ let timelineEvents = null;
 let timelineLoadedAt = 0;
 let modelShow = "all";
 const activityCache = new Map();
+let resetArmed = null; // {id, until}: the reset button asks once more before it spends a credit
+let resetBusy = null;
 
 function h(tag, props, ...children) {
   const item = document.createElement(tag);
@@ -72,11 +74,11 @@ function icon(name, className = "i sm") {
   return item;
 }
 
-async function request(path, body) {
+async function request(path, body, timeout = 15000) {
   const options = body === undefined ? {} : {
     method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
   };
-  const response = await fetch(path, {...options, signal: AbortSignal.timeout(15000)});
+  const response = await fetch(path, {...options, signal: AbortSignal.timeout(timeout)});
   const payload = await response.json();
   if (!response.ok) {
     const error = new Error(payload.error ?? `Request failed (${response.status}).`);
@@ -614,6 +616,7 @@ function accountNode(account) {
   },
   h("div", {class: "acct-top"}, h("span", {class: `sdot ${state}`}), h("span", {class: "acct-name", text: account.label}),
     account.ultrafast ? h("span", {class: "uf", title: "Ultrafast account"}, icon("bolt", "")) : null,
+    bankedResets(account) && !["signin", "off"].includes(state) ? h("span", {class: `rst${state === "limit" ? " hot" : ""}`, title: resetTitle(account)}, icon("reset", ""), String(bankedResets(account).available)) : null,
     chip ? h("span", {class: `chip ${state}`, text: chip}) : null,
     plan ? h("span", {class: "acct-plan", text: plan}) : null),
   body);
@@ -967,7 +970,7 @@ function renderInspector() {
     banner = callout("bad", "alert", summary.level === "down" ? `${name} is down because of this account.` : "Unavailable.", `${cause} ${fix}`);
   } else if (state === "limit") {
     const back = exhaustedWindow(account);
-    banner = callout("warn", "clock", `${windowTitle(back.name)} used up.`, `Back ${back.reset ? `${relative(back.reset)}, at ${when(back.reset)}` : "when the window resets"}. Other ${name} accounts take its requests meanwhile.`);
+    banner = callout("warn", "clock", `${windowTitle(back.name)} used up.`, `Back ${back.reset ? `${relative(back.reset)}, at ${when(back.reset)}` : "when the window resets"}. Other ${name} accounts take its requests meanwhile.${bankedResets(account) ? " A banked reset brings it back now." : ""}`);
   } else if (state === "reserve") {
     banner = callout("plain", "archive", "Reserve account.", `Takes work only when every regular ${name} account is out of quota or signed out.`);
   } else if (state === "off") {
@@ -992,6 +995,7 @@ function renderInspector() {
     icon("archive", "i sm"), account.reserve ? "Move to regular" : "Move to reserve") : null;
   reserveButton?.addEventListener("click", () => toggleReserve(account, reserveButton));
   const openHistory = () => { historyQuery = account.id; historyPaged = false; };
+  const resetButton = bankedResets(account) && !["signin", "off"].includes(state) ? resetControl(account, state) : null;
 
   element("inspector").replaceChildren(
     h("div", {class: "insp-h"},
@@ -1015,6 +1019,7 @@ function renderInspector() {
           h("dt", {text: "Access token"}), h("dd", {}, state === "signin" ? h("span", {class: "bad-text", text: "Rejected by the provider"})
             : expiry ? h("span", {class: expiry < new Date() ? "bad-text" : "", text: `${expiry < new Date() ? "Expired" : "Expires"} ${when(expiry)} · ${relative(expiry)}`}) : h("span", {class: "muted", text: "Unknown"})),
           canSignIn ? [h("dt", {text: "Sign-ins · 30 days"}), h("dd", {class: "num", text: String(account.auth?.reauth_count_30d ?? 0)})] : null,
+          account.provider === "codex" ? [h("dt", {text: "Banked resets"}), h("dd", {}, resetLine(account))] : null,
           h("dt", {text: "Models"}), h("dd", {}, `${offered.length} offered`, catalog.length ? h("span", {class: "muted", text: `· ${onCount} on in the catalog`}) : null)),
         offered.length ? h("div", {class: "modelchips"}, offered.slice(0, 24).map((model) => h("span", {class: enabled.get(model) === false ? "off" : "", text: model})),
           offered.length > 24 ? h("span", {text: `+${offered.length - 24}`}) : null) : null),
@@ -1035,6 +1040,7 @@ function renderInspector() {
       canSignIn ? h("div", {class: "isec"}, h("h3", {}, h("span", {text: "Recent sign-in activity"}), h("a", {href: "#signins", class: "muted", onclick: openHistory}, "View all")),
         h("div", {id: "inspector-activity"}, activityList(account.id))) : null),
     h("div", {class: "insp-f"},
+      resetButton,
       canSignIn ? h("button", {class: `btn ${state === "signin" ? "primary" : ""}`.trim(), type: "button", id: `inspector-${account.id}-signin`, onclick: () => openSignIn(account)}, icon("key", "i sm"), "Sign in again") : null,
       reserveButton,
       canSignIn ? h("a", {class: "btn fit", href: "#signins", onclick: openHistory}, icon("history", "i sm"), "History") : null,
@@ -1060,6 +1066,55 @@ async function loadActivity(id) {
     activityCache.set(id, {at: Date.now(), events: []});
   }
   if (selectedAccount === id) element("inspector-activity")?.replaceChildren(activityList(id));
+}
+
+function bankedResets(account) {
+  return account.provider === "codex" && account.resets?.available > 0 ? account.resets : null;
+}
+
+function resetTitle(account) {
+  const resets = bankedResets(account);
+  const expiry = toDate(resets.next_expiry);
+  return `${plural(resets.available, "banked reset")}${expiry ? `, the soonest expires ${when(expiry)}` : ""}. Select the account to use one.`;
+}
+
+function resetLine(account) {
+  const resets = bankedResets(account);
+  if (!resets) return h("span", {class: "muted", text: account.resets ? "None" : "Not read yet"});
+  const expiry = toDate(resets.next_expiry);
+  const day = expiry?.toLocaleDateString(undefined, {month: "short", day: "numeric"});
+  return [h("span", {class: "num", text: String(resets.available)}), day ? h("span", {class: "muted", title: `The soonest expires ${when(expiry)}`, text: `next expires ${day}`}) : null];
+}
+
+function resetControl(account, state) {
+  const resets = bankedResets(account);
+  const armed = resetArmed?.id === account.id && resetArmed.until > Date.now();
+  const busy = resetBusy === account.id;
+  const button = h("button", {
+    class: `btn reset${armed || state === "limit" ? " primary" : ""}`, type: "button", id: `inspector-${account.id}-reset`,
+    title: `Puts ${account.label}'s usage limits back to full now. Uses 1 of ${plural(resets.available, "banked reset")}; it never buys one.`,
+    disabled: busy, onclick: () => useReset(account),
+  }, icon("reset", "i sm"), busy ? "Resetting…" : armed ? `Confirm: use 1 of ${resets.available}` : `Use reset (${resets.available})`);
+  return button;
+}
+
+async function useReset(account) {
+  if (resetBusy) return;
+  if (!(resetArmed?.id === account.id && resetArmed.until > Date.now())) {
+    resetArmed = {id: account.id, until: Date.now() + 5000};
+    renderInspector();
+    setTimeout(() => { if (resetArmed?.id === account.id && resetArmed.until <= Date.now()) { resetArmed = null; renderInspector(); } }, 5100);
+    return;
+  }
+  resetArmed = null;
+  resetBusy = account.id;
+  renderInspector();
+  try {
+    const result = await request(`/api/accounts/${account.id}/reset`, {}, 90000);
+    notice(`${result.message} ${result.available ? `${plural(result.available, "banked reset")} left.` : "No banked resets left."}`);
+    setTimeout(refresh, 1500);
+  } catch (error) { notice(error.message); }
+  finally { resetBusy = null; renderInspector(); }
 }
 
 async function toggleReserve(account, button) {

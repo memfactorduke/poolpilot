@@ -22,6 +22,16 @@ def row(label, **fields):
 
 
 class MenuStatusTest(unittest.TestCase):
+    def test_banked_resets_reach_the_seat(self):
+        record = poolpilot.seat_record(row('Work', provider='codex', available=False, status='error',
+                                           resets={'available': 2, 'next_expiry': 1795000000}))
+        seat = poolpilot.mb.parse_seat(record)
+        self.assertEqual(seat.resets, 2)
+        self.assertEqual(seat.reset_expiry.year, 2026)
+        self.assertEqual(poolpilot.mb.parse_seat(poolpilot.seat_record(row('Claude'))).resets, 0)
+        signed_out = poolpilot.seat_record(row('Out', provider='codex', requires_sign_in=True, resets={'available': 1}))
+        self.assertEqual(signed_out['resets']['available'], 0)
+
     def test_rate_limited_account_is_out_not_signed_out(self):
         # The hub before the cooldown status reported a rate-limited account this way.
         seat = poolpilot.seat_record(row('FourBoxes', available=False, status='error', quota={

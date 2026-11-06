@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from Foundation import NSURL
 from urllib.parse import parse_qs, urlsplit
@@ -34,14 +35,23 @@ mb = load_module('poolpilot_subpool', ROOT / 'vendor' / 'subpool_menubar.py')
 claude = load_module('poolpilot_claude', ROOT / 'vendor' / 'claude_ext.py')
 claude.mb = mb
 
-def request(path, body=None):
+def request(path, body=None, timeout=12):
     headers = {'Accept': 'application/json'}
     data = None
     if body is not None:
         headers.update({'Content-Type': 'application/json', 'Origin': BASE})
         data = json.dumps(body).encode()
-    with urlopen(Request(BASE + '/' + path, data=data, headers=headers), timeout=12) as response:
+    with urlopen(Request(BASE + '/' + path, data=data, headers=headers), timeout=timeout) as response:
         return json.load(response)
+
+
+def hub_error(error):
+    """The hub's own sentence for a rejected action, e.g. 'IB-AI has no banked resets.'"""
+    try:
+        message = json.loads(error.read()).get('error')
+    except (OSError, ValueError, AttributeError):
+        message = None
+    return message if isinstance(message, str) and message else f'The hub rejected this (HTTP {error.code}).'
 
 
 def atomic_json(path, value):
@@ -82,6 +92,11 @@ def seat_record(row):
             'plan': plan, 'weight': weight, 'capacity_known': row.get('capacity_known', False),
             'week': week, 'short': short,
             'until': until,
+            # Banked usage resets (Codex): the core draws the ↺ count and offers one when the seat is out.
+            # A signed-out or disabled account can't use one, so it shows none.
+            'resets': {'available': int((row.get('resets') or {}).get('available') or 0)
+                       if state not in ('blocked', 'disabled') else 0,
+                       'next_expiry': reset_time((row.get('resets') or {}).get('next_expiry'))},
             'scoped': [{'name': key, 'used': value.get('used'), 'reset_at': reset_time(value.get('reset'))}
                        for key, value in row.get('quota', {}).items() if key not in ('Session', 'Weekly')]}
 
@@ -377,6 +392,16 @@ class PoolController(mb.Controller):
         heading = menu.addItemWithTitle_action_keyEquivalent_(seat.label, None, '')
         heading.setEnabled_(False)
         menu.addItem_(mb.NSMenuItem.separatorItem())
+        if seat.resets:
+            expiry = f', next expires {mb.fmt_day(seat.reset_expiry)}' if seat.reset_expiry else ''
+            reset = menu.addItemWithTitle_action_keyEquivalent_(
+                f'Use banked reset… ({seat.resets} banked{expiry})', 'resetSeat:', '')
+            reset.setTarget_(self)
+            reset.setRepresentedObject_(seat.name)
+            reset.setEnabled_(True)
+            image = mb.NSImage.imageWithSystemSymbolName_accessibilityDescription_('arrow.counterclockwise.circle', None)
+            if image is not None:
+                reset.setImage_(image)
         if seat.provider in {'codex', 'claude'}:
             login = menu.addItemWithTitle_action_keyEquivalent_('Reauthenticate…', 'reauthenticateSeat:', '')
             login.setTarget_(self)
@@ -400,6 +425,31 @@ class PoolController(mb.Controller):
         identifier, reserved = item.representedObject()
         self.background(lambda: request(f'api/accounts/{identifier}/reserve', {'reserve': not bool(reserved)}),
                         'Updating reserve…', 'Reserve updated')
+
+    def resetSeat_(self, sender):
+        identifier = str(sender.representedObject())
+        seat = next((s for s in (self.model.seats if self.model else []) if s.name == identifier), None)
+        label = seat.label if seat else 'This account'
+        if not self.confirm_reset(seat, label):
+            return
+        self.say(f'Resetting {label}…')
+
+        def work():
+            try:
+                # Redeeming waits on chatgpt.com, which can take a while; the hub retries once.
+                result = request(f'api/accounts/{identifier}/reset', {}, timeout=90)
+                message = result.get('message') or f'{label} is back to full usage.'
+            except HTTPError as error:
+                message = hub_error(error)
+            except Exception as error:
+                message = f'Reset failed ({type(error).__name__})'
+            try:
+                hub.fetch()
+            except Exception:
+                pass
+            mb.AppHelper.callAfter(self.finished, message)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def openDashboard_(self, sender):
         self.run_action('web')
@@ -463,7 +513,9 @@ def main():
     except BlockingIOError:
         return
     threading.Thread(target=hub.run, daemon=True).start()
-    mb.MARKS = 'drawn'
+    # The menu bar shows each pool's real mark, read from the Codex and Claude apps on this Mac. Without
+    # an app, its pool falls back to the drawn glyph.
+    mb.MARKS = 'app'
     app = mb.NSApplication.sharedApplication()
     app.setActivationPolicy_(mb.NSApplicationActivationPolicyAccessory)
     controller = PoolController.alloc().init()
