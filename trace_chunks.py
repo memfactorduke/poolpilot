@@ -197,6 +197,7 @@ def bodies(db, ids, started_at=None):
 
 _COMPACT_BATCH_BYTES = 8 * 1024 * 1024  # raw trace bytes per read, inside ClickHouse's memory cap on the hub
 _FREE_MARGIN = 16 * 1024 * 1024  # smallest parts go first, so a nearly full disk only has to fit a small part's chunks
+_MAX_FAILURES = 40
 _DELETE_BATCH = 1000  # IDs per ALTER, well inside max_query_size
 
 
@@ -208,14 +209,15 @@ def _free_space(db):
 def compact(db, index, columns, log=print, wait=time.sleep):
     """Rewrite traces stored whole as chunked rows, one data part at a time, and delete the whole copies.
 
-    A whole copy is deleted only after its chunked row reads back as the same bytes. Smallest parts go first, and a part waits until the disk has room for its chunks, so this can start on a full
-    disk. Each rewritten row keeps its trace_metadata values and `ingested_at`, so the materialized view writes the
-    row it already has and the event feed doesn't deliver the trace again. Safe to stop and run again.
+    A whole copy is deleted only after its chunked row reads back as the same bytes. Smallest parts go first, and a
+    part waits until the disk has room for its chunks, so this can start on a full disk; a write that fails anyway is
+    retried. Each rewritten row keeps its trace_metadata values and `ingested_at`, so the materialized view writes
+    the row it already has and the event feed doesn't deliver the trace again. Safe to stop and run again.
     Needs SELECT, INSERT and ALTER DELETE on traces, SELECT and INSERT on trace_chunks, SELECT on trace_metadata
     and system.disks."""
     meta_columns = [column for column in columns if column not in ("trace", "chunks")]
     insert = f"INSERT INTO traces ({', '.join(['ingested_at', *meta_columns, 'trace', 'chunks'])}) FORMAT TabSeparated"
-    done_parts = set()
+    done_parts, failures = set(), 0
     while True:
         parts = [part for part in db.rows(
             "SELECT _part AS part, count() AS rows, sum(size_bytes) AS bytes FROM traces WHERE empty(chunks) "
@@ -229,20 +231,33 @@ def compact(db, index, columns, log=print, wait=time.sleep):
                 break
             log(f"Waiting for {need >> 20} MiB free before part {part['part']}.")
             wait(15)
-        listed = db.rows("SELECT trace_id, size_bytes FROM traces WHERE _part = {p:String} AND empty(chunks) "
-                         "ORDER BY started_at", {"p": part["part"]})
-        batch, size, converted = [], 0, []
-        for position, row in enumerate(listed):
-            batch.append(row["trace_id"])
-            size += int(row["size_bytes"])
-            if size >= _COMPACT_BATCH_BYTES or position == len(listed) - 1:
-                converted += _compact_batch(db, index, batch, meta_columns, insert)
-                batch, size = [], 0
-        for group in range(0, len(converted), _DELETE_BATCH):
-            _delete_whole_copies(db, converted[group:group + _DELETE_BATCH], wait)
+        try:
+            converted, listed = _compact_part(db, index, part["part"], meta_columns, insert, wait)
+        except OSError as error:  # usually a full disk: wait for merges to release space, then try the part again
+            failures += 1
+            if failures > _MAX_FAILURES:
+                raise
+            log(f"Part {part['part']} failed ({type(error).__name__}); retrying.")
+            wait(15)
+            continue
+        failures = 0
         done_parts.add(part["part"])
-        log(f"Compacted {len(converted)} of {len(listed)} traces in part {part['part']} "
-            f"({int(part['bytes']) / 1e9:.2f} GB raw).")
+        log(f"Compacted {converted} of {listed} traces in part {part['part']} ({int(part['bytes']) / 1e9:.2f} GB raw).")
+
+
+def _compact_part(db, index, part, meta_columns, insert, wait):
+    listed = db.rows("SELECT trace_id, size_bytes FROM traces WHERE _part = {p:String} AND empty(chunks) "
+                     "ORDER BY started_at", {"p": part})
+    batch, size, converted = [], 0, []
+    for position, row in enumerate(listed):
+        batch.append(row["trace_id"])
+        size += int(row["size_bytes"])
+        if size >= _COMPACT_BATCH_BYTES or position == len(listed) - 1:
+            converted += _compact_batch(db, index, batch, meta_columns, insert)
+            batch, size = [], 0
+    for group in range(0, len(converted), _DELETE_BATCH):
+        _delete_whole_copies(db, converted[group:group + _DELETE_BATCH], wait)
+    return len(converted), len(listed)
 
 
 def _delete_whole_copies(db, ids, wait):

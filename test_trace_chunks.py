@@ -206,7 +206,14 @@ class CompactTest(unittest.TestCase):
                     data = b"\n".join(data.splitlines()[:-1])  # the first trace's own tail
                 return real_query(sql, params, data)
             lost = []
-            db.query = lossy_query
+            full = [True]
+
+            def full_disk_query(sql, params=None, data=None):
+                if sql.startswith("INSERT INTO traces") and full:
+                    full.pop()
+                    raise OSError("NOT_ENOUGH_SPACE")  # the first write fails; the part is tried again
+                return lossy_query(sql, params, data)
+            db.query = full_disk_query
             compact(db, index, COLUMNS, log=lambda line: None, wait=wait)
             self.assertEqual(len([row for row in db.traces if not row["chunks"]]), 2,
                              "the trace that didn't read back, and the one without metadata, keep their whole copy")
