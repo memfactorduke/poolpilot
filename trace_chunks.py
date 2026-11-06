@@ -306,22 +306,27 @@ def _compact_batch(db, index, ids, meta_columns, insert):
     raw = db.query("SELECT trace_id, base64Encode(trace) FROM traces WHERE trace_id IN {ids:Array(String)} AND "
                    "empty(chunks) LIMIT 1 BY trace_id SETTINGS max_threads = 1, max_block_size = 8, "
                    "output_format_parallel_formatting = 0 FORMAT TSV", params) or b""
-    rows, expected = [], {}
+    found = {}
     for line in raw.splitlines():
         trace_id, _, encoded = line.partition(b"\t")
         trace_id = trace_id.decode()
-        row = meta.get(trace_id)
-        if row is None or not encoded:
-            continue  # without its metadata row the trace keeps its whole copy
-        body = base64.b64decode(encoded)
+        if trace_id in meta and encoded:  # without its metadata row the trace keeps its whole copy
+            found[trace_id] = base64.b64decode(encoded)
+    expected = {trace_id: hashlib.sha256(body).digest() for trace_id, body in found.items()}
+    # A retried part skips traces an earlier try converted, so it needs no new space for them.
+    done = set(_verified(db, expected)) if expected else set()
+    rows = []
+    for trace_id, body in found.items():
+        if trace_id in done:
+            continue
+        row = meta[trace_id]
         hashes = store(db, index, body, row["started_at"])
         values = [row["ingested_at"], *(row[column] for column in meta_columns), "", _array(hashes)]
         rows.append(b"\t".join(_tsv(str(value).encode()) for value in values) + b"\n")
-        expected[trace_id] = hashlib.sha256(body).digest()
-    if not rows:
-        return []
-    db.query(insert, data=b"".join(rows))
-    return _verified(db, expected)
+    if rows:
+        db.query(insert, data=b"".join(rows))
+        done.update(_verified(db, {trace_id: digest for trace_id, digest in expected.items() if trace_id not in done}))
+    return [trace_id for trace_id in found if trace_id in done]
 
 
 def _verified(db, expected):

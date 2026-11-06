@@ -227,7 +227,10 @@ class CompactTest(unittest.TestCase):
             self.assertEqual(len([row for row in db.traces if not row["chunks"]]), 2,
                              "the trace that didn't read back, and the one without metadata, keep their whole copy")
             index.db.execute("DELETE FROM chunks")  # forget, so the rerun stores the chunk again
+            chunked = sum(bool(row["chunks"]) for row in db.traces)
             compact(db, index, COLUMNS, log=lambda line: None, wait=wait)
+            self.assertEqual(sum(bool(row["chunks"]) for row in db.traces), chunked + 1,
+                             "the rerun rewrites only the trace that didn't read back")
             index.db.close()
         self.assertEqual(waits[:1], [15], "waits for room before writing")
         self.assertEqual(db.dropped, ["p_small"], "a part converted whole is dropped")
