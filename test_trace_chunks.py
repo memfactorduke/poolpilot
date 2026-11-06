@@ -259,3 +259,27 @@ class CompactTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CompactGiveUpTest(unittest.TestCase):
+    def test_a_part_that_keeps_failing_is_left_whole_and_the_rest_still_compact(self):
+        db = FakeClickHouse()
+        columns = [column for column in COLUMNS if column not in ("trace", "chunks")]
+        for n, part in enumerate(("p_bad", "p_good")):
+            trace_id, raw = f"{n:064x}", conversation(20 + n)
+            base = {**{column: "0" for column in columns}, "trace_id": trace_id, "size_bytes": str(len(raw)),
+                    "started_at": "2026-11-04 01:00:00.000", "ingested_at": "2026-11-04 09:00:00.000"}
+            db.traces.append({**base, "trace": raw, "chunks": [], "part": part})
+            db.metadata[trace_id] = dict(base)
+        real_query = db.query
+
+        def failing_query(sql, params=None, data=None):
+            if "base64Encode(trace)" in sql and f"{0:064x}" in params.get("ids", ""):
+                raise OSError("MEMORY_LIMIT_EXCEEDED")
+            return real_query(sql, params, data)
+        db.query = failing_query
+        with tempfile.TemporaryDirectory() as root:
+            index = ChunkIndex(root)
+            compact(db, index, COLUMNS, log=lambda line: None, wait=lambda seconds: None)
+            index.db.close()
+        self.assertEqual([(row["part"], bool(row["chunks"])) for row in db.traces], [("p_bad", False), ("new", True)])

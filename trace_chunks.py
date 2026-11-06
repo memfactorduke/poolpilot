@@ -198,6 +198,7 @@ def bodies(db, ids, started_at=None):
 _COMPACT_BATCH_BYTES = 8 * 1024 * 1024  # raw trace bytes per read, inside ClickHouse's memory cap on the hub
 _FREE_MARGIN = 16 * 1024 * 1024  # smallest parts go first, so a nearly full disk only has to fit a small part's chunks
 _MAX_FAILURES = 40
+_PART_TRIES = 5
 _SLICE_FROM = 16 * 1024 * 1024  # traces bigger than this are read in slices
 _SLICE_BYTES = 8 * 1024 * 1024
 _DELETE_BATCH = 1000  # IDs per ALTER, well inside max_query_size
@@ -224,7 +225,7 @@ def compact(db, index, columns, log=print, wait=time.sleep):
     and system.disks."""
     meta_columns = [column for column in columns if column not in ("trace", "chunks")]
     insert = f"INSERT INTO traces ({', '.join(['ingested_at', *meta_columns, 'trace', 'chunks'])}) FORMAT TabSeparated"
-    done_parts, failures = set(), 0
+    done_parts, failures, part_failures = set(), 0, {}
     while True:
         # `bytes` counts only traces not converted yet: an earlier try may have converted most of a part.
         parts = [part for part in db.rows(
@@ -249,6 +250,11 @@ def compact(db, index, columns, log=print, wait=time.sleep):
             failures += 1
             if failures > _MAX_FAILURES:
                 raise
+            part_failures[part["part"]] = part_failures.get(part["part"], 0) + 1
+            if part_failures[part["part"]] >= _PART_TRIES:  # e.g. a trace too big to read: keep it whole
+                done_parts.add(part["part"])
+                log(f"Part {part['part']} failed {_PART_TRIES} times ({type(error).__name__}); left whole.")
+                continue
             log(f"Part {part['part']} failed ({type(error).__name__}); retrying.")
             wait(15)
             continue
