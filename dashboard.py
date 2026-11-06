@@ -21,6 +21,7 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 import speeds
+import trace_chunks
 import traces
 from reauth import Reauth, ReauthError
 from model_policy import ModelPolicy, excluded
@@ -405,6 +406,7 @@ class Dashboard:
         self.state = Path(config["state_dir"])
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.logs = Path(config["logs_dir"])
+        self.chunk_index = trace_chunks.ChunkIndex(self.state)
         self.refresh = Event()
         self.lock = Lock()
         self.snapshot = {"accounts": [], "models": {}, "proxy_ok": False, "updated_at": None}
@@ -718,8 +720,10 @@ class Dashboard:
                         self.speeds_ready = True
                     except OSError as error:
                         print(f"Turn speed table unavailable: {type(error).__name__}", file=sys.stderr, flush=True)
+                self.chunk_index.prune()
                 imported, self.deferred_oversize_traces = traces.ingest_logs(
-                    self.db, self.logs, self.state, self.record_speeds if self.speeds_ready else None)
+                    self.db, self.logs, self.state, self.record_speeds if self.speeds_ready else None,
+                    self.chunk_index)
                 if imported:
                     self.last_import = int(time.time())
                 self.record_ingest(True)
@@ -969,11 +973,14 @@ class Dashboard:
             return None
         # The time and ID together match the raw table's primary key.
         rows = self.db.rows("""
-            SELECT * FROM traces
+            SELECT * EXCEPT (trace, chunks) FROM traces
             WHERE started_at = parseDateTime64BestEffort({started:String}, 3, 'UTC') AND trace_id = {id:String}
             ORDER BY ingested_at DESC LIMIT 1 SETTINGS max_threads = 1
             """, {"id": identifier, "started": metadata[0]["started_at"]})
-        return self.describe_trace(rows[0]) if rows else None
+        if not rows:
+            return None
+        body = trace_chunks.bodies(self.db, [identifier], metadata[0]["started_at"]).get(identifier, b"")
+        return self.describe_trace({**rows[0], "trace": body.decode("utf-8", "replace")})
 
     def tailnet(self):
         """Tailnet address -> device, refreshed at most every five minutes and never on the request path twice."""
@@ -1546,10 +1553,17 @@ def main():
                         help="save per-turn speeds for WebSocket traces ingested before they were measured, then exit")
     parser.add_argument("--fidelity-backfill", action="store_true",
                         help="print trace_metadata rows with turn counts for older traces, then exit")
+    parser.add_argument("--compact-traces", action="store_true",
+                        help="rewrite traces stored whole as deduplicated chunks and delete the whole copies, then exit")
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
     if args.speed_backfill:
         print(f"Saved {speeds.backfill(ClickHouse(config['clickhouse']), traces.trace_row):,} turns.")
+        return
+    if args.compact_traces:
+        db = ClickHouse(config["clickhouse"])
+        trace_chunks.compact(db, trace_chunks.ChunkIndex(config["state_dir"]), traces.COLUMNS,
+                             log=lambda line: print(line, flush=True))
         return
     if args.fidelity_backfill:
         for row in traces.fidelity_backfill_rows(ClickHouse(config["clickhouse"])):

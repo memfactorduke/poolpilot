@@ -68,3 +68,30 @@ GRANT SELECT ON system.disks TO poolpilot_traces;
 
 -- Per-turn speeds (speeds.py). The dashboard creates and fills the table.
 GRANT SELECT, INSERT, CREATE TABLE, ALTER ADD COLUMN ON poolpilot.turn_speeds TO poolpilot_traces;
+
+-- Trace bodies are stored as deduplicated chunks (trace_chunks.py): each distinct chunk once in trace_chunks, and a
+-- trace row keeps its chunk hashes in `chunks`. Upgrading an existing hub, as an admin:
+ALTER TABLE poolpilot.traces ADD COLUMN IF NOT EXISTS chunks Array(String) CODEC(ZSTD(3)) AFTER trace;
+CREATE TABLE IF NOT EXISTS poolpilot.trace_chunks
+(
+    `hash` String,
+    `stored_on` Date,
+    `data` String CODEC(ZSTD(3))
+)
+ENGINE = ReplacingMergeTree
+PARTITION BY stored_on
+ORDER BY hash
+TTL stored_on + INTERVAL 18 DAY
+SETTINGS ttl_only_drop_parts = 1, index_granularity = 64;
+GRANT SELECT, INSERT, CREATE TABLE ON poolpilot.trace_chunks TO poolpilot_traces;
+
+-- Chunked rows are small, so the TTL can delete single rows. A merged part would otherwise keep old rows until its
+-- newest row expired, after their chunks are gone. Chunks are kept 18 days: the 14-day trace TTL, the 2 days a
+-- chunk can be shared for, and 2 days' slack. Lengthening the trace TTL means lengthening this one and TRACE_DAYS.
+ALTER TABLE poolpilot.traces MODIFY SETTING ttl_only_drop_parts = 0;
+
+-- Converting traces stored whole before chunking: `dashboard.py <config> --compact-traces` rewrites them one data
+-- part at a time and deletes the whole copies. It needs, while it runs:
+--   GRANT ALTER DELETE ON poolpilot.traces TO poolpilot_traces;
+-- and the grant can be revoked afterwards. It waits for free disk space before each part, so it can start on a
+-- full disk; lowering old_parts_lifetime on traces for the run frees each converted part sooner.

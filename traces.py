@@ -2,11 +2,11 @@
 
 The accompanying lossless-request-log.patch adds the publication marker. Older
 logs are excluded because their completeness cannot be verified. The spool is
-left intact so an interrupted insert can be retried. ClickHouse stores the full
-trace as a binary-safe String with credential-bearing transport headers redacted.
+left intact so an interrupted insert can be retried. Credential-bearing transport headers are
+redacted, and the body is stored as deduplicated chunks (see trace_chunks.py). Rows stored before chunking hold
+the whole body in `trace`.
 """
 
-import base64
 from datetime import datetime, timezone
 from hashlib import sha256
 import ipaddress
@@ -17,6 +17,8 @@ import re
 import sqlite3
 import stat
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+import trace_chunks
 
 TRACE_TABLE = "traces"
 MARKER = b"PoolPilot Trace: atomic-v1"
@@ -33,7 +35,7 @@ COLUMNS = (
     "trace_id", "started_at", "request_id", "source_file", "method", "path",
     "status", "model", "provider", "account", "requested_tier", "effective_tier",
     "response_tier", "downstream_transport", "upstream_transport", "size_bytes",
-    "client_ip", "user_agent", *FIDELITY_COLUMNS, "trace",
+    "client_ip", "user_agent", *FIDELITY_COLUMNS, "trace", "chunks",
 )
 
 _CREATE = f"""
@@ -64,12 +66,13 @@ CREATE TABLE IF NOT EXISTS {TRACE_TABLE} (
     model_changed UInt32 DEFAULT 0,
     effort_changed UInt32 DEFAULT 0,
     ultrafast_fallbacks UInt32 DEFAULT 0,
-    trace String CODEC(ZSTD(3))
+    trace String CODEC(ZSTD(3)),
+    chunks Array(String) CODEC(ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(started_at)
 ORDER BY (started_at, trace_id)
 TTL toDateTime(started_at) + INTERVAL 14 DAY
-SETTINGS ttl_only_drop_parts = 1, max_parts_to_merge_at_once = 4, merge_max_block_size = 128,
+SETTINGS ttl_only_drop_parts = 0, max_parts_to_merge_at_once = 4, merge_max_block_size = 128,
          max_bytes_to_merge_at_max_space_in_pool = 2147483648
 """
 _INSERT = f"INSERT INTO {TRACE_TABLE} ({', '.join(COLUMNS)}) FORMAT TabSeparated"
@@ -85,6 +88,7 @@ _SECRET_WORDS = (b"authorization", b"apikey", b"token", b"secret", b"credential"
 def init_schema(db):
     """Create the trace table using the database selected by the HTTP client."""
     db.query(_CREATE)
+    db.query(trace_chunks.CREATE)
     # Tables created before client attribution gain the columns in place; old rows read as ''.
     columns = {line.split(b"\t", 1)[0].decode() for line in
                (db.query(f"DESCRIBE TABLE {TRACE_TABLE} FORMAT TabSeparated") or b"").splitlines()}
@@ -97,6 +101,8 @@ def init_schema(db):
         if column not in columns:
             db.query(f"ALTER TABLE {TRACE_TABLE} ADD COLUMN IF NOT EXISTS {column} UInt32 DEFAULT 0 AFTER {previous}")
         previous = column
+    if "chunks" not in columns:
+        db.query(f"ALTER TABLE {TRACE_TABLE} ADD COLUMN IF NOT EXISTS chunks Array(String) CODEC(ZSTD(3)) AFTER trace")
 
 
 def _text(value):
@@ -372,6 +378,8 @@ def _row(name, raw, modified_ns):
 
 
 def _tsv(value):
+    if isinstance(value, list):
+        value = "[" + ",".join("'" + item + "'" for item in value) + "]"
     if not isinstance(value, bytes):
         value = str(value).encode("utf-8")
     return (
@@ -400,8 +408,11 @@ def _state_connection(state_dir):
     return connection
 
 
-def ingest_logs(db, logs_dir, state_dir, on_trace=None):
+def ingest_logs(db, logs_dir, state_dir, on_trace=None, index=None):
     """Insert complete new trace files, acknowledging each only after a successful insert.
+
+    The body goes to `trace_chunks` first, so a saved row never points at a chunk that wasn't saved. `index` is the
+    hub's ChunkIndex; one is opened from `state_dir` when it's left out.
 
     `on_trace(row, raw, modified_ns)` runs before each insert, for data derived from the trace; it must not raise.
 
@@ -412,6 +423,7 @@ def ingest_logs(db, logs_dir, state_dir, on_trace=None):
     if not source.is_dir():
         return 0, 0
     connection = _state_connection(state_dir)
+    index = index or trace_chunks.ChunkIndex(state_dir)
     imported = 0
     deferred = 0
     try:
@@ -455,6 +467,8 @@ def ingest_logs(db, logs_dir, state_dir, on_trace=None):
                     continue
                 if on_trace is not None:
                     on_trace(row, raw, meta.st_mtime_ns)
+                row["chunks"] = trace_chunks.store(db, index, row["trace"], row["started_at"])
+                row["trace"] = b""
                 payload = b"\t".join(_tsv(row[column]) for column in COLUMNS) + b"\n"
                 db.query(_INSERT, data=payload)
                 connection.execute(
@@ -493,13 +507,10 @@ def fidelity_backfill_rows(db):
 def _backfill_batch(db, ids):
     params = {"ids": "[" + ",".join("'" + re.sub(r"[^0-9a-f]", "", trace_id) + "'" for trace_id in ids) + "]"}
     counts = {}
-    raw = db.query("SELECT trace_id, base64Encode(trace) FROM traces WHERE trace_id IN {ids:Array(String)} "
-                   "LIMIT 1 BY trace_id SETTINGS max_threads = 1, max_block_size = 8, output_format_parallel_formatting = 0 FORMAT TSV", params) or b""
-    for line in raw.splitlines():
-        trace_id, _, encoded = line.partition(b"\t")
-        row = _row("backfill.log", base64.b64decode(encoded), 0) if encoded else None
+    for trace_id, body in trace_chunks.bodies(db, ids).items():
+        row = _row("backfill.log", body, 0)
         if row:
-            counts[trace_id.decode()] = {key: row[key] for key in FIDELITY_COLUMNS}
+            counts[trace_id] = {key: row[key] for key in FIDELITY_COLUMNS}
     for meta in db.rows("SELECT * FROM trace_metadata FINAL WHERE trace_id IN {ids:Array(String)}", params):
         found = counts.get(meta["trace_id"])
         if found and any(found.values()):
