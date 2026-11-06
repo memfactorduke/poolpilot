@@ -263,9 +263,23 @@ def _compact_part(db, index, part, meta_columns, insert, wait):
         if size >= _COMPACT_BATCH_BYTES or position == len(listed) - 1:
             converted += _compact_batch(db, index, batch, meta_columns, insert)
             batch, size = [], 0
+    if converted and len(converted) == len(listed) and _only_rows(db, part, len(listed)):
+        # Dropping the part frees it at once. A DELETE mutation would first reserve the part's size on disk.
+        try:
+            if not re.fullmatch(r"[0-9A-Za-z_]+", part):
+                raise OSError("unexpected part name")
+            db.query(f"ALTER TABLE traces DROP PART '{part}'")
+            return len(converted), len(listed)
+        except OSError:
+            pass  # merged into another part since: delete the rows instead
     for group in range(0, len(converted), _DELETE_BATCH):
         _delete_whole_copies(db, converted[group:group + _DELETE_BATCH], wait)
     return len(converted), len(listed)
+
+
+def _only_rows(db, part, count):
+    """Whether `part` holds nothing but the `count` whole-body rows just converted."""
+    return int(db.rows("SELECT count() AS n FROM traces WHERE _part = {p:String}", {"p": part})[0]["n"]) == count
 
 
 def _delete_whole_copies(db, ids, wait):

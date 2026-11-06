@@ -39,6 +39,7 @@ class FakeClickHouse:
         self.chunks = {}
         self.chunk_inserts = 0
         self.free = 1 << 40
+        self.dropped, self.deleted = [], 0
 
     def rows(self, sql, params=None):
         params = params or {}
@@ -52,6 +53,8 @@ class FakeClickHouse:
                 part["rows"] += 1
                 part["bytes"] += int(row["size_bytes"])
             return sorted(parts.values(), key=lambda part: part["bytes"])
+        if "SELECT count() AS n FROM traces WHERE _part" in sql:
+            return [{"n": str(sum(row["part"] == params["p"] for row in self.traces))}]
         if "WHERE _part = {p:String}" in sql:
             return [{"trace_id": row["trace_id"], "size_bytes": row["size_bytes"]}
                     for row in legacy if row["part"] == params["p"]]
@@ -78,7 +81,13 @@ class FakeClickHouse:
                 row["chunks"] = listed(row["chunks"])
                 self.traces.append({**row, "part": "new"})
             return b""
+        if sql.startswith("ALTER TABLE traces DROP PART"):
+            part = re.search(r"'([^']+)'", sql)[1]
+            self.dropped.append(part)
+            self.traces = [row for row in self.traces if row["part"] != part]
+            return b""
         if sql.startswith("ALTER TABLE traces DELETE"):
+            self.deleted += 1
             ids = set(listed(sql))
             self.traces = [row for row in self.traces if row["chunks"] or row["trace_id"] not in ids]
             return b""
@@ -186,7 +195,7 @@ class CompactTest(unittest.TestCase):
                         model="gpt", user_agent="codex\ttab")
             # The legacy row predates the turn-count backfill, which only rewrote trace_metadata.
             db.traces.append({**base, "ingested_at": "2026-11-04 09:00:00.000", "trace": raw, "chunks": [],
-                              "part": "p-small" if n < 2 else "p-big"})
+                              "part": "p_small" if n < 2 else "p_big"})
             if n != 5:  # no metadata row: the compactor must leave this trace alone
                 db.metadata[trace_id] = {**base, "ingested_at": "2026-11-04 09:00:00.000", "turns": "3"}
         db.free = 0
@@ -221,6 +230,8 @@ class CompactTest(unittest.TestCase):
             compact(db, index, COLUMNS, log=lambda line: None, wait=wait)
             index.db.close()
         self.assertEqual(waits[:1], [15], "waits for room before writing")
+        self.assertEqual(db.dropped, ["p_small"], "a part converted whole is dropped")
+        self.assertGreater(db.deleted, 0, "rows of a part that isn't fully converted are deleted one by one")
         legacy = [row["trace_id"] for row in db.traces if not row["chunks"]]
         self.assertEqual(legacy, [f"{5:064x}"])
         chunked = {row["trace_id"]: row for row in db.traces if row["chunks"]}
