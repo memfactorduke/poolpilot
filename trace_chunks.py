@@ -198,6 +198,8 @@ def bodies(db, ids, started_at=None):
 _COMPACT_BATCH_BYTES = 8 * 1024 * 1024  # raw trace bytes per read, inside ClickHouse's memory cap on the hub
 _FREE_MARGIN = 16 * 1024 * 1024  # smallest parts go first, so a nearly full disk only has to fit a small part's chunks
 _MAX_FAILURES = 40
+_SLICE_FROM = 16 * 1024 * 1024  # traces bigger than this are read in slices
+_SLICE_BYTES = 8 * 1024 * 1024
 _DELETE_BATCH = 1000  # IDs per ALTER, well inside max_query_size
 
 
@@ -259,12 +261,16 @@ def _compact_part(db, index, part, meta_columns, insert, wait):
     listed = db.rows("SELECT trace_id, size_bytes FROM traces WHERE _part = {p:String} AND empty(chunks) "
                      "ORDER BY started_at", {"p": part})
     batch, size, converted = [], 0, []
-    for position, row in enumerate(listed):
+    for row in listed:
+        if int(row["size_bytes"]) > _SLICE_FROM:  # read on its own, in slices
+            converted += _compact_batch(db, index, [row["trace_id"]], meta_columns, insert, sliced=True)
+            continue
         batch.append(row["trace_id"])
         size += int(row["size_bytes"])
-        if size >= _COMPACT_BATCH_BYTES or position == len(listed) - 1:
+        if size >= _COMPACT_BATCH_BYTES:
             converted += _compact_batch(db, index, batch, meta_columns, insert)
             batch, size = [], 0
+    converted += _compact_batch(db, index, batch, meta_columns, insert)
     if converted and len(converted) == len(listed) and _only_rows(db, part, len(listed)):
         # Dropping the part frees it at once. A DELETE mutation would first reserve the part's size on disk.
         try:
@@ -299,21 +305,37 @@ def _delete_whole_copies(db, ids, wait):
         wait(2)
 
 
-def _compact_batch(db, index, ids, meta_columns, insert):
+def _read_sliced(db, trace_id):
+    """One whole body, a slice per query: reading a 100 MiB trace at once can pass ClickHouse's memory cap."""
+    params, where = {"id": trace_id}, "trace_id = {id:String} AND empty(chunks)"
+    rows = db.rows(f"SELECT length(trace) AS n FROM traces WHERE {where} LIMIT 1 "
+                   "SETTINGS max_threads = 1, max_block_size = 1", params)
+    pieces = []
+    for offset in range(0, int(rows[0]["n"]) if rows else 0, _SLICE_BYTES):
+        pieces.append(base64.b64decode(db.query(
+            f"SELECT base64Encode(substring(trace, {offset + 1}, {_SLICE_BYTES})) FROM traces WHERE {where} LIMIT 1 "
+            "SETTINGS max_threads = 1, max_block_size = 1 FORMAT TSVRaw", params).strip()))
+    return b"".join(pieces)
+
+
+def _compact_batch(db, index, ids, meta_columns, insert, sliced=False):
     if not ids:
         return []
     params = {"ids": _array(ids)}
     meta = {row["trace_id"]: row for row in db.rows(
         "SELECT * FROM trace_metadata FINAL WHERE trace_id IN {ids:Array(String)}", params)}
-    raw = db.query("SELECT trace_id, base64Encode(trace) FROM traces WHERE trace_id IN {ids:Array(String)} AND "
-                   "empty(chunks) LIMIT 1 BY trace_id SETTINGS max_threads = 1, max_block_size = 8, "
-                   "output_format_parallel_formatting = 0 FORMAT TSV", params) or b""
+    if sliced:
+        bodies_read = [(trace_id, _read_sliced(db, trace_id)) for trace_id in ids]
+    else:
+        raw = db.query("SELECT trace_id, base64Encode(trace) FROM traces WHERE trace_id IN {ids:Array(String)} AND "
+                       "empty(chunks) LIMIT 1 BY trace_id SETTINGS max_threads = 1, max_block_size = 1, "
+                       "output_format_parallel_formatting = 0 FORMAT TSV", params) or b""
+        bodies_read = [(trace_id.decode(), base64.b64decode(encoded)) for trace_id, _, encoded in
+                       (line.partition(b"\t") for line in raw.splitlines())]
     found = {}
-    for line in raw.splitlines():
-        trace_id, _, encoded = line.partition(b"\t")
-        trace_id = trace_id.decode()
-        if trace_id in meta and encoded:  # without its metadata row the trace keeps its whole copy
-            found[trace_id] = base64.b64decode(encoded)
+    for trace_id, body in bodies_read:
+        if trace_id in meta and body:  # without its metadata row the trace keeps its whole copy
+            found[trace_id] = body
     expected = {trace_id: hashlib.sha256(body).digest() for trace_id, body in found.items()}
     # A retried part skips traces an earlier try converted, so it needs no new space for them.
     done = set(_verified(db, expected)) if expected else set()

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import trace_chunks
 from trace_chunks import ChunkIndex, bodies, compact, split, store
@@ -54,6 +55,8 @@ class FakeClickHouse:
                 part["total"] += int(row["size_bytes"])
                 part["bytes"] += 0 if row["trace_id"] in chunked else int(row["size_bytes"])
             return sorted(parts.values(), key=lambda part: part["bytes"])
+        if "SELECT length(trace) AS n" in sql:
+            return [{"n": str(len(row["trace"]))} for row in legacy if row["trace_id"] == params["id"]][:1]
         if "SELECT count() AS n FROM traces WHERE _part" in sql:
             return [{"n": str(sum(row["part"] == params["p"] for row in self.traces))}]
         if "WHERE _part = {p:String}" in sql:
@@ -99,6 +102,10 @@ class FakeClickHouse:
             ids = listed(params["ids"])
             return b"\n".join(row["trace_id"].encode() + b"\t" + ",".join(row["chunks"]).encode()
                               for row in self.traces if row["trace_id"] in ids and row["chunks"])
+        if "base64Encode(substring(trace" in sql:
+            offset, length = map(int, re.search(r"substring\(trace, (\d+), (\d+)\)", sql).groups())
+            row = next(row for row in self.traces if row["trace_id"] == params["id"] and not row["chunks"])
+            return base64.b64encode(row["trace"][offset - 1:offset - 1 + length]) + b"\n"
         if "arrayStringConcat(chunks" in sql:
             ids = listed(params["ids"])
             picked = {}
@@ -201,6 +208,9 @@ class CompactTest(unittest.TestCase):
                 db.metadata[trace_id] = {**base, "ingested_at": "2026-11-04 09:00:00.000", "turns": "3"}
         db.free = 0
         waits = []
+        slicing = patch.multiple(trace_chunks, _SLICE_FROM=len(originals[f"{3:064x}"]) - 1, _SLICE_BYTES=4096)
+        slicing.start()
+        self.addCleanup(slicing.stop)  # traces 3 and up are read in 4 KiB slices
         with tempfile.TemporaryDirectory() as root:
             index = ChunkIndex(root)
 
