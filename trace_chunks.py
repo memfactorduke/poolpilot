@@ -331,7 +331,12 @@ def _compact_batch(db, index, ids, meta_columns, insert, sliced=False):
     meta = {row["trace_id"]: row for row in db.rows(
         "SELECT * FROM trace_metadata FINAL WHERE trace_id IN {ids:Array(String)}", params)}
     if sliced:
-        bodies_read = [(trace_id, _read_sliced(db, trace_id)) for trace_id in ids]
+        bodies_read = []
+        for trace_id in ids:
+            try:
+                bodies_read.append((trace_id, _read_sliced(db, trace_id)))
+            except OSError:  # too big for ClickHouse's memory cap even in slices: it stays whole until its TTL
+                pass
     else:
         raw = db.query("SELECT trace_id, base64Encode(trace) FROM traces WHERE trace_id IN {ids:Array(String)} AND "
                        "empty(chunks) LIMIT 1 BY trace_id SETTINGS max_threads = 1, max_block_size = 1, "

@@ -283,3 +283,26 @@ class CompactGiveUpTest(unittest.TestCase):
             compact(db, index, COLUMNS, log=lambda line: None, wait=lambda seconds: None)
             index.db.close()
         self.assertEqual([(row["part"], bool(row["chunks"])) for row in db.traces], [("p_bad", False), ("new", True)])
+
+    def test_a_trace_too_big_to_read_stays_whole_and_its_neighbours_compact(self):
+        db = FakeClickHouse()
+        columns = [column for column in COLUMNS if column not in ("trace", "chunks")]
+        for n in range(3):
+            trace_id, raw = f"{n:064x}", conversation(20 + n) * (4 if n == 0 else 1)
+            base = {**{column: "0" for column in columns}, "trace_id": trace_id, "size_bytes": str(len(raw)),
+                    "started_at": "2026-11-04 01:00:00.000", "ingested_at": "2026-11-04 09:00:00.000"}
+            db.traces.append({**base, "trace": raw, "chunks": [], "part": "p_mixed"})
+            db.metadata[trace_id] = dict(base)
+        real_query = db.query
+
+        def capped_query(sql, params=None, data=None):
+            if "substring(trace" in sql:
+                raise OSError("MEMORY_LIMIT_EXCEEDED")
+            return real_query(sql, params, data)
+        db.query = capped_query
+        with tempfile.TemporaryDirectory() as root, patch.object(trace_chunks, "_SLICE_FROM", len(conversation(22)) + 1):
+            index = ChunkIndex(root)
+            compact(db, index, COLUMNS, log=lambda line: None, wait=lambda seconds: None)
+            index.db.close()
+        self.assertEqual(sorted((row["trace_id"][-1], bool(row["chunks"])) for row in db.traces),
+                         [("0", False), ("1", True), ("2", True)])
