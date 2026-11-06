@@ -206,11 +206,16 @@ def _free_space(db):
     return int(rows[0]["free_space"]) if rows else 0
 
 
+def _room_needed(part):
+    """Room for a part's chunks: they take well under a tenth of its raw bytes."""
+    return int(part["bytes"]) // 10 + _FREE_MARGIN
+
+
 def compact(db, index, columns, log=print, wait=time.sleep):
     """Rewrite traces stored whole as chunked rows, one data part at a time, and delete the whole copies.
 
-    A whole copy is deleted only after its chunked row reads back as the same bytes. Smallest parts go first, and a
-    part waits until the disk has room for its chunks, so this can start on a full disk; a write that fails anyway is
+    A whole copy is deleted only after its chunked row reads back as the same bytes. The biggest part that fits goes first, and
+    with no room for any it waits for the smallest, so this can start on a full disk; a write that fails anyway is
     retried. Each rewritten row keeps its trace_metadata values and `ingested_at`, so the materialized view writes
     the row it already has and the event feed doesn't deliver the trace again. Safe to stop and run again.
     Needs SELECT, INSERT and ALTER DELETE on traces, SELECT and INSERT on trace_chunks, SELECT on trace_metadata
@@ -224,13 +229,16 @@ def compact(db, index, columns, log=print, wait=time.sleep):
             "GROUP BY _part ORDER BY bytes") if part["part"] not in done_parts]
         if not parts:
             return
-        part = parts[0]
-        need = int(part["bytes"]) // 10 + _FREE_MARGIN
+        free = _free_space(db)
+        # The biggest part whose chunks fit frees the most space; with no room for any, wait for the smallest.
+        fits = [part for part in parts if _room_needed(part) <= free]
+        part = fits[-1] if fits else parts[0]
         for _ in range(120):
-            if _free_space(db) >= need:
+            if free >= _room_needed(part):
                 break
-            log(f"Waiting for {need >> 20} MiB free before part {part['part']}.")
+            log(f"Waiting for {_room_needed(part) >> 20} MiB free before part {part['part']}.")
             wait(15)
+            free = _free_space(db)
         try:
             converted, listed = _compact_part(db, index, part["part"], meta_columns, insert, wait)
         except OSError as error:  # usually a full disk: wait for merges to release space, then try the part again
