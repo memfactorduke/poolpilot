@@ -196,7 +196,7 @@ def bodies(db, ids, started_at=None):
 # --- Compacting traces stored whole -------------------------------------------------------------------------------
 
 _COMPACT_BATCH_BYTES = 8 * 1024 * 1024  # raw trace bytes per read, inside ClickHouse's memory cap on the hub
-_FREE_MARGIN = 256 * 1024 * 1024
+_FREE_MARGIN = 16 * 1024 * 1024  # smallest parts go first, so a nearly full disk only has to fit a small part's chunks
 _DELETE_BATCH = 1000  # IDs per ALTER, well inside max_query_size
 
 
