@@ -2,7 +2,11 @@ import json
 from threading import Lock
 import unittest
 
+from pathlib import Path
+import tempfile
+
 from dashboard import Dashboard, claude_plan
+from resets import BankedResets
 
 
 class Stop(BaseException):
@@ -44,6 +48,10 @@ class FakeProxy:
             raise profile
         return profile
 
+    def codex_call(self, auth_index, account_id, method, url, body=None):
+        self.reset_calls = getattr(self, 'reset_calls', []) + [auth_index]
+        return 200, {'credits': [{'id': 'credit-1', 'status': 'available', 'expires_at': '2026-11-20T00:00:00Z'}]}
+
     def quota(self, provider, auth_index, account_id):
         self.quota_calls.append(auth_index)
         return {'Session': {'used': 100.0, 'reset': '2026-11-04T22:20:00+00:00'}}
@@ -71,6 +79,8 @@ def collect_once(files, profiles=None, labels=None):
     app.inventory_changed = OnePass()
     app.ultrafast_auth_ids = None
     app.speed_lock = Lock()
+    app.quota_stale = set()
+    app.resets = BankedResets(app.proxy, Path(tempfile.mkdtemp()))
     try:
         app.collect()
     except Stop:
@@ -128,6 +138,15 @@ class InventoryTest(unittest.TestCase):
                                {'a': {'organization_type': 'claude_max', 'rate_limit_tier': 'default_claude_max_20x'}},
                                {'max.json': {'label': 'Max', 'plan': 'team', 'weight': 3}})
         self.assertEqual((rows['Max']['plan'], rows['Max']['weight']), ('team', 3))
+
+    def test_codex_rows_carry_banked_resets(self):
+        app, rows = collect_once([{'name': 'a.json', 'id': 'a.json', 'provider': 'codex', 'auth_index': 'x',
+                                   'status': 'active'}, claude_file('c.json', 'c')],
+                                 {'c': {'organization_type': 'claude_pro'}},
+                                 {'a.json': {'label': 'A'}, 'c.json': {'label': 'C'}})
+        self.assertEqual(rows['A']['resets'], {'available': 1, 'next_expiry': '2026-11-20T00:00:00Z'})
+        self.assertIsNone(rows['C']['resets'])
+        self.assertEqual(app.proxy.reset_calls, ['x'])
 
     def test_claude_plan_names(self):
         # An unknown Max tier stays unsized rather than guessing between Max and Ultra.

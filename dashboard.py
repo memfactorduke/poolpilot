@@ -26,6 +26,7 @@ from reauth import Reauth, ReauthError
 from model_policy import ModelPolicy, excluded
 from auth_history import AuthHistory
 from alerts import Alerts
+from resets import BankedResets
 
 WEB = Path(__file__).resolve().parent / "web"
 MANAGEMENT = "/v8/management"
@@ -292,6 +293,23 @@ class Proxy:
                 for model in json.loads(response["body"]).get("models", [])
                 if isinstance(model, dict) and isinstance(model.get("slug"), str)}
 
+    def codex_call(self, auth_index, account_id, method, url, body=None):
+        """Call chatgpt.com as one Codex account; the proxy substitutes the account's token."""
+        headers = {"Authorization": "Bearer $TOKEN$", "Accept": "application/json",
+                   "User-Agent": f"codex_cli_rs/{CODEX_CLIENT_VERSION}", "originator": "codex_cli_rs"}
+        if account_id:
+            headers["ChatGPT-Account-ID"] = account_id
+        call = {"auth_index": auth_index, "method": method, "url": url, "header": headers}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            call["data"] = json.dumps(body)
+        response = self.manage("/requests/api-call", "POST", call, timeout=30)
+        try:
+            data = json.loads(response.get("body") or "{}")
+        except ValueError:
+            data = None
+        return response.get("status_code"), data
+
     def claude_profile(self, auth_index):
         """Read one Claude account's organization from the profile Claude Code itself uses."""
         response = self.manage("/requests/api-call", "POST", {
@@ -425,6 +443,8 @@ class Dashboard:
         self.ultrafast_auth_ids = None
         self.auth_history = AuthHistory(self.state)
         self.alerts = Alerts(self.state)
+        self.resets = BankedResets(self.proxy, self.state)
+        self.quota_stale = set()  # accounts whose quota and resets are read again on the next pass
         self.inventory_changed = Event()
         self.reauth = Reauth(self.proxy, self.resolve_account, self.signed_in, self.adopt_account,
                              self.auth_history.record, self.known_accounts)
@@ -580,8 +600,11 @@ class Dashboard:
                 }
                 rows = []
                 quota_jobs = []
+                reset_jobs = []
                 ultrafast_ids = []
                 now = time.monotonic()
+                with self.lock:
+                    stale, self.quota_stale = self.quota_stale, set()
                 self.probe_native_catalogs(files, native_cache, now)
                 self.probe_claude_plans(files, plan_cache, now)
                 for index, file in enumerate(files, 1):
@@ -599,11 +622,12 @@ class Dashboard:
                     identifier = account_id(file)
                     old = quota_cache.get(identifier, (float("-inf"), {}))
                     # Cooling accounts keep refreshing usage so their reset time stays accurate.
-                    if (provider in ("codex", "claude") and file.get("auth_index")
-                            and enabled and not requires_sign_in and now - old[0] >= 300):
-                        claims = file.get("id_token") or {}
-                        quota_jobs.append((identifier, provider, file["auth_index"],
-                                           claims.get("chatgpt_account_id") or seat.get("account_id")))
+                    signed_in = provider in ("codex", "claude") and file.get("auth_index") and enabled and not requires_sign_in
+                    upstream_id = (file.get("id_token") or {}).get("chatgpt_account_id") or seat.get("account_id")
+                    if signed_in and (now - old[0] >= 300 or identifier in stale):
+                        quota_jobs.append((identifier, provider, file["auth_index"], upstream_id))
+                    if signed_in and provider == "codex" and (self.resets.due(identifier, now) or identifier in stale):
+                        reset_jobs.append((identifier, file["auth_index"], upstream_id))
                     priority = int(file.get("priority") or 0)
                     claims = file.get('id_token') or {}
                     detected = plan_cache.get(identifier, (0, ''))[1] if provider == 'claude' else ''
@@ -632,6 +656,7 @@ class Dashboard:
                                                      for tier in tiers if tier.get('id') == 'ultrafast'},
                                  "models": model_ids,
                                  "quota": old[1],
+                                 "resets": self.resets.summary_for(identifier) if provider == "codex" else None,
                                  'requires_sign_in': requires_sign_in,
                                  'access_token_expires_at': file.get('access_token_expires_at'),
                                  'last_refresh': file.get('last_refresh'),
@@ -657,6 +682,13 @@ class Dashboard:
                     with self.lock:
                         for row in rows:
                             row["quota"] = quota_cache.get(row["id"], (0, {}))[1]
+                if reset_jobs:
+                    with ThreadPoolExecutor(max_workers=3) as pool:
+                        list(pool.map(lambda job: self.resets.poll(*job, now), reset_jobs))
+                    with self.lock:
+                        for row in rows:
+                            if row["provider"] == "codex":
+                                row["resets"] = self.resets.summary_for(row["id"])
             except Exception as error:  # The thread must survive any bad pass and retry.
                 with self.lock:
                     self.snapshot = {**self.snapshot, "proxy_ok": False}
@@ -871,6 +903,25 @@ class Dashboard:
                 self.proxy.manage("/credentials/fields", "PATCH", {"name": file["name"], "priority": priority})
                 return {"id": identifier, "reserve": reserve, "priority": priority}
         raise KeyError(identifier)
+
+    def use_reset(self, identifier):
+        """Redeem one of a Codex account's banked usage resets, then read its quota again."""
+        record = self.resolve_account(identifier)
+        label = record["label"]
+        if (record.get("provider") or record.get("type")) != "codex":
+            raise ReauthError(400, "Only Codex accounts have banked resets.")
+        if record.get("requires_sign_in") or not record.get("auth_index"):
+            raise ReauthError(409, f"Sign in to {label} again before using a reset.")
+        upstream_id = ((record.get("id_token") or {}).get("chatgpt_account_id")
+                       or self.labels.get(record["name"], {}).get("account_id"))
+        result = self.resets.redeem(identifier, label, record["auth_index"], upstream_id)
+        with self.lock:
+            self.quota_stale.add(identifier)
+            for row in self.snapshot["accounts"]:
+                if row["id"] == identifier:
+                    row["resets"] = self.resets.summary_for(identifier)
+        self.inventory_changed.set()
+        return {"id": identifier, **result}
 
     def trace_list(self, query):
         model = query.get("model", [""])[0][:120]
@@ -1452,6 +1503,10 @@ class Handler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/api/accounts/([0-9a-f]{24})/reserve", self.path)
             if match:
                 self.respond(200, self.app.reserve(match[1], body.get("reserve")))
+                return
+            match = re.fullmatch(r"/api/accounts/([0-9a-f]{24})/reset", self.path)
+            if match:
+                self.respond(200, self.app.use_reset(match[1]))
                 return
             owner = self.headers.get('Tailscale-User-Login', '').casefold()
             if self.path == '/api/accounts/add':
