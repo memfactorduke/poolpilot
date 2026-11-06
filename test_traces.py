@@ -157,11 +157,15 @@ class TracesTest(unittest.TestCase):
             db.fail = False
             self.assertEqual(ingest_logs(db, logs, state), (1, 0))
             self.assertEqual(ingest_logs(db, logs, state), (0, 0))
-            self.assertTrue(all("ADD COLUMN IF NOT EXISTS" in call[0] for call in db.calls[2:4]))
-            inserts = [call for call in db.calls if call[0].startswith("INSERT INTO ")]
+            self.assertTrue(all("ADD COLUMN IF NOT EXISTS" in call[0] for call in db.calls[3:5]))
+            self.assertTrue(any("ADD COLUMN IF NOT EXISTS chunks" in call[0] for call in db.calls))
+            inserts = [call for call in db.calls if call[0].startswith("INSERT INTO traces ")]
             self.assertEqual(len(inserts), 1)
-            self.assertEqual(len(inserts[0][2].split(b"\t")), len(COLUMNS))
-            self.assertIn(b"\xff\\0\n", inserts[0][2])
+            fields = inserts[0][2].rstrip(b"\n").split(b"\t")
+            self.assertEqual(len(fields), len(COLUMNS))
+            self.assertEqual(fields[COLUMNS.index("trace")], b"", "the body lives in trace_chunks")
+            chunks = [call for call in db.calls if call[0].startswith("INSERT INTO trace_chunks ")]
+            self.assertIn(b"\xff\\0\n", chunks[-1][2])
             self.assertEqual((state / "trace-ingest.sqlite3").stat().st_mode & 0o777, 0o600)
 
     def test_non_trace_logs_are_read_once_until_they_change(self):
@@ -231,19 +235,20 @@ class FidelityTest(unittest.TestCase):
         import base64
         changed = SSE.replace(b'Body:\n{"model":"gpt-test","service_tier":"ultrafast"}',
                               b'Body:\n{"model":"gpt-test","service_tier":"priority"}')
-        meta = {"trace_id": "ab12", "ingested_at": "2026-11-04 05:01:02.123", "size_bytes": "10", "turns": 0}
+        trace_id = "ab12" * 16
+        meta = {"trace_id": trace_id, "ingested_at": "2026-11-04 05:01:02.123", "size_bytes": "10", "turns": 0}
 
         class BackfillDB:
             def rows(self, sql, params=None):
-                return [{"trace_id": "ab12", "size_bytes": "10"}] if "size_bytes FROM" in sql else [dict(meta)]
+                return [{"trace_id": trace_id, "size_bytes": "10"}] if "size_bytes FROM" in sql else [dict(meta)]
 
             def query(self, sql, params=None):
                 self.params = params
-                return b"ab12\t" + base64.b64encode(changed) + b"\n"
+                return trace_id.encode() + b"\t\t" + base64.b64encode(changed) + b"\n"
 
         db = BackfillDB()
         rows = list(fidelity_backfill_rows(db))
-        self.assertEqual(db.params, {"ids": "['ab12']"})
+        self.assertEqual(db.params, {"ids": f"['{trace_id}']"})
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["ingested_at"], meta["ingested_at"])
         self.assertEqual((rows[0]["turns"], rows[0]["ultrafast_fallbacks"]), (1, 1))

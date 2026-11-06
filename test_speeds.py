@@ -104,24 +104,27 @@ class BackfillTest(unittest.TestCase):
                                            b"Auth: provider=codex, auth_id=codex-fd, label=x, type=oauth\n\n")
         started_ms = int(datetime(2026, 11, 5, 2, 44, 40, tzinfo=timezone.utc).timestamp() * 1000)
 
+        aa, bb, cc = "a" * 64, "b" * 64, "c" * 64
+
         class DB:
             def __init__(self):
                 self.inserted, self.asked = [], []
 
             def rows(self, sql, params=None):
                 if "FROM turn_speeds" in sql:
-                    return [{"trace_id": "aa", "input_tokens": "0", "done_ms": str(started_ms + 10000)},
-                            {"trace_id": "bb", "input_tokens": "7", "done_ms": "1"}]
-                return [{"trace_id": "cc", "size_bytes": "10"}, {"trace_id": "bb", "size_bytes": "10"},
-                        {"trace_id": "aa", "size_bytes": "10"}]
+                    return [{"trace_id": aa, "input_tokens": "0", "done_ms": str(started_ms + 10000)},
+                            {"trace_id": bb, "input_tokens": "7", "done_ms": "1"}]
+                return [{"trace_id": cc, "size_bytes": "10"}, {"trace_id": bb, "size_bytes": "10"},
+                        {"trace_id": aa, "size_bytes": "10"}]
 
             def query(self, sql, params=None, data=None):
                 if data is not None:
                     self.inserted += [json.loads(line) for line in data.decode().splitlines()]
                     return b""
                 self.asked.append(params["ids"])
-                return b"\n".join(trace_id + b"\t" + base64.b64encode(body) for trace_id, body in
-                                  ((b"aa", b"http"), (b"cc", b"ws")))
+                # Stored whole: no chunk list, then the body.
+                return b"\n".join(trace_id.encode() + b"\t\t" + base64.b64encode(body) for trace_id, body in
+                                  ((aa, b"http"), (cc, b"ws")))
 
         def trace_row(body):
             return {"status": 200 if body == b"http" else 101, "provider": "codex", "account": "codex-fd",
@@ -139,8 +142,8 @@ class BackfillTest(unittest.TestCase):
             self.assertEqual(speeds.backfill(db, trace_row), 2)
         finally:
             speeds.turn_rows = original
-        self.assertEqual(db.asked, ["['cc','aa']"], "bb already has input; one batch for the rest")
-        self.assertEqual(seen, {"cc": (0, True), "aa": ((started_ms + 10000) * 1_000_000, False)},
+        self.assertEqual(db.asked, [f"['{cc}','{aa}']"], "bb already has input; one batch for the rest")
+        self.assertEqual(seen, {cc: (0, True), aa: ((started_ms + 10000) * 1_000_000, False)},
                          "a new trace is saved untimed; a recorded HTTP turn keeps the finish time it was saved with")
 
 

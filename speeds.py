@@ -8,10 +8,11 @@ a total time only. `served_speed` is what the provider reported back (OpenAI's `
 `usage.speed`), not what the hub sent: it's how to tell a request that asked for Ultrafast from one that got it.
 """
 
-import base64
 from datetime import datetime, timezone
 import json
 import re
+
+import trace_chunks
 
 SPEED_TABLE = "turn_speeds"
 SPEED_COLUMNS = (
@@ -299,17 +300,10 @@ def backfill(db, trace_row):
 
 def _backfill_batch(db, trace_row, finished):
     """`finished` maps trace IDs to the finish time (Unix ns) to time an HTTP turn with, or 0."""
-    params = {"ids": "[" + ",".join("'" + re.sub(r"[^0-9a-f]", "", trace_id) + "'" for trace_id in finished) + "]"}
-    raw = db.query("SELECT trace_id, base64Encode(trace) FROM traces WHERE trace_id IN {ids:Array(String)} "
-                   "LIMIT 1 BY trace_id SETTINGS max_threads = 1, max_block_size = 8, "
-                   "output_format_parallel_formatting = 0 FORMAT TSV", params) or b""
     rows = []
-    for line in raw.splitlines():
-        trace_id, _, encoded = line.partition(b"\t")
-        body = base64.b64decode(encoded) if encoded else b""
+    for trace_id, body in trace_chunks.bodies(db, list(finished)).items():
         trace = trace_row(body) if body else None
         if trace:
-            trace_id = trace_id.decode()
             finished_ns = finished.get(trace_id, 0)
             rows += turn_rows({**trace, "trace_id": trace_id}, body, finished_ns, untimed=not finished_ns)
     insert(db, rows)
