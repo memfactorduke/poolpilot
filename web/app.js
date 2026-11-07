@@ -28,10 +28,13 @@ let traceCursor = "";
 let traceQuery = null;
 let tracePages = 0;
 let traceGeneration = 0;
+let traceFilterTimer = null;
 let traceLive = true;
 let traceProvider = "";
 let selectedTrace = null;
 let detailGeneration = 0;
+let detailReturnFocus = null;
+let traceLinkGeneration = 0;
 let historyGeneration = 0;
 let historyCursor = 0;
 let historyQuery = "";
@@ -1714,12 +1717,42 @@ function traceRow(row) {
       : requested || upstream ? h("span", {class: "tier"}, requested || "—", icon("arrow", "i xs"), h("span", {class: downgraded ? "down" : "", text: upstream || "—"})) : h("span", {class: "muted", text: "—"})),
     h("td", {}, h("span", {class: "tport"}, icon(websocket ? "ws" : "http", "i sm"), websocket ? "WebSocket" : "HTTP")),
     h("td", {class: "client-cell hide-md"}, row.client?.app ? [row.client.app, h("span", {class: "muted", text: `· ${row.client.self ? "this hub" : row.client.device}`})] : h("span", {class: "muted", text: "—"})));
-  item.addEventListener("click", () => showDetail(row));
+  item.addEventListener("click", () => { item.focus({preventScroll: true}); showDetail(row, item); });
   item.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); showDetail(row); } });
   return item;
 }
 
+function setTraceLoading(loading, quiet = false) {
+  const card = element("trace-list-card");
+  const status = element("trace-status");
+  if (card) {
+    card.setAttribute("aria-busy", String(loading));
+    card.classList.toggle("loading", loading && !quiet);
+  }
+  if (status) {
+    status.hidden = !loading || quiet;
+    status.textContent = quiet ? "" : "Loading traces…";
+  }
+}
+
+function traceEmptyMessage() {
+  return snapshot?.trace_storage_ok === false ? "Trace storage is unavailable right now." : "No matching traces.";
+}
+
+function scheduleTraceSearch() {
+  clearTimeout(traceFilterTimer);
+  traceGeneration++;
+  setTraceLoading(true);
+  traceFilterTimer = setTimeout(() => {
+    traceFilterTimer = null;
+    if (page !== "traces") { setTraceLoading(false); return; }
+    loadTraces(false);
+  }, 250);
+}
+
 async function loadTraces(append, quiet) {
+  clearTimeout(traceFilterTimer);
+  traceFilterTimer = null;
   const generation = ++traceGeneration;
   if (!append || !traceQuery) {
     traceCursor = "";
@@ -1727,19 +1760,38 @@ async function loadTraces(append, quiet) {
     traceQuery = {provider: traceProvider, tier: element("trace-tier").value, model: element("trace-model").value.trim()};
   }
   const more = element("more");
+  const target = element("trace-rows");
+  const table = target.closest?.(".tbl-wrap");
+  const focusedTrace = document.activeElement?.closest?.("tr[data-trace]")?.dataset.trace || "";
+  const scrollTop = table?.scrollTop ?? 0;
+  setTraceLoading(true, quiet);
   more.disabled = true;
+  if (!append) more.hidden = true;
+  if (append) more.textContent = "Loading earlier traces…";
   try {
     const rows = await request(`/api/traces?${new URLSearchParams({...traceQuery, before: traceCursor})}`);
     if (generation !== traceGeneration) return;
-    const target = element("trace-rows");
     if (!append) target.replaceChildren();
     target.append(...rows.map(traceRow));
     tracePages += 1;
     if (rows.length) traceCursor = rows.at(-1).trace_id;
-    if (!append && !rows.length) target.append(h("tr", {}, h("td", {class: "empty", colspan: 7, text: "No matching traces."})));
+    if (!append && !rows.length) target.append(h("tr", {}, h("td", {class: "empty", colspan: 7, text: traceEmptyMessage()})));
     more.hidden = rows.length < 50;
-  } catch (error) { if (!quiet) notice(error.message); }
-  finally { if (generation === traceGeneration) more.disabled = false; }
+    if (table) table.scrollTop = append ? scrollTop : 0;
+    if (focusedTrace) target.querySelector(`tr[data-trace="${focusedTrace}"]`)?.focus({preventScroll: true});
+  } catch (error) {
+    if (generation !== traceGeneration || quiet) return;
+    notice(error.message);
+    target.replaceChildren(h("tr", {}, h("td", {class: "empty trace-error", colspan: 7, text: error.message})));
+    more.hidden = true;
+  }
+  finally {
+    if (generation === traceGeneration) {
+      more.disabled = false;
+      more.textContent = "Load earlier traces";
+      setTraceLoading(false);
+    }
+  }
 }
 
 function traceSections(text) {
@@ -1763,9 +1815,19 @@ const SECTION_LIMIT = 200000;
 function sectionBlock(title, content, folded) {
   const pre = h("pre", {tabindex: "0", text: content.length > SECTION_LIMIT ? `${content.slice(0, SECTION_LIMIT)}\n…` : content});
   const copy = h("button", {class: "btn sm", type: "button"}, icon("copy", "i xs"), "Copy");
+  let copyTimer;
   copy.addEventListener("click", async (event) => {
     event.preventDefault();
-    try { await navigator.clipboard.writeText(content); notice("Copied."); } catch { notice("Copying isn't available in this browser."); }
+    try {
+      await navigator.clipboard.writeText(content);
+      clearTimeout(copyTimer);
+      copy.replaceChildren(icon("check", "i xs"), "Copied");
+      copy.setAttribute("aria-label", "Copied");
+      copyTimer = setTimeout(() => {
+        copy.replaceChildren(icon("copy", "i xs"), "Copy");
+        copy.removeAttribute("aria-label");
+      }, 1600);
+    } catch { notice("Copying isn't available in this browser."); }
   });
   const expand = content.length > SECTION_LIMIT ? h("button", {class: "btn sm", type: "button", onclick: (event) => { event.preventDefault(); pre.textContent = content; expand.remove(); }}, "Show all") : null;
   const name = title.toLowerCase().replace(/^api /, "upstream ").replace(/^\w/, (letter) => letter.toUpperCase());
@@ -1776,8 +1838,9 @@ function sectionBlock(title, content, folded) {
     : h("div", {class: "pl"}, h("h4", {}, ...header), pre);
 }
 
-async function showDetail(row) {
+async function showDetail(row, trigger = document.activeElement) {
   const generation = ++detailGeneration;
+  detailReturnFocus = trigger && typeof trigger.focus === "function" && trigger !== element("detail") ? trigger : null;
   selectedTrace = row.trace_id;
   for (const item of element("trace-rows").querySelectorAll("tr")) item.classList.toggle("sel", item.dataset.trace === row.trace_id);
   const requested = row.requested_tier || "—";
@@ -1802,6 +1865,7 @@ async function showDetail(row) {
   body.replaceChildren(...[note, h("p", {class: "loading", text: "Loading trace…"})].filter(Boolean));
   element("detail").classList.add("open");
   element("scrim").classList.add("on");
+  element("detail").setAttribute("aria-busy", "true");
   element("detail").focus({preventScroll: true});
   try {
     const trace = await request(`/api/traces/${encodeURIComponent(row.trace_id)}`);
@@ -1809,8 +1873,12 @@ async function showDetail(row) {
     const sections = traceSections(String(trace.trace ?? "")).map((section, index) => [...section, index])
       .sort((a, b) => sectionRank(a[0]) - sectionRank(b[0]) || a[2] - b[2]);
     body.replaceChildren(...[note, ...sections.map(([title, content]) => sectionBlock(title, content, sectionRank(title) >= 3))].filter(Boolean));
+    element("detail").removeAttribute("aria-busy");
   } catch (error) {
-    if (generation === detailGeneration) body.replaceChildren(...[note, h("p", {class: "loading", text: error.message})].filter(Boolean));
+    if (generation === detailGeneration) {
+      body.replaceChildren(...[note, h("p", {class: "loading", text: error.message})].filter(Boolean));
+      element("detail").removeAttribute("aria-busy");
+    }
   }
 }
 
@@ -1819,10 +1887,14 @@ function closeDetail() {
   ++detailGeneration;
   element("detail").classList.remove("open");
   element("scrim").classList.remove("on");
+  element("detail").removeAttribute("aria-busy");
   const previous = selectedTrace;
   selectedTrace = null;
   for (const item of element("trace-rows").querySelectorAll("tr.sel")) item.classList.remove("sel");
-  element("trace-rows").querySelector(`tr[data-trace="${previous}"]`)?.focus({preventScroll: true});
+  const returnFocus = detailReturnFocus;
+  detailReturnFocus = null;
+  if (page === "traces" && returnFocus?.isConnected) returnFocus.focus({preventScroll: true});
+  else element("trace-rows").querySelector(`tr[data-trace="${previous}"]`)?.focus({preventScroll: true});
 }
 
 // ---------------------------------------------------------------------------
@@ -1861,9 +1933,12 @@ function showFallbackTraces() {
 
 async function openTraceLink(identifier) {
   if (!/^[A-Za-z0-9_.:-]{1,110}$/.test(identifier)) return;
+  const generation = ++traceLinkGeneration;
+  const trigger = document.activeElement;
   try {
     const row = await request(`/api/traces/${encodeURIComponent(identifier)}`);
-    showDetail(row);
+    if (generation !== traceLinkGeneration || page !== "traces") return;
+    showDetail(row, trigger);
   } catch (error) { notice(error.message); }
 }
 
@@ -2015,18 +2090,33 @@ element("history-more").addEventListener("click", () => loadHistory(true));
 element("trace-provider").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-provider]");
   if (!button) return;
+  clearTimeout(traceFilterTimer);
+  traceFilterTimer = null;
   traceProvider = button.dataset.provider;
   renderTraceChrome();
   loadTraces(false);
 });
 element("trace-tier").addEventListener("change", () => loadTraces(false));
-element("trace-model").addEventListener("keydown", (event) => { if (event.key === "Enter") loadTraces(false); });
-element("trace-model").addEventListener("search", () => loadTraces(false));
+element("trace-model").addEventListener("input", scheduleTraceSearch);
+element("trace-model").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    clearTimeout(traceFilterTimer);
+    traceFilterTimer = null;
+    loadTraces(false);
+  }
+});
+element("trace-model").addEventListener("search", scheduleTraceSearch);
 element("more").addEventListener("click", () => loadTraces(true));
 element("live-toggle").addEventListener("click", () => {
   traceLive = !traceLive;
   renderTraceChrome();
   if (traceLive) loadTraces(false, true);
+  else {
+    clearTimeout(traceFilterTimer);
+    traceFilterTimer = null;
+    ++traceGeneration;
+    setTraceLoading(false);
+  }
 });
 element("close-detail").addEventListener("click", closeDetail);
 element("scrim").addEventListener("click", closeDetail);

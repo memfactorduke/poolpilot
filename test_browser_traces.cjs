@@ -58,7 +58,7 @@ const requests = [];
 const context = vm.createContext({
   element: (id) => elements.get(id), document, URLSearchParams, Date, Promise, setTimeout, clearTimeout,
   snapshot: {trace_storage_ok: true}, traceProvider: "", traceQuery: null, traceCursor: "", tracePages: 0,
-  traceGeneration: 0, traceFilterTimer: null, selectedTrace: null,
+  traceGeneration: 0, traceFilterTimer: null, selectedTrace: null, page: "traces",
   h: (tag, props, ...children) => {
     const item = new FakeElement(tag);
     item.className = props?.class || "";
