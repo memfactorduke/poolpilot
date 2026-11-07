@@ -37,6 +37,8 @@ h1,h2,h3,h4,p{margin:0}
 button,input,select{font:inherit;color:inherit}
 button{cursor:pointer;background:none;border:0;padding:0}
 button:disabled{cursor:progress;opacity:.55}
+.btn[aria-busy=true]{cursor:progress;opacity:.75}
+#refresh-pool[aria-busy=true] .i,#refresh[aria-busy=true] .i{animation:spin .9s linear infinite}
 a{color:inherit;text-decoration:none}
 [hidden]{display:none!important}
 .sprite{position:absolute;width:0;height:0;overflow:hidden}

@@ -448,13 +448,25 @@ class Dashboard:
         self.resets = BankedResets(self.proxy, self.state)
         self.quota_stale = set()  # accounts whose quota and resets are read again on the next pass
         self.inventory_changed = Event()
+        # Inventory passes begun and finished. A change made before pass N begins shows in /api/status once
+        # passes_done reaches N, so the web UI can wait for exactly that instead of guessing a delay.
+        self.passes_started = 0
+        self.passes_done = 0
+        self.pending_fields = {}  # account id -> (first pass that reads the change, fields to show until then)
         self.reauth = Reauth(self.proxy, self.resolve_account, self.signed_in, self.adopt_account,
                              self.auth_history.record, self.known_accounts)
 
     def signed_in(self):
         # Refresh the model catalog and the account roster right away after a sign-in.
         self.refresh.set()
+        return self.recollect()
+
+    def recollect(self):
+        """Start an inventory pass now. Returns the first pass that sees every change made before this call."""
+        with self.lock:
+            target = self.passes_started + 1
         self.inventory_changed.set()
+        return target
 
     def known_accounts(self, provider):
         with self.lock:
@@ -593,6 +605,11 @@ class Dashboard:
         native_cache = {}
         plan_cache = {}
         while True:
+            # Clear before the pass, not after the wait, so a wake-up that arrives mid-pass isn't lost.
+            self.inventory_changed.clear()
+            with self.lock:
+                self.passes_started += 1
+                current = self.passes_started
             try:
                 self.policy.initialize()
                 files = self.proxy.manage("/credentials")["files"]
@@ -665,6 +682,12 @@ class Dashboard:
                                  'sign_in_required_at': (file.get('renewal_event') or {}).get('occurred_at')})
                 self.auth_history.observe(rows)
                 with self.lock:
+                    # A pass that read the proxy before a change was made must not undo it on screen.
+                    for row in rows:
+                        target, fields = self.pending_fields.get(row["id"], (0, {}))
+                        if current < target:
+                            row.update(fields)
+                    self.pending_fields = {key: value for key, value in self.pending_fields.items() if current < value[0]}
                     self.snapshot = {"accounts": rows, "models": models, "proxy_ok": True, "updated_at": int(time.time())}
                 try:
                     self.publish_tier_policy([auth for _, auth in sorted(ultrafast_ids)])
@@ -695,8 +718,9 @@ class Dashboard:
                 with self.lock:
                     self.snapshot = {**self.snapshot, "proxy_ok": False}
                 print(f"Inventory unavailable: {type(error).__name__}", file=sys.stderr, flush=True)
+            with self.lock:
+                self.passes_done = current
             self.inventory_changed.wait(15)
-            self.inventory_changed.clear()
 
     def refresh_catalog(self):
         while True:
@@ -773,6 +797,7 @@ class Dashboard:
     def status(self):
         with self.lock:
             snapshot = json.loads(json.dumps(self.snapshot))
+            passes = {"passes_started": self.passes_started, "passes_done": self.passes_done}
         rules, revision = self.policy.read()
         summaries, started = self.auth_history.summary()
         for account in snapshot['accounts']:
@@ -780,7 +805,7 @@ class Dashboard:
         for provider, catalog in snapshot['models'].items():
             for model in catalog:
                 model['enabled'] = not excluded(model.get('slug') or model.get('id'), rules.get(provider, []))
-        return {**snapshot, 'auth_tracking_started_at': started, 'model_revision': revision, "trace_storage_ok": self.ingest_ok, "last_trace_import": self.last_import,
+        return {**snapshot, **passes, 'auth_tracking_started_at': started, 'model_revision': revision, "trace_storage_ok": self.ingest_ok, "last_trace_import": self.last_import,
                 'hub_name': self.config.get('name', 'PoolPilot'),
                 "deferred_oversize_traces": self.deferred_oversize_traces,
                 "last_catalog_refresh": self.last_catalog_refresh,
@@ -904,7 +929,16 @@ class Dashboard:
             if file.get("name") and account_id(file) == identifier:
                 priority = RESERVE_PRIORITY if reserve else 0
                 self.proxy.manage("/credentials/fields", "PATCH", {"name": file["name"], "priority": priority})
-                return {"id": identifier, "reserve": reserve, "priority": priority}
+                # Show the move in /api/status now rather than after the next inventory pass.
+                fields = {"reserve": reserve, "priority": priority}
+                with self.lock:
+                    target = self.passes_started + 1
+                    self.pending_fields[identifier] = (target, fields)
+                    for row in self.snapshot["accounts"]:
+                        if row["id"] == identifier:
+                            row.update(fields)
+                self.inventory_changed.set()
+                return {"id": identifier, **fields, "settle": target}
         raise KeyError(identifier)
 
     def use_reset(self, identifier):
@@ -923,8 +957,7 @@ class Dashboard:
             for row in self.snapshot["accounts"]:
                 if row["id"] == identifier:
                     row["resets"] = self.resets.summary_for(identifier)
-        self.inventory_changed.set()
-        return {"id": identifier, **result}
+        return {"id": identifier, **result, "settle": self.recollect()}
 
     def trace_list(self, query):
         model = query.get("model", [""])[0][:120]
@@ -1484,8 +1517,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             body = json.loads(self.rfile.read(length))
             if self.path == "/api/refresh":
-                self.app.signed_in()
-                self.respond(202, {"queued": True})
+                self.respond(202, {"queued": True, "settle": self.app.signed_in()})
                 return
             if self.path == '/api/models':
                 provider = body.get('provider')

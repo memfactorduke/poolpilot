@@ -56,10 +56,13 @@ class ModelPolicyTest(unittest.TestCase):
         self.proxy.config['oauth']['excluded-models']['codex'].append('gpt-6-luna')
         self.policy.initialize()
         _, revision = self.policy.read()
-        self.policy.update('codex', 'gpt-6-sol', True, revision, self.inventory)
+        result = self.policy.update('codex', 'gpt-6-sol', True, revision, self.inventory)
         with self.assertRaises(ReauthError) as stale:
             self.policy.update('codex', 'gpt-6-luna', True, revision, self.inventory)
         self.assertEqual(stale.exception.status, 409)
+        # The returned revision lets the same device switch the next model straight away.
+        self.policy.update('codex', 'gpt-6-luna', True, result['revision'], self.inventory)
+        self.policy.update('codex', 'gpt-6-luna', False, self.proxy.revision, self.inventory)
         restarted = ModelPolicy(self.proxy, Path(self.temporary.name))
         restarted.initialize()
         rules, current = restarted.read()

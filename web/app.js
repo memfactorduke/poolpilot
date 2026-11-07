@@ -43,6 +43,10 @@ let modelShow = "all";
 const activityCache = new Map();
 let resetArmed = null; // {id, until}: the reset button asks once more before it spends a credit
 let resetBusy = null;
+const pendingReserve = new Map(); // account id -> reserve, shown while the move is on its way to the hub
+const pendingModels = new Map(); // "provider/id" -> enabled, shown while the switch is on its way to the hub
+let modelQueue = Promise.resolve(); // model toggles run one at a time, each with the revision the last one returned
+let settling = 0;
 
 function h(tag, props, ...children) {
   const item = document.createElement(tag);
@@ -96,6 +100,7 @@ function notice(message) {
   if (message) noticeTimer = setTimeout(() => { box.hidden = true; }, 4500);
 }
 
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const clamp = (value) => Math.max(0, Math.min(100, value));
 const plural = (count, word, many = `${word}s`) => `${count} ${count === 1 ? word : many}`;
 const formatCount = (value) => Number(value || 0).toLocaleString();
@@ -445,6 +450,7 @@ function renderFreshness() {
   const age = (Date.now() - lastUpdated) / 1000;
   box.className = `fresh ${connectionLost ? "bad" : age > 60 ? "warn" : ""}`.trim();
   box.textContent = connectionLost ? `Connection lost · last update ${clockTime(new Date(lastUpdated))}`
+    : settling ? "Updating…"
     : age < 5 ? "Updated just now" : age < 60 ? `Updated ${Math.round(age)} s ago` : `Updated ${span(age)} ago`;
 }
 
@@ -991,9 +997,9 @@ function renderInspector() {
   const edges = (currentTraffic()?.edges ?? []).filter((edge) => edge.account === account.id).sort((a, b) => b.requests - a.requests);
   const clients = new Map((currentTraffic()?.clients ?? []).map((client) => [client.key, client]));
   const movable = !["signin", "down"].includes(state);
-  const reserveButton = movable ? h("button", {class: "btn", type: "button", id: `inspector-${account.id}-reserve`, "aria-pressed": String(account.reserve)},
+  const reserveButton = movable ? h("button", {class: "btn", type: "button", id: `inspector-${account.id}-reserve`, "aria-pressed": String(account.reserve),
+    "aria-busy": pendingReserve.has(account.id) ? "true" : null, onclick: () => toggleReserve(account.id)},
     icon("archive", "i sm"), account.reserve ? "Move to regular" : "Move to reserve") : null;
-  reserveButton?.addEventListener("click", () => toggleReserve(account, reserveButton));
   const openHistory = () => { historyQuery = account.id; historyPaged = false; };
   const resetButton = bankedResets(account) && !["signin", "off"].includes(state) ? resetControl(account, state) : null;
 
@@ -1112,19 +1118,32 @@ async function useReset(account) {
   try {
     const result = await request(`/api/accounts/${account.id}/reset`, {}, 90000);
     notice(`${result.message} ${result.available ? `${plural(result.available, "banked reset")} left.` : "No banked resets left."}`);
-    setTimeout(refresh, 1500);
+    settle(result.settle);
   } catch (error) { notice(error.message); }
   finally { resetBusy = null; renderInspector(); }
 }
 
-async function toggleReserve(account, button) {
-  button.disabled = true;
+// Moves the account on screen at once, then asks the hub; a failure puts it back.
+async function toggleReserve(id) {
+  const account = findAccount(id);
+  if (!account || pendingReserve.has(id)) return;
+  const reserve = !account.reserve;
+  pendingReserve.set(id, reserve);
+  account.reserve = reserve;
+  renderPage();
+  let result = null;
   try {
-    await request(`/api/accounts/${account.id}/reserve`, {reserve: !account.reserve});
-    notice(`${account.label} moved to ${account.reserve ? "the regular pool" : "reserve"}.`);
-    setTimeout(refresh, 1200);
-  } catch (error) { notice(error.message); }
-  finally { button.disabled = false; }
+    result = await request(`/api/accounts/${id}/reserve`, {reserve});
+    notice(`${account.label} moved to ${reserve ? "reserve" : "the regular pool"}.`);
+  } catch (error) {
+    notice(error.message);
+  }
+  pendingReserve.delete(id);
+  const current = findAccount(id);
+  if (current && !result) current.reserve = !reserve;
+  ++refreshGeneration; // a status read that left before the move would show it undone
+  renderPage();
+  if (result) settle(result.settle); else refresh(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1261,7 +1280,7 @@ function renderModels() {
       const entitled = ultrafastAccounts(provider, id);
       const reserve = offering.filter((account) => accountState(account) === "reserve").length;
       const toggle = h("button", {class: "switch", type: "button", role: "switch", id: `model-${provider}-${id}`, "aria-checked": String(Boolean(model.enabled)),
-        "aria-label": `${model.display_name || id} on every device`});
+        "aria-busy": pendingModels.has(`${provider}/${id}`) ? "true" : null, "aria-label": `${model.display_name || id} on every device`});
       toggle.addEventListener("click", () => toggleModel(provider, id, model, toggle));
       const cells = columns.map((account) => {
         const state = accountState(account);
@@ -1303,20 +1322,38 @@ function renderModels() {
   element("matrices").replaceChildren(...cards);
 }
 
-async function toggleModel(provider, id, model, toggle) {
+function catalogModel(provider, id) {
+  return (snapshot?.models?.[provider] ?? []).find((model) => (model.slug ?? model.id) === id) ?? null;
+}
+
+// Flips the switch at once. Toggles queue so each one sends the revision the previous one returned,
+// letting several models be switched in a row without a conflict or a wait for the whole status.
+function toggleModel(provider, id, model, toggle) {
   if (toggle.getAttribute("aria-busy") === "true") return;
   const enabled = toggle.getAttribute("aria-checked") !== "true";
   toggle.setAttribute("aria-checked", String(enabled));
   toggle.setAttribute("aria-busy", "true");
   toggle.closest("tr").classList.toggle("off", !enabled);
-  try {
-    await request("/api/models", {provider, id, enabled, revision: snapshot.model_revision});
-    notice(`${model.display_name || id} ${enabled ? "is on" : "is off"} for every device.`);
-  } catch (error) {
-    notice(error.message);
-  } finally {
-    await refresh();
-  }
+  const entry = catalogModel(provider, id);
+  if (entry) entry.enabled = enabled;
+  const key = `${provider}/${id}`;
+  pendingModels.set(key, enabled);
+  modelQueue = modelQueue.then(async () => {
+    try {
+      const result = await request("/api/models", {provider, id, enabled, revision: snapshot.model_revision});
+      if (result.revision) snapshot.model_revision = result.revision;
+      notice(`${model.display_name || id} ${enabled ? "is on" : "is off"} for every device.`);
+    } catch (error) {
+      notice(error.message);
+      const current = catalogModel(provider, id);
+      if (current) current.enabled = !enabled;
+    }
+    if (pendingModels.get(key) === enabled) pendingModels.delete(key);
+    ++refreshGeneration; // drop a status read that left before this change
+    element(`model-${provider}-${id}`)?.removeAttribute("aria-busy");
+    if (page === "models") renderModels();
+  });
+  modelQueue.then(() => refresh(true));
 }
 
 // ---------------------------------------------------------------------------
@@ -1880,17 +1917,31 @@ async function loadTraffic() {
   routingFailed = failed;
 }
 
-async function refresh() {
+// Renders as soon as the status lands; traffic and stats follow in a second render. `statusOnly` skips them.
+async function refresh(statusOnly = false) {
   const generation = ++refreshGeneration;
   try {
     const data = await request("/api/status");
     if (generation !== refreshGeneration) return;
+    for (const [id, reserve] of pendingReserve) {
+      const account = data.accounts?.find((item) => item.id === id);
+      if (account) account.reserve = reserve;
+    }
+    for (const [key, enabled] of pendingModels) {
+      const [provider, id] = [key.slice(0, key.indexOf("/")), key.slice(key.indexOf("/") + 1)];
+      const model = (data.models?.[provider] ?? []).find((item) => (item.slug ?? item.id) === id);
+      if (model) model.enabled = enabled;
+    }
+    const first = !snapshot;
     snapshot = data;
     connectionLost = false;
+    lastUpdated = Date.now();
+    if (first) playIntro();
+    renderPage();
+    if (statusOnly) return;
     const [statsResult] = await Promise.allSettled([data.trace_storage_ok ? request("/api/stats") : Promise.resolve(null), loadTraffic()]);
     if (generation !== refreshGeneration) return;
     stats = statsResult.status === "fulfilled" ? statsResult.value : null;
-    lastUpdated = Date.now();
     renderPage();
     if (page === "traces" && traceLive && tracePages === 1 && !selectedTrace) loadTraces(false, true);
     if (page === "signins" && !historyPaged) loadHistory(false);
@@ -1920,12 +1971,41 @@ element("copy-endpoint").addEventListener("click", async () => {
   try { await navigator.clipboard.writeText(snapshot?.inference_url ?? ""); notice("Inference endpoint copied."); }
   catch { notice("Copying isn't available in this browser."); }
 });
-async function queueRefresh() {
+// Re-reads the status until the hub's inventory pass `target` is done, so a change the hub applies on
+// that pass shows the moment it lands instead of on the next 15-second poll.
+async function settle(target) {
+  settling++;
+  renderFreshness();
   try {
-    await request("/api/refresh", {});
-    notice("Inventory and model catalog refresh queued.");
-    setTimeout(refresh, 2500);
+    if (!Number.isFinite(target)) return; // a hub without pass counters: one read is all we can do
+    for (const deadline = Date.now() + 45000; Date.now() < deadline;) {
+      await refresh(true);
+      if (snapshot && !connectionLost && (snapshot.passes_done ?? Infinity) >= target) return;
+      await pause(700);
+    }
+  } finally {
+    settling--;
+    await refresh();
+    renderFreshness();
+  }
+}
+
+// Asks the hub to read its accounts now and shows the result once it has, e.g. right after a sign-in.
+async function catchUp() {
+  try { await settle((await request("/api/refresh", {})).settle); }
+  catch { refresh(); }
+}
+
+async function queueRefresh(event) {
+  const button = event.currentTarget;
+  if (button.getAttribute("aria-busy") === "true") return;
+  button.setAttribute("aria-busy", "true");
+  try {
+    const result = await request("/api/refresh", {});
+    await settle(result.settle);
+    notice("Accounts and quota are up to date. The model catalog refreshes in the background.");
   } catch (error) { notice(error.message); }
+  finally { button.removeAttribute("aria-busy"); }
 }
 element("refresh-pool").addEventListener("click", queueRefresh);
 element("refresh").addEventListener("click", queueRefresh);
@@ -1979,7 +2059,7 @@ element("add-form").addEventListener("submit", (event) => {
 
 selectPage(location.hash.slice(1));
 setInterval(renderFreshness, 5000);
-refresh().finally(playIntro);
+refresh();
 setInterval(refresh, 15000);
 
 // ---------------------------------------------------------------------------
@@ -2122,7 +2202,7 @@ async function pollSignIn() {
     }
     signInSession = null;
     element(state.status === "ok" ? "signin-close" : "signin-retry").focus({preventScroll:true});
-    refresh();
+    if (state.status === "ok") catchUp(); else refresh();
   } catch (error) {
     if (signInSession !== session) return;
     if ([403, 404, 410].includes(error.status)) {

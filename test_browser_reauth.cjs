@@ -20,7 +20,7 @@ const calls = [];
 const requests = [];
 const context = vm.createContext({
   element, URLSearchParams, Date, Promise, location: {origin:"https://hub.invalid"},
-  notice: () => {}, refresh: () => {},
+  notice: () => {}, refresh: () => {}, catchUp: () => {},
   setInterval: () => 1, clearInterval: () => {},
   request: (route) => {
     calls.push(route);
