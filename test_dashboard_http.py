@@ -55,6 +55,25 @@ class DashboardHTTPTest(unittest.TestCase):
             self.assertEqual(response.getheader("Cache-Control"), "no-store")
             self.assertEqual(int(response.getheader("Content-Length")), len(data))
 
+    def test_unsupported_methods_return_json_and_head_has_no_body(self):
+        response, data = self.request("PUT", "/api/status")
+        self.assertEqual(response.status, 501)
+        self.assertIn("not supported", json.loads(data)["error"])
+        self.assertIn("application/json", response.getheader("Content-Type"))
+        response, data = self.request("HEAD", "/")
+        self.assertEqual(response.status, 501)
+        self.assertEqual(data, b"")
+
+    def test_request_limits_and_upstream_failures_are_clear(self):
+        response, data = self.request("POST", "/api/models", " " * 16385)
+        self.assertEqual(response.status, 413)
+        self.assertIn("16 KB", json.loads(data)["error"])
+        self.app.routing = lambda *_: (_ for _ in ()).throw(OSError("secret /private/config/key"))
+        response, data = self.request("GET", "/api/routing")
+        self.assertEqual(response.status, 503)
+        self.assertIn("Traffic data", json.loads(data)["error"])
+        self.assertNotIn("secret", data.decode())
+
 
 if __name__ == "__main__":
     unittest.main()

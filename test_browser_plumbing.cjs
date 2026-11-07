@@ -130,10 +130,112 @@ test("toast messages coexist and errors remain dismissible", () => {
   assert.doesNotMatch(box.textContent, /Could not save\./);
 });
 
+test("toast expiry stays paused while its dismiss button has keyboard focus", () => {
+  const app = dashboard();
+  app.notice("Saved.", "success");
+  const item = app.elements.get("notice").children[0];
+  item.children[1].focus();
+  item.handlers.focusin();
+  item.handlers.pointerleave();
+  assert.equal(app.timers.size, 0);
+  app.document.activeElement = app.document.body;
+  item.handlers.focusout();
+  assert.equal(app.timers.size, 1);
+});
+
 test("invalid numeric dates do not leak Invalid Date into the UI", () => {
   const app = dashboard();
   assert.equal(app.toDate(NaN), null);
   assert.equal(app.toDate(Infinity), null);
   assert.equal(app.toDate("9999999999999999999999"), null);
   assert.equal(app.toDate(0).valueOf(), 0);
+});
+
+test("visibility, focus, and reconnection refresh immediately but hidden tabs stay quiet", async () => {
+  const app = dashboard();
+  const calls = [];
+  app.request = async route => { calls.push(route); return {accounts: [], clients: []}; };
+  app.document.hidden = true;
+  await app.document.handlers.visibilitychange();
+  await app.window.handlers.focus();
+  await app.window.handlers.online();
+  assert.equal(calls.length, 0);
+  app.document.hidden = false;
+  for (const handler of [app.document.handlers.visibilitychange, app.window.handlers.focus, app.window.handlers.online]) {
+    calls.length = 0;
+    await handler();
+    assert.equal(calls.filter(route => route === "/api/status").length, 1);
+    assert.equal(app.run("connectionLost"), false);
+  }
+  app.window.handlers.offline();
+  assert.equal(app.run("connectionLost"), true);
+});
+
+test("a read started before going offline cannot clear the connection warning", async () => {
+  const app = dashboard();
+  let resolve;
+  app.request = () => new Promise(done => { resolve = done; });
+  const read = app.refresh(true);
+  app.window.handlers.offline();
+  resolve({accounts: []});
+  await read;
+  assert.equal(app.run("connectionLost"), true);
+});
+
+test("traffic window changes share reads for the same window", async () => {
+  const app = dashboard();
+  const pending = [];
+  app.request = route => new Promise(resolve => pending.push({route, resolve}));
+  const first = app.loadTraffic();
+  app.run('routingWindow = "24h"');
+  const second = app.loadTraffic();
+  assert.deepEqual(pending.map(item => item.route), ["/api/routing?window=1h", "/api/routing?window=24h"]);
+  pending[1].resolve({total: 24});
+  pending[0].resolve({total: 1});
+  await Promise.all([first, second]);
+  assert.equal(app.run('traffic["1h"].total'), 1);
+  assert.equal(app.run('traffic["24h"].total'), 24);
+});
+
+test("manual refresh is shared across both page buttons and releases them on failure", async () => {
+  const app = dashboard();
+  const pending = [];
+  app.request = () => new Promise((resolve, reject) => pending.push({resolve, reject}));
+  const pool = app.document.getElementById("refresh-pool");
+  const models = app.document.getElementById("refresh");
+  const first = app.queueRefresh({currentTarget: pool});
+  await app.queueRefresh({currentTarget: models});
+  assert.equal(pending.length, 1);
+  pending[0].reject(new Error("Hub is unavailable."));
+  await first;
+  assert.equal(pool.getAttribute("aria-busy"), null);
+  assert.equal(models.getAttribute("aria-busy"), null);
+  assert.match(app.document.getElementById("notice").textContent, /Hub is unavailable/);
+});
+
+test("page switches restore scroll and focus the heading without replaying the intro", () => {
+  const app = dashboard();
+  app.selectPage("pool");
+  app.window.scrollY = 350;
+  app.selectPage("models");
+  assert.equal(app.document.activeElement.id, "models-title");
+  assert.equal(app.window.scrollY, 0);
+  app.selectPage("pool");
+  assert.equal(app.document.activeElement.id, "pool-title");
+  assert.equal(app.window.scrollY, 350);
+  assert.equal(app.timers.size, 0, "navigation does not replay global bar animations");
+});
+
+test("leaving a trace deep link before it loads cannot open a drawer on another page", async () => {
+  const app = dashboard();
+  const pending = [];
+  let opened = 0;
+  app.loadTraces = () => {};
+  app.showDetail = () => { opened++; };
+  app.request = () => new Promise(resolve => pending.push(resolve));
+  app.selectPage("traces/slow-trace");
+  app.selectPage("models");
+  pending[0]({trace_id: "slow-trace"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(opened, 0);
 });

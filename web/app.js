@@ -18,7 +18,7 @@ let connectionLost = false;
 let lastUpdated = 0;
 let stats = null;
 let refreshGeneration = 0;
-let noticeTimer;
+const notices = new Map();
 let signInSession = null;
 let signInPoll;
 let signInGeneration = 0;
@@ -82,22 +82,59 @@ async function request(path, body, timeout = 15000) {
   const options = body === undefined ? {} : {
     method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
   };
-  const response = await fetch(path, {...options, signal: AbortSignal.timeout(timeout)});
-  const payload = await response.json();
+  let response, text;
+  try {
+    response = await fetch(path, {...options, cache: "no-store", signal: AbortSignal.timeout(timeout)});
+    text = await response.text();
+  } catch (error) {
+    if (error.name === "TimeoutError" || error.name === "AbortError") {
+      throw new Error(body === undefined ? "The hub took too long to respond. Try again."
+        : "The action timed out. It may still finish on the hub. Check its status before trying again.");
+    }
+    throw new Error("Can't reach the hub. Check your connection and Tailscale, then try again.");
+  }
+  let payload;
+  try { payload = JSON.parse(text); } catch { payload = null; }
   if (!response.ok) {
-    const error = new Error(payload.error ?? `Request failed (${response.status}).`);
+    const fallback = [401, 403].includes(response.status) ? "Open PoolPilot from an authorized Tailscale device."
+      : [502, 503, 504].includes(response.status) ? `The hub is temporarily unavailable (${response.status}). Try again shortly.`
+        : `Request failed (${response.status}). Try again.`;
+    const error = new Error(typeof payload?.error === "string" && payload.error.trim() ? payload.error : fallback);
     error.status = response.status;
     throw error;
+  }
+  if (!payload || typeof payload !== "object") {
+    throw new Error(text.trim() ? "The hub returned an unexpected response. Reload the page and try again."
+      : "The hub returned an empty response. Try again shortly.");
   }
   return payload;
 }
 
-function notice(message) {
+function notice(message, tone = "info") {
+  if (message instanceof Error) { tone = "error"; message = message.message; }
+  if (!message || notices.has(message)) return;
   const box = element("notice");
-  clearTimeout(noticeTimer);
-  box.textContent = message;
-  box.hidden = !message;
-  if (message) noticeTimer = setTimeout(() => { box.hidden = true; }, 4500);
+  let timer;
+  let hovered = false;
+  const dismiss = () => {
+    clearTimeout(timer);
+    notices.delete(message);
+    item.remove();
+  };
+  const item = h("div", {class: `toast ${tone}`, role: tone === "error" ? "alert" : "status", "aria-atomic": "true"},
+    h("span", {text: message}), h("button", {class: "toast-close", type: "button", "aria-label": "Dismiss notification", onclick: dismiss}, icon("x")));
+  const expire = () => {
+    clearTimeout(timer);
+    if (tone !== "error" && !hovered && !item.contains(document.activeElement)) timer = setTimeout(dismiss, tone === "success" ? 4500 : 10000);
+  };
+  item.addEventListener("pointerenter", () => { hovered = true; clearTimeout(timer); });
+  item.addEventListener("pointerleave", () => { hovered = false; expire(); });
+  item.addEventListener("focusin", () => clearTimeout(timer));
+  item.addEventListener("focusout", expire);
+  notices.set(message, item);
+  box.hidden = false;
+  box.append(item);
+  expire();
 }
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -108,11 +145,10 @@ const percent = (value) => (value > 0 && value < 1 ? "<1%" : `${Math.round(value
 
 function toDate(value) {
   if (value === null || value === undefined || value === "") return null;
-  if (typeof value === "number") return new Date(value * 1000);
   const text = String(value);
-  if (/^\d+(\.\d+)?$/.test(text)) return new Date(Number(text) * 1000);
   const iso = text.includes("T") ? text : text.replace(" ", "T");
-  const date = new Date(/Z$|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`);
+  const date = typeof value === "number" || /^-?\d+(\.\d+)?$/.test(text) ? new Date(Number(value) * 1000)
+    : new Date(/Z$|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`);
   return Number.isNaN(date.valueOf()) ? null : date;
 }
 
@@ -351,14 +387,14 @@ const appIcon = (app) => (app === "Codex desktop" ? "app" : app === "Earlier req
 // ---------------------------------------------------------------------------
 
 function issues() {
-  if (!snapshot) return [];
   const list = [];
   const signInAction = (account) => (SIGN_IN_PROVIDERS.includes(account.provider)
     ? {label: "Sign in again", id: `attention-${account.id}`, run: () => openSignIn(account)} : null);
   const inspectAction = (account) => ({label: "Inspect", id: `attention-inspect-${account.id}`, run: () => openInspector(account.id)});
   if (connectionLost) {
-    list.push({tone: "bad", critical: true, icon: "alert", title: "Can't reach the hub.", text: `Showing what it reported ${lastUpdated ? `at ${clockTime(new Date(lastUpdated))}` : "earlier"}. This page retries every 15 seconds.`});
+    list.push({tone: "bad", critical: true, icon: "alert", title: "Can't reach the hub.", text: `${lastUpdated ? `Showing what it reported at ${clockTime(new Date(lastUpdated))}.` : "Check your connection and Tailscale."} This page retries every 15 seconds.`});
   }
+  if (!snapshot) return list;
   if (!snapshot.proxy_ok) {
     list.push({tone: "bad", critical: true, icon: "alert", title: "The hub can't reach the proxy.", text: "Requests from your devices fail until it's back. Account details may be stale."});
   }
@@ -434,8 +470,10 @@ function renderHeader() {
   const health = element("health");
   // Non-critical issues stay quiet: a neutral pill with an amber dot. Red is kept for the "everything's broken" kind.
   health.className = `pill ${critical ? "bad" : ""}`.trim();
-  health.replaceChildren(h("span", {class: `sdot ${list.length ? (critical ? "bad" : "limit") : "ok pulse"}`}), list.length ? plural(list.length, "issue") : "All systems normal");
-  health.setAttribute("aria-label", list.length ? `${plural(list.length, "issue")}. Show them` : "All systems normal");
+  const checking = !snapshot && !connectionLost;
+  const label = list.length ? plural(list.length, "issue") : checking ? "Checking" : "All systems normal";
+  health.replaceChildren(h("span", {class: `sdot ${list.length ? (critical ? "bad" : "limit") : checking ? "" : "ok pulse"}`}), h("span", {class: "health-label", text: label}));
+  health.setAttribute("aria-label", `${label}. Show hub health`);
   renderIssuesPop(list);
   element("hub-dot").className = `sdot ${snapshot?.proxy_ok && !connectionLost ? "ok" : "bad"}`;
   element("hub-title").textContent = hubName();
@@ -446,6 +484,7 @@ function renderHeader() {
 
 function renderFreshness() {
   const box = element("freshness");
+  box.className = `fresh ${connectionLost ? "bad" : ""}`.trim();
   if (!lastUpdated) { box.textContent = connectionLost ? "Can't reach the hub" : "Connecting…"; return; }
   const age = (Date.now() - lastUpdated) / 1000;
   box.className = `fresh ${connectionLost ? "bad" : age > 60 ? "warn" : ""}`.trim();
@@ -504,8 +543,8 @@ function renderIssuesPop(list = issues()) {
     item.action ? h("button", {class: "btn sm", type: "button", id: item.action.id ? `issue-${item.action.id}` : null,
       onclick: () => { closeIssues(); item.action.run(); }}, item.action.label) : null));
   pop.replaceChildren(
-    h("div", {class: "ipop-head"}, list.length ? plural(list.length, "issue") : "Nothing needs attention"),
-    list.length ? h("ul", {class: "ipop-list"}, ...rows) : h("p", {class: "ipop-empty", text: "Every pool is serving and the hub is reachable."}));
+    h("div", {class: "ipop-head"}, list.length ? plural(list.length, "issue") : snapshot ? "Nothing needs attention" : "Checking hub health"),
+    list.length ? h("ul", {class: "ipop-list"}, ...rows) : h("p", {class: "ipop-empty", text: snapshot ? "Every pool is serving and the hub is reachable." : "Waiting for the hub's first status update."}));
   if (focused) document.getElementById(focused)?.focus({preventScroll: true});
 }
 
@@ -1830,7 +1869,11 @@ function closeDetail() {
 // ---------------------------------------------------------------------------
 
 const PAGES = ["pool", "models", "signins", "traces"];
+const pageScroll = new Map();
+const refreshReads = new Map();
+const trafficReads = new Map();
 let page = "";
+let pageGeneration = 0;
 let introTimer;
 
 function playIntro() {
@@ -1859,30 +1902,32 @@ function showFallbackTraces() {
   loadTraces(false);
 }
 
-async function openTraceLink(identifier) {
+async function openTraceLink(identifier, generation) {
   if (!/^[A-Za-z0-9_.:-]{1,110}$/.test(identifier)) return;
   try {
     const row = await request(`/api/traces/${encodeURIComponent(identifier)}`);
-    showDetail(row);
-  } catch (error) { notice(error.message); }
+    if (generation === pageGeneration && page === "traces") showDetail(row);
+  } catch (error) { if (generation === pageGeneration) notice(error); }
 }
 
 function selectPage(name) {
+  const generation = ++pageGeneration;
   const [base, link] = String(name).split("/");
   if (link) {
     history.replaceState(null, "", `#${base}`);
-    openTraceLink(link);
+    if (base === "traces") openTraceLink(link, generation);
     name = base;
   }
   const next = PAGES.includes(name) ? name : "pool";
   const changed = next !== page;
+  const previous = page;
+  if (changed && previous) pageScroll.set(previous, window.scrollY);
   page = next;
   for (const view of PAGES) {
     const section = element(view);
     const show = view === page;
     if (show && section.hidden && changed) {
       section.classList.remove("anim");
-      void section.offsetWidth;
       section.classList.add("anim");
     }
     section.hidden = !show;
@@ -1893,15 +1938,27 @@ function selectPage(name) {
   }
   if (page !== "pool" && selectedAccount) closeInspector();
   if (page !== "traces") closeDetail();
-  if (changed) playIntro();
+  if (changed) closeIssues();
   if (snapshot) renderPage();
+  if (changed && previous) {
+    const heading = element(`${page}-title`);
+    heading.setAttribute("tabindex", "-1");
+    heading.focus({preventScroll: true});
+    window.scrollTo(0, pageScroll.get(page) ?? 0);
+  }
   if (changed && page === "traces") loadTraces(false);
   if (changed && page === "signins") { loadHistory(false); loadTimeline(false); }
 }
 
 async function loadTraffic() {
   const windows = [...new Set(["1h", routingWindow])];
-  const results = await Promise.allSettled(windows.map((window) => request(`/api/routing?window=${window}`)));
+  const results = await Promise.allSettled(windows.map((window) => {
+    if (!trafficReads.has(window)) {
+      const read = request(`/api/routing?window=${window}`).finally(() => trafficReads.delete(window));
+      trafficReads.set(window, read);
+    }
+    return trafficReads.get(window);
+  }));
   let failed = false;
   results.forEach((result, index) => {
     if (result.status === "fulfilled") {
@@ -1918,11 +1975,32 @@ async function loadTraffic() {
 }
 
 // Renders as soon as the status lands; traffic and stats follow in a second render. `statusOnly` skips them.
-async function refresh(statusOnly = false) {
-  const generation = ++refreshGeneration;
+function refresh(statusOnly = false) {
+  const active = refreshReads.get(statusOnly);
+  if (active?.generation === refreshGeneration) return active.promise;
+  const read = {generation: refreshGeneration};
+  read.promise = performRefresh(statusOnly, read.generation).finally(() => {
+    if (refreshReads.get(statusOnly) === read) refreshReads.delete(statusOnly);
+  });
+  refreshReads.set(statusOnly, read);
+  return read.promise;
+}
+
+async function performRefresh(statusOnly, generation) {
+  if (!statusOnly) {
+    if (!await refresh(true) || generation !== refreshGeneration) return false;
+    const [statsResult] = await Promise.allSettled([snapshot.trace_storage_ok ? request("/api/stats") : Promise.resolve(null), loadTraffic()]);
+    if (generation !== refreshGeneration) return false;
+    stats = statsResult.status === "fulfilled" ? statsResult.value : null;
+    renderPage();
+    if (page === "traces" && traceLive && tracePages === 1 && !selectedTrace) loadTraces(false, true);
+    if (page === "signins" && !historyPaged) loadHistory(false);
+    if (page === "signins") loadTimeline(false);
+    return true;
+  }
   try {
     const data = await request("/api/status");
-    if (generation !== refreshGeneration) return;
+    if (generation !== refreshGeneration) return false;
     for (const [id, reserve] of pendingReserve) {
       const account = data.accounts?.find((item) => item.id === id);
       if (account) account.reserve = reserve;
@@ -1938,18 +2016,13 @@ async function refresh(statusOnly = false) {
     lastUpdated = Date.now();
     if (first) playIntro();
     renderPage();
-    if (statusOnly) return;
-    const [statsResult] = await Promise.allSettled([data.trace_storage_ok ? request("/api/stats") : Promise.resolve(null), loadTraffic()]);
-    if (generation !== refreshGeneration) return;
-    stats = statsResult.status === "fulfilled" ? statsResult.value : null;
-    renderPage();
-    if (page === "traces" && traceLive && tracePages === 1 && !selectedTrace) loadTraces(false, true);
-    if (page === "signins" && !historyPaged) loadHistory(false);
-    if (page === "signins") loadTimeline(false);
+    return true;
   } catch {
-    if (generation !== refreshGeneration) return;
+    if (generation !== refreshGeneration) return false;
     connectionLost = true;
-    if (snapshot) renderPage(); else renderHeader();
+    if (snapshot) renderPage();
+    else { renderHeader(); element("status-line").textContent = "Can't reach the hub. Check your connection and Tailscale. Retrying automatically."; }
+    return false;
   }
 }
 
@@ -1977,15 +2050,18 @@ async function settle(target) {
   settling++;
   renderFreshness();
   try {
-    if (!Number.isFinite(target)) return; // a hub without pass counters: one read is all we can do
+    if (!Number.isFinite(target)) return await refresh(true);
     for (const deadline = Date.now() + 45000; Date.now() < deadline;) {
       await refresh(true);
-      if (snapshot && !connectionLost && (snapshot.passes_done ?? Infinity) >= target) return;
+      if (snapshot && !connectionLost && (snapshot.passes_done ?? Infinity) >= target) return true;
       await pause(700);
     }
+    notice(connectionLost ? "Can't confirm the update while the hub is unreachable. The page will retry automatically."
+      : "The hub is still updating. Its latest status will appear automatically.", "error");
+    return false;
   } finally {
     settling--;
-    await refresh();
+    refresh();
     renderFreshness();
   }
 }
@@ -1993,19 +2069,19 @@ async function settle(target) {
 // Asks the hub to read its accounts now and shows the result once it has, e.g. right after a sign-in.
 async function catchUp() {
   try { await settle((await request("/api/refresh", {})).settle); }
-  catch { refresh(); }
+  catch (error) { notice(error); refresh(); }
 }
 
 async function queueRefresh(event) {
   const button = event.currentTarget;
   if (button.getAttribute("aria-busy") === "true") return;
-  button.setAttribute("aria-busy", "true");
+  const buttons = [element("refresh-pool"), element("refresh")];
+  for (const item of buttons) item.setAttribute("aria-busy", "true");
   try {
     const result = await request("/api/refresh", {});
-    await settle(result.settle);
-    notice("Accounts and quota are up to date. The model catalog refreshes in the background.");
-  } catch (error) { notice(error.message); }
-  finally { button.removeAttribute("aria-busy"); }
+    if (await settle(result.settle)) notice("Accounts and quota are up to date. The model catalog refreshes in the background.", "success");
+  } catch (error) { notice(error); }
+  finally { for (const item of buttons) item.removeAttribute("aria-busy"); }
 }
 element("refresh-pool").addEventListener("click", queueRefresh);
 element("refresh").addEventListener("click", queueRefresh);
@@ -2032,11 +2108,32 @@ element("close-detail").addEventListener("click", closeDetail);
 element("scrim").addEventListener("click", closeDetail);
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
-  if (!element("issues-pop").hidden) closeIssues(true);
-  else if (element("detail").classList.contains("open")) closeDetail();
-  else if (selectedAccount) closeInspector();
+  if (!element("issues-pop").hidden) { event.preventDefault(); closeIssues(true); }
+  else if (element("detail").classList.contains("open")) { event.preventDefault(); closeDetail(); }
+  else if (selectedAccount) { event.preventDefault(); closeInspector(); }
+});
+document.addEventListener("click", (event) => {
+  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const link = event.target.closest('.top a[href^="#"]');
+  if (!link) return;
+  event.preventDefault();
+  const hash = link.getAttribute("href");
+  if (hash !== location.hash) history.pushState(null, "", hash);
+  selectPage(hash.slice(1));
 });
 window.addEventListener("hashchange", () => selectPage(location.hash.slice(1)));
+function resumeRefresh() {
+  if (document.hidden) return;
+  return refresh(refreshReads.get(false)?.generation === refreshGeneration);
+}
+document.addEventListener("visibilitychange", resumeRefresh);
+window.addEventListener("focus", resumeRefresh);
+window.addEventListener("online", resumeRefresh);
+window.addEventListener("offline", () => {
+  ++refreshGeneration;
+  connectionLost = true;
+  if (snapshot) renderPage(); else renderHeader();
+});
 new ResizeObserver(scheduleWires).observe(element("canvas"));
 let resizeTimer;
 window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (page === "signins") renderTimeline(); }, 150); });
@@ -2057,10 +2154,11 @@ element("add-form").addEventListener("submit", (event) => {
   openSignIn({provider, label});
 });
 
+history.scrollRestoration = "manual";
 selectPage(location.hash.slice(1));
-setInterval(renderFreshness, 5000);
+setInterval(() => { if (!document.hidden) renderFreshness(); }, 1000);
 refresh();
-setInterval(refresh, 15000);
+setInterval(() => { if (!document.hidden) refresh(); }, 15000);
 
 // ---------------------------------------------------------------------------
 // Sign-in flow. test_browser_reauth.cjs runs everything below this line in isolation.
