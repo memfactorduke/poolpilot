@@ -1380,15 +1380,40 @@ class Handler(BaseHTTPRequestHandler):
 
     def respond(self, status, payload, content_type="application/json; charset=utf-8"):
         data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def send_error(self, code, message=None, explain=None):
+        messages = {400: "Malformed HTTP request.", 404: "Not found.", 501: "This HTTP method is not supported."}
+        self.respond(code, {"error": messages.get(code, "The request could not be processed.")})
+
+    def read_body(self, require_content_type=True):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ReauthError(400, "Expected a valid Content-Length header.")
+        if not 0 <= length <= 16384:
+            raise ReauthError(413, "The request body must be no larger than 16 KB.")
+        if require_content_type and self.headers.get_content_type() != "application/json":
+            raise ReauthError(415, "Expected a JSON request with Content-Type application/json.")
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            raise ReauthError(400, "Expected valid JSON in the request body.")
+        if not isinstance(body, dict):
+            raise ReauthError(400, "Expected a JSON object in the request body.")
+        return body
 
     def allowed(self):
         login = self.headers.get("Tailscale-User-Login", "").casefold()
@@ -1440,7 +1465,9 @@ class Handler(BaseHTTPRequestHandler):
                 query = parse_qs(path.query)
                 self.respond(200, self.app.events(float(query.get("since", ["0"])[0]), int(query.get("limit", ["100"])[0])))
             except ValueError:
-                self.respond(400, {"error": "Invalid request."})
+                self.respond(400, {"error": "Expected a numeric event cursor and an integer limit."})
+            except (OSError, KeyError, IndexError):
+                self.respond(503, {"error": "The event feed is temporarily unavailable."})
             return
         if not self.allowed():
             self.respond(403, {"error": "Open PoolPilot from an authorized Tailscale device."})
@@ -1477,10 +1504,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(404, {"error": "Not found."})
         except ReauthError as error:
             self.respond(error.status, {'error': str(error)})
-        except ValueError:
-            self.respond(400, {"error": "Invalid request."})
+        except ValueError as error:
+            messages = {"Invalid history filter": "Invalid sign-in history account or cursor.",
+                        "invalid cursor": "Invalid trace cursor. Refresh the trace list.",
+                        "invalid trace": "Invalid trace identifier."}
+            self.respond(400, {"error": messages.get(str(error), "Invalid request parameters.")})
         except (OSError, KeyError, IndexError):
-            self.respond(503, {"error": "Data is temporarily unavailable."})
+            resource = {"/api/status": "Hub status", "/api/stats": "Hub statistics", "/api/routing": "Traffic data",
+                        "/api/auth/history": "Sign-in history"}.get(path.path, "Dashboard data")
+            self.respond(503, {"error": f"{resource} is temporarily unavailable. Try again shortly."})
 
     def alert_action(self, body):
         if self.path == "/api/alerts/claim":
@@ -1495,27 +1527,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path in ("/api/alerts/claim", "/api/alerts/ack") and self.events_key_ok():
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if not 0 <= length <= 16384:
-                    raise ValueError("body too large")
-                body = json.loads(self.rfile.read(length) or b"{}")
-                if not isinstance(body, dict):
-                    raise ValueError("object required")
+                body = self.read_body(require_content_type=False)
                 self.respond(200, self.alert_action(body))
+            except ReauthError as error:
+                self.respond(error.status, {"error": str(error)})
             except ValueError:
-                self.respond(400, {"error": "Invalid action."})
+                self.respond(400, {"error": "Provide alert ids or set all to true."})
             except OSError:
                 self.respond(503, {"error": "Alerts are temporarily unavailable."})
             return
-        if not self.allowed() or self.headers.get("Origin") != self.app.config["public_url"]:
-            self.respond(403, {"error": "Action rejected."})
+        if not self.allowed():
+            self.respond(403, {"error": "Open PoolPilot from an authorized Tailscale device."})
+            return
+        if self.headers.get("Origin") != self.app.config["public_url"]:
+            self.respond(403, {"error": "Open the dashboard at its configured public URL before making changes."})
             return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 <= length <= 16384 or self.headers.get_content_type() != "application/json":
-                self.respond(415, {"error": "Expected a small JSON request."})
-                return
-            body = json.loads(self.rfile.read(length))
+            body = self.read_body()
             if self.path == "/api/refresh":
                 self.respond(202, {"queued": True, "settle": self.app.signed_in()})
                 return
@@ -1569,8 +1597,13 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(404, {"error": "Not found."})
         except ReauthError as error:
             self.respond(error.status, {'error': str(error)})
-        except (ValueError, AttributeError):
-            self.respond(400, {"error": "Invalid action."})
+        except ValueError as error:
+            messages = {"reserve must be boolean": "The reserve setting must be true or false.",
+                        "invalid fallback setting": "The Ultrafast fallback setting must be true or false.",
+                        "no policy file configured": "Configure a tier policy file before changing fallback settings.",
+                        "no Ultrafast credential in the policy": "Configure an Ultrafast account in the tier policy first.",
+                        "Invalid provider": "Provide a model provider.", "ids or all required": "Provide alert ids or set all to true."}
+            self.respond(400, {"error": messages.get(str(error), "Invalid action parameters.")})
         except KeyError:
             self.respond(404, {"error": "Account not found."})
         except OSError:

@@ -61,13 +61,13 @@
     <a class="tab" href="#traces" data-page="traces">Traces</a>
   </nav>
   <div class="top-right">
-    <span class="fresh" id="freshness" role="status">Connecting…</span>
-    <button class="pill" id="health" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="issues-pop"><span class="sdot"></span>Checking</button>
+    <span class="fresh" id="freshness">Connecting…</span>
+    <button class="pill" id="health" type="button" aria-label="Checking hub health" aria-haspopup="dialog" aria-expanded="false" aria-controls="issues-pop"><span class="sdot"></span><span class="health-label">Checking</span></button>
     <div class="issues-pop" id="issues-pop" role="dialog" aria-label="Issues" tabindex="-1" hidden></div>
   </div>
 </header>
 
-<div class="toast" id="notice" role="status" aria-live="polite" hidden></div>
+<div class="toasts" id="notice" aria-label="Notifications" aria-live="polite" aria-relevant="additions"></div>
 
 <div class="shell">
 <main class="page">
