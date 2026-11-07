@@ -121,9 +121,10 @@ class BackfillTest(unittest.TestCase):
                 if data is not None:
                     self.inserted += [json.loads(line) for line in data.decode().splitlines()]
                     return b""
+                if "base64Encode(trace)" not in sql:
+                    return b""  # stored whole: no chunk lists
                 self.asked.append(params["ids"])
-                # Stored whole: no chunk lists, then the body.
-                return b"\n".join(trace_id.encode() + b"\t\t\t" + base64.b64encode(body) for trace_id, body in
+                return b"\n".join(trace_id.encode() + b"\t" + base64.b64encode(body) for trace_id, body in
                                   ((aa, b"http"), (cc, b"ws")))
 
         def trace_row(body):

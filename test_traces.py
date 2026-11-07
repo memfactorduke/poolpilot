@@ -248,8 +248,10 @@ class FidelityTest(unittest.TestCase):
                 return [{"trace_id": trace_id, "size_bytes": "10"}] if "size_bytes FROM" in sql else [dict(meta)]
 
             def query(self, sql, params=None):
+                if "base64Encode(trace)" not in sql:
+                    return b""  # stored whole: no chunk lists
                 self.params = params
-                return trace_id.encode() + b"\t\t\t" + base64.b64encode(changed) + b"\n"
+                return trace_id.encode() + b"\t" + base64.b64encode(changed) + b"\n"
 
         db = BackfillDB()
         rows = list(fidelity_backfill_rows(db))

@@ -64,6 +64,7 @@ class FakeClickHouse:
         self.data = {}  # trace_chunk_data
         self.hashed = {}  # trace_chunks, the previous format
         self.chunk_inserts = 0
+        self.reads = []  # the trace-row queries, to check which formats were read
 
     def rows(self, sql, params=None):
         params = params or {}
@@ -73,12 +74,12 @@ class FakeClickHouse:
             groups = {}
             for row in sorted(self.traces, key=lambda row: row["started_at"]):
                 group = groups.setdefault(row["trace_id"], {"trace_id": row["trace_id"], "size": 0, "new": [],
-                                                            "whole": False})
+                                                            "hashed": False})
                 group["size"] = max(group["size"], int(row["size_bytes"]))
                 group["new"].append(bool(row["chunk_ids"]))
-                group["whole"] |= not row["chunk_ids"] and not row["chunks"]
+                group["hashed"] |= bool(row["chunks"])
             return [{"trace_id": group["trace_id"], "size": str(group["size"]), "has_new": str(int(any(group["new"]))),
-                     "whole": str(int(group["whole"]))} for group in groups.values() if not all(group["new"])]
+                     "hashed": str(int(group["hashed"]))} for group in groups.values() if not all(group["new"])]
         if "SELECT length(trace) AS n" in sql:
             return [{"n": str(len(row["trace"]))} for row in self.traces
                     if row["trace_id"] == params["id"] and not row["chunk_ids"] and not row["chunks"]][:1]
@@ -117,24 +118,22 @@ class FakeClickHouse:
             offset, length = map(int, re.search(r"substring\(trace, (\d+), (\d+)\)", sql).groups())
             row = next(row for row in self.traces if row["trace_id"] == params["id"] and not row["chunk_ids"])
             return base64.b64encode(row["trace"][offset - 1:offset - 1 + length]) + b"\n"
-        if "arrayMap(x -> toString(x), chunk_ids)" in sql:
+        if sql.startswith("SELECT trace_id, ") and "FROM traces WHERE trace_id IN" in sql:
+            self.reads.append(sql)
             ids, picked = listed(params["ids"]), {}
-
-            def rank(row):
-                return bool(row["chunk_ids"]), bool(row["chunks"]), row["ingested_at"]
+            if "AND notEmpty(chunk_ids)" in sql:
+                keep, value = (lambda row: row["chunk_ids"]), (lambda row: ",".join(map(str, row["chunk_ids"])).encode())
+            elif "AND notEmpty(chunks)" in sql:
+                keep, value = (lambda row: row["chunks"]), (lambda row: ",".join(row["chunks"]).encode())
+            else:
+                assert "AND empty(chunk_ids) AND empty(chunks)" in sql, sql
+                keep, value = (lambda row: not row["chunk_ids"] and not row["chunks"]), \
+                    (lambda row: base64.b64encode(row["trace"]))
             for row in self.traces:
-                if row["trace_id"] not in ids:
-                    continue
-                if ("AND empty(chunk_ids)" in sql and row["chunk_ids"]
-                        or "AND notEmpty(chunk_ids)" in sql and not row["chunk_ids"]):
-                    continue
-                if row["trace_id"] not in picked or rank(row) > rank(picked[row["trace_id"]]):
+                if row["trace_id"] in ids and keep(row) and (
+                        row["trace_id"] not in picked or row["ingested_at"] > picked[row["trace_id"]]["ingested_at"]):
                     picked[row["trace_id"]] = row
-            return b"\n".join(b"\t".join((
-                row["trace_id"].encode(), ",".join(map(str, row["chunk_ids"])).encode(),
-                ",".join(row["chunks"]).encode(),
-                base64.b64encode(row["trace"]) if not row["chunk_ids"] and not row["chunks"] else b""))
-                for row in picked.values())
+            return b"\n".join(row["trace_id"].encode() + b"\t" + value(row) for row in picked.values())
         raise AssertionError(sql)
 
 
@@ -352,6 +351,26 @@ class ConvertTest(unittest.TestCase):
             self.assertEqual(self.convert(db), (2, 1))
         self.assertEqual(sorted((row["trace_id"][-1], bool(row["chunk_ids"])) for row in db.traces),
                          [("0", True), ("1", True), ("2", False)])
+
+    def test_an_unreadable_whole_copy_is_never_read_when_hashed_chunks_hold_the_trace(self):
+        db, originals = legacy_db(4)
+        whole, hashed = db.traces[0], db.traces[3]
+        db.traces.append({**hashed, "trace_id": whole["trace_id"], "size_bytes": str(64 << 20),
+                          "chunks": [hashlib.blake2b(piece, digest_size=16).hexdigest()
+                                     for piece in split(originals[whole["trace_id"]])]})
+        for piece in split(originals[whole["trace_id"]]):
+            db.hashed[hashlib.blake2b(piece, digest_size=16).hexdigest()] = piece
+        whole["size_bytes"] = str(64 << 20)  # too big to read whole at once: it would be read in slices
+        real_query = db.query
+
+        def capped_query(sql, params=None, data=None):
+            if ("base64Encode(trace)" in sql or "substring(trace" in sql) and whole["trace_id"] in str(params):
+                raise OSError("MEMORY_LIMIT_EXCEEDED")  # its granule holds a huge trace
+            return real_query(sql, params, data)
+        db.query = capped_query
+        self.assertEqual(bodies(db, [whole["trace_id"]]), {whole["trace_id"]: originals[whole["trace_id"]]})
+        self.assertEqual(self.convert(db), (4, 0))
+        self.assertEqual(bodies(db, [whole["trace_id"]]), {whole["trace_id"]: converted(originals[whole["trace_id"]])})
 
     def test_a_row_written_before_a_crash_is_checked_not_written_again(self):
         db, originals = legacy_db(1)
