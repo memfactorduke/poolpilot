@@ -11,17 +11,21 @@ const element = (id) => {
     removeAttribute(key) { delete this[key]; },
     setAttribute(key, value) { this[key] = value; },
     showModal() { this.open = true; },
-    focus() {},
+    focus() { this.focused = true; },
+    setCustomValidity(message) { this.validationMessage = message; },
+    reportValidity() { return !this.validationMessage && Boolean(this.value.trim()); },
     querySelector() { this.stepNumber ??= {}; return this.stepNumber; },
   });
   return elements.get(id);
 };
 const calls = [];
 const requests = [];
+const notices = [];
+const submitEvent = () => ({preventDefault() { this.prevented = true; }});
 const context = vm.createContext({
   element, URLSearchParams, Date, Promise, location: {origin:"https://hub.invalid"},
-  notice: () => {}, refresh: () => {}, catchUp: () => {},
-  setInterval: () => 1, clearInterval: () => {},
+  notice: (message) => notices.push(message), refresh: () => {}, catchUp: () => {},
+  setInterval: (callback) => { context.tick = callback; return 1; }, clearInterval: () => {},
   request: (route) => {
     calls.push(route);
     return new Promise((resolve, reject) => requests.push(value => value instanceof Error ? reject(value) : resolve(value)));
@@ -38,6 +42,7 @@ async function close() {
   element("signin").open = false;
   return element("signin").handlers.close();
 }
+const watchdog = setTimeout(() => { console.error("Sign-in tests did not complete"); process.exit(1); }, 5000);
 (async () => {
   // Closing during preparation cancels that operation before a same-account retry starts.
   const starting = context.openSignIn({id:"account", label:"Work"});
@@ -127,8 +132,83 @@ async function close() {
   requests.shift()({status:"error", reason:"wrong_account"});
   await rejected;
   assert.match(element("signin-state").textContent, /different account or workspace/);
-  console.log("Browser sign-in passed cancellation, retries, stale polls, native progress, completion, lost-session recovery, helper fallback, and outcome reasons");
+  const callbackFlow = context.openSignIn({id:"account", provider:"codex", label:"Work"});
+  await settle();
+  const duplicateOpenCount = calls.length;
+  const duplicateOpen = context.openSignIn({id:"account", provider:"codex", label:"Work"});
+  requests.shift()(session("callback"));
+  await callbackFlow;
+  await settle();
+  assert.equal(calls.length, duplicateOpenCount);
+  await duplicateOpen;
+  context.startBrowserSignIn();
+  const initialCount = calls.length;
+  await element("signin-form").handlers.submit(submitEvent());
+  assert.equal(calls.length, initialCount);
+  assert.match(element("signin-callback").validationMessage, /full localhost address/);
+  element("signin-callback").value = "http://localhost:1455/auth/callback?code=test&state=test";
+  element("signin-callback").handlers.input();
+  const pendingPoll = context.pollSignIn();
+  const resolvePendingPoll = requests.shift();
+  const submitting = element("signin-form").handlers.submit(submitEvent());
+  assert.equal(element("signin-submit")["aria-busy"], "true");
+  assert.equal(element("signin-close").disabled, true);
+  assert.equal(element("signin").dataset.stage, "verifying");
+  const cancelEvent = submitEvent();
+  element("signin").handlers.cancel(cancelEvent);
+  assert.equal(cancelEvent.prevented, true);
+  const submittedCount = calls.length;
+  await element("signin-form").handlers.submit(submitEvent());
+  assert.equal(calls.length, submittedCount);
+  resolvePendingPoll({status:"ok",label:"Work"});
+  await pendingPoll;
+  assert.equal(vm.runInContext("signInSession.id", context), "callback");
+  assert.equal(element("signin-close").disabled, true);
+  requests.shift()(new Error("Callback did not match"));
+  await submitting;
+  assert.equal(element("signin-submit").disabled, false);
+  assert.equal(element("signin-close").disabled, false);
+  assert.match(element("signin-state").textContent, /Callback did not match/);
+  assert.equal(element("signin-callback").value.includes("code=test"), true);
+
+  const slowPoll = context.pollSignIn();
+  const resolveSlowPoll = requests.shift();
+  vm.runInContext("signInSession.deadline = Date.now()/1000 + 61", context);
+  context.tick();
+  assert.match(element("signin-expiry").textContent, /1m 1s left/);
+  assert.ok(Number(element("signin-ring")["stroke-dashoffset"]) > 0);
+  const accepted = element("signin-form").handlers.submit(submitEvent());
+  requests.shift()({status:"wait",callback_received:true});
+  await accepted;
+  assert.equal(element("signin-close").disabled, false);
+  assert.equal(element("signin-manual").hidden, true);
+  resolveSlowPoll({status:"wait",callback_received:false});
+  await slowPoll;
+  assert.equal(vm.runInContext("signInSession.callbackReceived", context), true);
+  assert.equal(element("signin").dataset.stage, "verifying");
+  const cancelCount = calls.filter(route => route.endsWith("/cancel")).length;
+  await close();
+  assert.equal(calls.filter(route => route.endsWith("/cancel")).length, cancelCount);
+  assert.match(notices.at(-1), /finishing/);
+
+  const recovery = context.openSignIn({id:"account",provider:"codex",label:"Work"});
+  await settle();
+  requests.shift()(session("recovery"));
+  await recovery;
+  context.startBrowserSignIn();
+  const failingPoll = context.pollSignIn();
+  requests.shift()(new Error("Network unavailable"));
+  await failingPoll;
+  assert.match(element("signin-state").textContent, /Retrying automatically/);
+  const healthyPoll = context.pollSignIn();
+  requests.shift()({status:"wait",native_attached:true});
+  await healthyPoll;
+  assert.match(element("signin-state").textContent, /paste it here/);
+  assert.equal(element("signin-manual").hidden, false);
+  assert.doesNotMatch(element("signin-state").textContent, /Retrying automatically/);
+
+  console.log("Browser sign-in passed callback validation, submission locking, close protection, countdown ticks during slow polls, poll recovery, duplicate starts, cancellation, retries, stale polls, native progress, completion, lost-session recovery, helper fallback, and outcome reasons");
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
-});
+}).finally(() => clearTimeout(watchdog));

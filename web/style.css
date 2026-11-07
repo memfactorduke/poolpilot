@@ -794,3 +794,19 @@ dialog.modal[open]::backdrop{animation:fadein .2s ease}
   #pool .rhead .meta{white-space:normal}
   #pool .cfoot{white-space:normal;flex-wrap:wrap;gap:6px}
 }
+#signin .m-h > div,#add .m-h > div{min-width:0}
+#signin .m-h h2,#signin .waiting p{overflow-wrap:anywhere}
+#signin .step{flex:1;min-width:0;width:auto}
+#signin .sline{flex:0 0 16px;margin:12px 0 0}
+#signin .m-f,#add .m-f{flex-wrap:wrap}
+#signin .cd{min-width:0;font-variant-numeric:tabular-nums}
+#signin .m-actions .btn{white-space:normal;height:auto;min-height:38px;padding-top:8px;padding-bottom:8px}
+#signins .tile .v{flex-wrap:wrap}
+#signins .tile .v .btn{max-width:100%;white-space:normal;height:auto;min-height:26px;overflow-wrap:anywhere}
+#signins .fchip[data-account]{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+@media (max-width:400px){
+  #add .prov-opts{grid-template-columns:1fr}
+  #add .m-f > .muted{flex-basis:100%}
+  #signin .cd{flex-basis:100%}
+  #signin .m-f{justify-content:flex-end}
+}

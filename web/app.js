@@ -1447,6 +1447,7 @@ function toggleModel(provider, id, model, toggle) {
 
 const authAccounts = () => sortAccounts(accounts().filter((account) => SIGN_IN_PROVIDERS.includes(account.provider)))
   .sort((a, b) => providerRank(a.provider) - providerRank(b.provider));
+const historyView = {pending: null, rowsKey: "", loadedQuery: "", chipsKey: "", tilesKey: "", timelineKey: "", timelineRequest: null, ids: new Set()};
 const ATTEMPT_EVENTS = ["started", "completed", "cancelled", "expired", "failed", "interrupted"];
 
 function renderSignins() {
@@ -1458,15 +1459,19 @@ function renderSignins() {
   element("signins-subtitle").textContent = `Sign-ins and token renewals across every account${started ? `, tracked since ${dayLabel(started)}` : ""}. Access tokens usually renew on their own; “Needs sign-in” means the provider wants you to sign in again.`;
   const attempt = (timelineEvents ?? []).find((event) => ATTEMPT_EVENTS.includes(event.event));
   const attemptWords = {started: "started", completed: attempt?.action === "add" ? "added" : "signed in", cancelled: "cancelled", expired: "window expired", failed: "failed", interrupted: "interrupted"};
-  element("signin-tiles").replaceChildren(
-    h("div", {class: `card tile ${needing.length ? "bad" : ""}`.trim()}, h("div", {class: "k", text: "Needs sign-in now"}),
-      h("div", {class: "v num"}, String(needing.length), h("small", {text: needing.length ? needing.map((account) => account.label).join(", ") : "every account is signed in"}),
-        needing.length ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(needing[0])}, needing.length > 1 ? `Sign in to ${needing[0].label}` : "Sign in again") : null)),
-    h("div", {class: "card tile"}, h("div", {class: "k", text: "Last attempt"}),
-      h("div", {class: "v"}, attempt ? h("span", {class: "tile-text", text: `${attempt.label} · ${attemptWords[attempt.event]}`}) : "—",
-        h("small", {text: attempt ? when(toDate(attempt.occurred_at)) : timelineEvents ? "no attempts yet" : ""}))),
-    h("div", {class: "card tile"}, h("div", {class: "k", text: "Signed in again · 30 days"}),
-      h("div", {class: "v num"}, String(completed), h("small", {text: completed ? "" : "none so far"}))));
+  const tilesKey = JSON.stringify([needing.map((account) => [account.id, account.label]), completed, attempt, Boolean(timelineEvents), new Date().toDateString()]);
+  if (tilesKey !== historyView.tilesKey) {
+    historyView.tilesKey = tilesKey;
+    element("signin-tiles").replaceChildren(
+      h("div", {class: `card tile ${needing.length ? "bad" : ""}`.trim()}, h("div", {class: "k", text: "Needs sign-in now"}),
+        h("div", {class: "v num"}, String(needing.length), h("small", {text: needing.length ? needing.map((account) => account.label).join(", ") : "every account is signed in"}),
+          needing.length ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(needing[0])}, needing.length > 1 ? `Sign in to ${needing[0].label}` : "Sign in again") : null)),
+      h("div", {class: "card tile"}, h("div", {class: "k", text: "Last attempt"}),
+        h("div", {class: "v"}, attempt ? h("span", {class: "tile-text", text: `${attempt.label} · ${attemptWords[attempt.event]}`}) : "—",
+          h("small", {text: attempt ? when(toDate(attempt.occurred_at)) : timelineEvents ? "no attempts yet" : ""}))),
+      h("div", {class: "card tile"}, h("div", {class: "k", text: "Signed in again · 30 days"}),
+        h("div", {class: "v num"}, String(completed), h("small", {text: completed ? "" : "none so far"}))));
+  }
   renderHistoryChips();
   renderTimeline();
 }
@@ -1496,27 +1501,40 @@ function isTokenUpdate(event) {
   return event.action === "observation" && !["sign_in_required", "sign_in_restored"].includes(event.event);
 }
 
-async function loadTimeline(force) {
-  if (!force && timelineEvents && Date.now() - timelineLoadedAt < 60000) return;
-  const since = Date.now() / 1000 - 7 * 86400;
-  const events = [];
-  let before = 0;
-  try {
-    for (let index = 0; index < 6; index += 1) {
-      const batch = await request(`/api/auth/history?${new URLSearchParams({account: "", before})}`);
-      events.push(...batch);
-      if (batch.length < 50 || batch.at(-1).occurred_at < since) break;
-      before = batch.at(-1).id;
+function loadTimeline(force) {
+  if (historyView.timelineRequest) return historyView.timelineRequest;
+  if (!force && timelineEvents && Date.now() - timelineLoadedAt < 60000) return Promise.resolve();
+  historyView.timelineRequest = (async () => {
+    const since = Date.now() / 1000 - 7 * 86400;
+    const events = [];
+    let before = 0;
+    element("timeline").setAttribute("aria-busy", "true");
+    try {
+      for (let index = 0; index < 6; index += 1) {
+        const batch = await request(`/api/auth/history?${new URLSearchParams({account: "", before})}`);
+        events.push(...batch);
+        if (batch.length < 50 || batch.at(-1).occurred_at < since) break;
+        before = batch.at(-1).id;
+      }
+      timelineEvents = events;
+      timelineLoadedAt = Date.now();
+    } catch (error) { notice(`Could not refresh the sign-in timeline. ${error.message}`); }
+    finally {
+      historyView.timelineRequest = null;
+      element("timeline").removeAttribute("aria-busy");
     }
-    timelineEvents = events;
-    timelineLoadedAt = Date.now();
-  } catch (error) { notice(error.message); }
-  if (page === "signins") renderSignins();
+    if (page === "signins") renderSignins();
+  })();
+  return historyView.timelineRequest;
 }
 
 function renderTimeline() {
   const box = element("timeline");
   if (!snapshot) return;
+  const key = JSON.stringify([Math.floor(Date.now() / 60000), box.clientWidth, snapshot.auth_tracking_started_at,
+    authAccounts().map((account) => [account.id, account.label, accountState(account), signInSince(account)?.getTime()]), timelineEvents]);
+  if (key === historyView.timelineKey) return;
+  historyView.timelineKey = key;
   const end = Date.now() / 1000;
   const tracking = Number(snapshot.auth_tracking_started_at) || 0;
   const start = Math.max(end - 7 * 86400, Math.min(tracking, end - 3600));
@@ -1545,8 +1563,13 @@ function renderTimeline() {
     h("span", {class: "now", vars: {"--x": "100%"}, text: "now"})));
   const grid = h("div", {class: "gridlines"}, ticks.map(([date]) => h("i", {vars: {"--x": position(date.getTime() / 1000)}})), h("i", {class: "now"}));
   const events = (timelineEvents ?? []).filter((event) => event.occurred_at >= start);
+  const byAccount = new Map();
+  for (const event of events) {
+    if (!byAccount.has(event.account_id)) byAccount.set(event.account_id, []);
+    byAccount.get(event.account_id).push(event);
+  }
   const lanes = authAccounts().map((account) => {
-    const own = events.filter((event) => event.account_id === account.id).sort((a, b) => a.occurred_at - b.occurred_at);
+    const own = (byAccount.get(account.id) ?? []).sort((a, b) => a.occurred_at - b.occurred_at);
     const marks = [];
     let open = null;
     for (const event of own) {
@@ -1574,58 +1597,107 @@ function renderTimeline() {
 
 function renderHistoryChips() {
   const list = authAccounts();
-  if (historyQuery && !list.some((account) => account.id === historyQuery)) historyQuery = "";
+  if (historyQuery && !list.some((account) => account.id === historyQuery)) {
+    historyQuery = "";
+    loadHistory(false);
+  }
+  const key = JSON.stringify(list.map((account) => [account.id, account.label]));
+  const box = element("history-chips");
+  if (key === historyView.chipsKey) {
+    for (const button of box.querySelectorAll("button[data-account]")) button.setAttribute("aria-pressed", String(historyQuery === button.dataset.account));
+    const toggle = box.querySelector(".toggle");
+    toggle.setAttribute("aria-pressed", String(historyTokens));
+    toggle.querySelector("use").setAttribute("href", `#i-${historyTokens ? "check" : "plus"}`);
+    return;
+  }
+  historyView.chipsKey = key;
   element("history-chips").replaceChildren(
     ...[["", "All accounts"], ...list.map((account) => [account.id, account.label])].map(([id, label]) =>
-      h("button", {class: "fchip", type: "button", "aria-pressed": String(historyQuery === id), onclick: () => { historyQuery = id; renderHistoryChips(); loadHistory(false); }}, label)),
+      h("button", {class: "fchip", type: "button", dataset: {account: id}, "aria-pressed": String(historyQuery === id), onclick: () => { if (historyQuery === id) return; historyQuery = id; renderHistoryChips(); loadHistory(false); }}, label)),
     h("button", {class: "fchip toggle", type: "button", "aria-pressed": String(historyTokens), onclick: () => { historyTokens = !historyTokens; renderHistoryChips(); loadHistory(false); }},
       icon(historyTokens ? "check" : "plus", "i xs"), "Token updates"));
 }
 
-async function loadHistory(append) {
-  historyPaged = Boolean(append);
+function loadHistory(append) {
+  const query = JSON.stringify([historyQuery, historyTokens]);
+  if (query !== historyView.loadedQuery) append = false;
+  if (historyView.pending?.query === query) return historyView.pending.promise;
   const generation = ++historyGeneration;
-  if (!append) historyCursor = 0;
+  const before = append ? historyCursor : 0;
   const button = element("history-more");
+  const target = element("history-rows");
+  const pending = {query};
+  historyView.pending = pending;
   button.disabled = true;
-  try {
-    const events = await request(`/api/auth/history?${new URLSearchParams({account: historyQuery, before: historyCursor})}`);
-    if (generation !== historyGeneration) return;
-    const target = element("history-rows");
-    if (!append) target.replaceChildren();
-    const latestRequired = new Map();
-    for (const event of events) if (event.event === "sign_in_required" && !latestRequired.has(event.account_id)) latestRequired.set(event.account_id, event.id);
-    const shown = events.filter((event) => historyTokens || !isTokenUpdate(event));
-    // Events arrive newest first: once an attempt has ended, its "window closes" note is noise.
-    const settled = new Set();
-    for (const event of shown) {
-      const finished = settled.has(event.account_id);
-      if (["completed", "cancelled", "expired", "failed", "interrupted"].includes(event.event)) settled.add(event.account_id);
-      if (event.event === "started") settled.delete(event.account_id);
-      const account = findAccount(event.account_id);
-      const [source, sourceIcon] = SOURCES[event.source] || SOURCES.proxy;
-      const tone = eventTone(event);
-      const subs = [];
-      if (event.expires_at && event.action === "observation" && event.event !== "access_token_expired") subs.push(`Access token expires ${when(toDate(event.expires_at))}`);
-      if (event.expires_at && event.event === "started" && !finished) subs.push(`Sign-in window closes ${when(toDate(event.expires_at))}`);
-      if (Math.abs(event.observed_at - event.occurred_at) > 30) subs.push(`Observed ${when(toDate(event.observed_at))}`);
-      const actionable = account?.requires_sign_in && latestRequired.get(event.account_id) === event.id && SIGN_IN_PROVIDERS.includes(account.provider);
-      target.append(h("tr", {},
-        h("td", {class: "t", text: when(toDate(event.occurred_at))}),
-        h("td", {}, h("span", {class: "acc-cell"}, glyph(event.provider || account?.provider, "tiny"), h("span", {text: event.label || account?.label || "Account"}))),
-        h("td", {class: "ev-cell"}, h("span", {class: `evtag ${tone}`}, h("i", {class: `evd ${tone}`}), h("b", {text: historyEvent(event)})),
-          subs.map((text) => h("span", {class: "ev-sub", text}))),
-        h("td", {}, h("span", {class: "src"}, icon(sourceIcon, "i sm"), source)),
-        h("td", {class: "act"}, actionable ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(account)}, "Sign in again") : null)));
+  button.setAttribute("aria-busy", "true");
+  button.textContent = append ? "Loading earlier activity…" : "Loading activity…";
+  target.setAttribute("aria-busy", "true");
+  element("history-status").textContent = append ? "Loading earlier activity…" : "Loading activity…";
+  pending.promise = (async () => {
+    try {
+      const events = await request(`/api/auth/history?${new URLSearchParams({account: historyQuery, before})}`);
+      if (generation !== historyGeneration) return;
+      const rows = [];
+      const ids = append ? new Set(historyView.ids) : new Set();
+      const latestRequired = new Map();
+      for (const event of events) if (event.event === "sign_in_required" && !latestRequired.has(event.account_id)) latestRequired.set(event.account_id, event.id);
+      const shown = events.filter((event) => historyTokens || !isTokenUpdate(event));
+      const key = JSON.stringify([query, shown, Boolean(events.length), new Date().toDateString(),
+        authAccounts().map((account) => [account.id, account.label, account.requires_sign_in])]);
+      // Events arrive newest first: once an attempt has ended, its "window closes" note is noise.
+      const settled = new Set();
+      for (const event of shown) {
+        if (ids.has(event.id)) continue;
+        ids.add(event.id);
+        const finished = settled.has(event.account_id);
+        if (["completed", "cancelled", "expired", "failed", "interrupted"].includes(event.event)) settled.add(event.account_id);
+        if (event.event === "started") settled.delete(event.account_id);
+        const account = findAccount(event.account_id);
+        const [source, sourceIcon] = SOURCES[event.source] || SOURCES.proxy;
+        const tone = eventTone(event);
+        const subs = [];
+        if (event.expires_at && event.action === "observation" && event.event !== "access_token_expired") subs.push(`Access token expires ${when(toDate(event.expires_at))}`);
+        if (event.expires_at && event.event === "started" && !finished) subs.push(`Sign-in window closes ${when(toDate(event.expires_at))}`);
+        if (Math.abs(event.observed_at - event.occurred_at) > 30) subs.push(`Observed ${when(toDate(event.observed_at))}`);
+        const actionable = account?.requires_sign_in && latestRequired.get(event.account_id) === event.id && SIGN_IN_PROVIDERS.includes(account.provider);
+        rows.push(h("tr", {dataset: {event: event.id}},
+          h("td", {class: "t", text: when(toDate(event.occurred_at))}),
+          h("td", {}, h("span", {class: "acc-cell"}, glyph(event.provider || account?.provider, "tiny"), h("span", {text: event.label || account?.label || "Account"}))),
+          h("td", {class: "ev-cell"}, h("span", {class: `evtag ${tone}`}, h("i", {class: `evd ${tone}`}), h("b", {text: historyEvent(event)})),
+            subs.map((text) => h("span", {class: "ev-sub", text}))),
+          h("td", {}, h("span", {class: "src"}, icon(sourceIcon, "i sm"), source)),
+          h("td", {class: "act"}, actionable ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(account)}, "Sign in again") : null)));
+      }
+      historyCursor = events.length ? events.at(-1).id : before;
+      historyPaged = Boolean(append);
+      historyView.ids = ids;
+      historyView.loadedQuery = query;
+      if (!append && !shown.length) {
+        rows.push(h("tr", {dataset: {empty: "true"}}, h("td", {class: "empty", colspan: 5, text: events.length
+          ? "Only token updates on this page. Turn on Token updates to see them." : "No sign-in events recorded yet."})));
+      }
+      if (append) {
+        if (rows.length) target.querySelector("[data-empty]")?.remove();
+        target.append(...rows);
+      } else if (key !== historyView.rowsKey) target.replaceChildren(...rows);
+      historyView.rowsKey = append ? "" : key;
+      button.hidden = events.length < 50;
+      element("history-status").textContent = `${plural(target.querySelectorAll("tr[data-event]").length, "event")} shown${button.hidden ? "." : ". Earlier activity is available."}`;
+    } catch (error) {
+      if (generation !== historyGeneration) return;
+      element("history-status").textContent = `Could not load ${append ? "earlier " : ""}activity. Try again.`;
+      notice(`Could not load sign-in activity. ${error.message}`);
+    } finally {
+      if (generation === historyGeneration) {
+        historyView.pending = null;
+        button.disabled = false;
+        button.removeAttribute("aria-busy");
+        button.textContent = "Load earlier activity";
+        target.removeAttribute("aria-busy");
+      }
     }
-    if (events.length) historyCursor = events.at(-1).id;
-    if (!append && !shown.length) {
-      target.append(h("tr", {}, h("td", {class: "empty", colspan: 5, text: events.length
-        ? "Only token updates on this page. Turn on Token updates to see them, or load earlier activity." : "No sign-in events recorded yet."})));
-    }
-    button.hidden = events.length < 50;
-  } catch (error) { notice(error.message); }
-  finally { if (generation === historyGeneration) button.disabled = false; }
+  })();
+  return pending.promise;
 }
 
 // ---------------------------------------------------------------------------
@@ -2175,7 +2247,19 @@ async function queueRefresh(event) {
 element("refresh-pool").addEventListener("click", queueRefresh);
 element("refresh").addEventListener("click", queueRefresh);
 element("model-filter").addEventListener("input", renderModels);
-element("history-refresh").addEventListener("click", () => { loadHistory(false); loadTimeline(true); });
+element("history-refresh").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  if (button.disabled) return;
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  try {
+    if (historyView.pending) await historyView.pending.promise;
+    await Promise.all([loadHistory(false), loadTimeline(true)]);
+  } finally {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+  }
+});
 element("history-more").addEventListener("click", () => loadHistory(true));
 element("trace-provider").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-provider]");
@@ -2224,20 +2308,30 @@ window.addEventListener("offline", () => {
   if (snapshot) renderPage(); else renderHeader();
 });
 new ResizeObserver(scheduleWires).observe(element("canvas"));
-let resizeTimer;
-window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (page === "signins") renderTimeline(); }, 150); });
+let timelineFrame;
+new ResizeObserver(() => {
+  cancelAnimationFrame(timelineFrame);
+  timelineFrame = requestAnimationFrame(() => { if (page === "signins") renderTimeline(); });
+}).observe(element("timeline"));
 
 element("add-account").addEventListener("click", () => {
   element("add-label").value = "";
+  element("add-label").setCustomValidity("");
   element("add").showModal();
   element("add-label").focus();
 });
 element("close-add").addEventListener("click", () => element("add").close());
 element("cancel-add").addEventListener("click", () => element("add").close());
+element("add-label").addEventListener("input", () => element("add-label").setCustomValidity(""));
 element("add-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const label = element("add-label").value.trim();
-  if (!label) return;
+  if (!label) {
+    element("add-label").setCustomValidity("Enter a name for this account.");
+    element("add-label").reportValidity();
+    element("add-label").focus();
+    return;
+  }
   const provider = element("add-form").querySelector("input[name=add-provider]:checked")?.value ?? "codex";
   element("add").close();
   openSignIn({provider, label});
@@ -2260,11 +2354,12 @@ function queueSignIn(operation) {
 }
 
 async function openSignIn(account) {
+  const dialog = element("signin");
+  if (dialog.open && (signInSession || dialog.dataset.stage === "preparing")) return;
   const generation = ++signInGeneration;
   signInAccount = account;
   signInSession = null;
   clearInterval(signInPoll);
-  const dialog = element("signin");
   element("signin-title").textContent = account.id ? `Sign in to ${account.label} again` : `Add ${account.label}`;
   element("signin-lede").textContent = account.id
     ? "Sign in once and the hub takes this account back into its pool."
@@ -2275,6 +2370,14 @@ async function openSignIn(account) {
   element("signin-manual").hidden = true;
   element("signin-retry").hidden = true;
   element("signin-close").textContent = "Cancel sign-in";
+  element("signin-close").disabled = false;
+  element("signin-submit").disabled = false;
+  element("signin-submit").removeAttribute("aria-busy");
+  element("signin-submit").textContent = "Complete sign-in";
+  element("signin-callback").disabled = false;
+  element("signin-callback").setCustomValidity("");
+  element("signin-retry").disabled = true;
+  element("signin-retry").setAttribute("aria-busy", "true");
   element("signin-expiry").textContent = "";
   signInStage("preparing", "Preparing a secure sign-in…");
   if (!dialog.open) dialog.showModal();
@@ -2287,7 +2390,8 @@ async function openSignIn(account) {
         await request(`/api/reauth/${session.id}/cancel`, {});
         return;
       }
-      signInSession = {...session, deadline: Date.now() / 1000 + (session.expires_in ?? session.expires_at - Date.now() / 1000)};
+      const duration = session.expires_in ?? session.expires_at - Date.now() / 1000;
+      signInSession = {...session, duration, deadline: Date.now() / 1000 + duration};
       const action = account.id ? "reauth" : "add";
       const parameters = {hub: location.origin, session: session.id, provider: session.provider, label: account.label};
       if (account.id) parameters.account = account.id;
@@ -2298,7 +2402,7 @@ async function openSignIn(account) {
       element("signin-callback").value = "";
       signInStage("ready", "Continue in PoolPilot to sign in with your usual browser. This window confirms when the account is ready.");
       updateSignInExpiry();
-      signInPoll = setInterval(pollSignIn, 1000);
+      signInPoll = setInterval(() => { updateSignInExpiry(); pollSignIn(); }, 1000);
       element("signin-native").focus({preventScroll:true});
     });
   } catch (error) {
@@ -2306,12 +2410,19 @@ async function openSignIn(account) {
     signInStage("error", error.message);
     element("signin-retry").hidden = false;
     element("signin-close").textContent = "Close";
+  } finally {
+    if (generation === signInGeneration) {
+      element("signin-retry").disabled = false;
+      element("signin-retry").removeAttribute("aria-busy");
+      if (!element("signin-retry").hidden) element("signin-retry").focus({preventScroll:true});
+    }
   }
 }
 
 function signInStage(stage, message) {
   element("signin").dataset.stage = stage;
-  element("signin-state").textContent = message;
+  if (signInSession) signInSession.message = message;
+  if (element("signin-state").textContent !== message) element("signin-state").textContent = message;
   const current = stage === "verifying" ? 2 : stage === "waiting" ? 1 : stage === "complete" ? 3 : 0;
   ["signin-step-open", "signin-step-provider", "signin-step-verify"].forEach((id, index) => {
     const step = element(id);
@@ -2325,11 +2436,15 @@ function signInStage(stage, message) {
 function updateSignInExpiry() {
   if (!signInSession) return;
   const seconds = Math.max(0, Math.ceil((signInSession.deadline ?? signInSession.expires_at) - Date.now() / 1000));
-  element("signin-expiry").textContent = `Sign-in window · ${Math.floor(seconds / 60)}m ${seconds % 60}s left`;
+  element("signin-expiry").textContent = seconds ? `Sign-in window · ${Math.floor(seconds / 60)}m ${seconds % 60}s left`
+    : signInSession.callbackReceived ? "Still verifying your account…" : "Sign-in window ended. Checking status…";
+  const remaining = Math.min(1, seconds / Math.max(1, signInSession.duration));
+  element("signin-ring").setAttribute("stroke-dashoffset", String(50.27 * (1 - remaining)));
 }
 
 function startBrowserSignIn(reason) {
-  if (!signInSession) return;
+  if (!signInSession || signInSession.submitting || signInSession.callbackReceived) return;
+  signInSession.browserStarted = true;
   signInSession.nativeOpenedAt = null;
   element("signin-manual").hidden = false;
   element("signin-browser").hidden = true;
@@ -2351,17 +2466,26 @@ const signInFailures = {
 
 async function pollSignIn() {
   const session = signInSession;
-  if (!session || session.polling) return;
+  if (!session || session.polling || session.submitting) return;
   session.polling = true;
   updateSignInExpiry();
   try {
     const state = await request(`/api/reauth/${session.id}`);
-    if (signInSession !== session) return;
+    if (signInSession !== session || session.submitting) return;
     if (state.expires_in !== undefined) session.deadline = Date.now() / 1000 + state.expires_in;
-    session.callbackReceived = state.callback_received;
+    session.callbackReceived = session.callbackReceived || state.callback_received;
+    if (session.pollError) {
+      element("signin-state").textContent = session.message;
+      session.pollError = false;
+    }
     if (state.status === "wait") {
-      if (state.callback_received) signInStage("verifying", "Sign-in received. Verifying the saved account on the proxy host…");
-      else if (state.native_attached) {
+      if (session.callbackReceived) {
+        element("signin-native").hidden = true;
+        element("signin-browser").hidden = true;
+        element("signin-manual").hidden = true;
+        element("signin-close").textContent = "Close";
+        signInStage("verifying", "Sign-in received. Verifying the saved account on the proxy host…");
+      } else if (state.native_attached && !session.browserStarted) {
         session.nativeOpenedAt = null;
         signInStage("waiting", "PoolPilot is open. Finish sign-in in your browser. This window will update automatically.");
       } else if (state.native_error && session.nativeOpenedAt) {
@@ -2391,7 +2515,7 @@ async function pollSignIn() {
     element(state.status === "ok" ? "signin-close" : "signin-retry").focus({preventScroll:true});
     if (state.status === "ok") catchUp(); else refresh();
   } catch (error) {
-    if (signInSession !== session) return;
+    if (signInSession !== session || session.submitting) return;
     if ([403, 404, 410].includes(error.status)) {
       clearInterval(signInPoll);
       signInSession = null;
@@ -2404,33 +2528,78 @@ async function pollSignIn() {
       signInStage("error", "This sign-in session is no longer available. Try again to open a fresh sign-in.");
       element("signin-retry").focus({preventScroll:true});
     } else {
-      element("signin-state").textContent = `${error.message} Retrying…`;
+      session.pollError = true;
+      element("signin-state").textContent = `Could not check sign-in status. ${error.message} Retrying automatically…`;
     }
   } finally { session.polling = false; }
 }
 
-element("signin-native").addEventListener("click", () => {
-  if (signInSession) signInSession.nativeOpenedAt = Date.now();
+element("signin-native").addEventListener("click", (event) => {
+  if (!signInSession || signInSession.submitting || signInSession.callbackReceived) {
+    event.preventDefault();
+    return;
+  }
+  signInSession.browserStarted = false;
+  signInSession.nativeOpenedAt = Date.now();
+  element("signin-manual").hidden = true;
+  element("signin-browser").hidden = false;
   signInStage("waiting", "Opening PoolPilot… Finish sign-in in your browser.");
 });
 element("signin-browser").addEventListener("click", () => startBrowserSignIn());
+element("signin-link").addEventListener("click", () => {
+  if (!signInSession) return;
+  signInStage("waiting", "Provider sign-in opened in a new tab. After signing in, copy its full localhost address and paste it below.");
+});
 element("signin-retry").addEventListener("click", () => openSignIn(signInAccount));
-element("signin-submit").addEventListener("click", async () => {
+element("signin-callback").addEventListener("input", () => element("signin-callback").setCustomValidity(""));
+element("signin-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
   const session = signInSession;
-  if (!session) return;
+  if (!session || session.submitting || session.callbackReceived) return;
+  const input = element("signin-callback");
+  const redirect = input.value.trim();
+  input.setCustomValidity(redirect ? "" : "Paste the full localhost address from the provider sign-in tab.");
+  if (!input.reportValidity()) { input.focus(); return; }
+  session.submitting = true;
   const button = element("signin-submit");
   button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  button.textContent = "Sending sign-in…";
+  input.disabled = true;
+  element("signin-close").disabled = true;
+  signInStage("verifying", "Sending your sign-in to the hub…");
   try {
-    await request(`/api/reauth/${session.id}/callback`, {redirect_url: element("signin-callback").value.trim()});
+    await request(`/api/reauth/${session.id}/callback`, {redirect_url: redirect});
     if (signInSession !== session) return;
-    element("signin-callback").value = "";
-    signInStage("verifying", "Checking your account on the hub…");
-    await pollSignIn();
+    session.callbackReceived = true;
+    input.value = "";
+    element("signin-native").hidden = true;
+    element("signin-browser").hidden = true;
+    element("signin-manual").hidden = true;
+    element("signin-close").textContent = "Close";
+    signInStage("verifying", "Sign-in received. Checking your account on the hub…");
   } catch (error) {
-    if (signInSession === session) element("signin-state").textContent = error.message;
-  } finally { button.disabled = false; }
+    if (signInSession !== session) return;
+    signInStage("waiting", `Could not send this callback. ${error.message} Check the full localhost address and try again.`);
+  } finally {
+    session.submitting = false;
+    if (signInSession === session) {
+      button.disabled = Boolean(session.callbackReceived);
+      button.removeAttribute("aria-busy");
+      button.textContent = "Complete sign-in";
+      input.disabled = false;
+      element("signin-close").disabled = false;
+      if (!session.callbackReceived) input.focus({preventScroll:true});
+    }
+  }
+  if (signInSession === session && session.callbackReceived) await pollSignIn();
 });
-element("signin-close").addEventListener("click", () => element("signin").close());
+element("signin").addEventListener("cancel", (event) => {
+  if (signInSession?.submitting) event.preventDefault();
+});
+element("signin-close").addEventListener("click", () => {
+  if (!signInSession?.submitting) element("signin").close();
+});
 element("signin").addEventListener("close", async () => {
   ++signInGeneration;
   clearInterval(signInPoll);
