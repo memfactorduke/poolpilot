@@ -67,26 +67,16 @@ GRANT SELECT ON system.disks TO poolpilot_traces;
 -- Per-turn speeds (speeds.py). The dashboard creates and fills the table.
 GRANT SELECT, INSERT, CREATE TABLE, ALTER ADD COLUMN ON poolpilot.turn_speeds TO poolpilot_traces;
 
--- Trace bodies are stored as deduplicated chunks (trace_chunks.py): each distinct chunk once in trace_chunks, and a
--- trace row keeps its chunk hashes in `chunks`. Upgrading an existing hub, as an admin:
-ALTER TABLE poolpilot.traces ADD COLUMN IF NOT EXISTS chunks Array(String) CODEC(ZSTD(3)) AFTER trace;
-CREATE TABLE IF NOT EXISTS poolpilot.trace_chunks
-(
-    `hash` String,
-    `stored_on` Date,
-    `data` String CODEC(ZSTD(3))
-)
-ENGINE = ReplacingMergeTree
-PARTITION BY stored_on
-ORDER BY hash
-SETTINGS index_granularity = 64;
-GRANT SELECT, INSERT, CREATE TABLE ON poolpilot.trace_chunks TO poolpilot_traces;
--- Chunks are kept forever like the traces that point at them. A trace can point at any chunk ever stored, so never
--- give trace_chunks a TTL on its own. Hubs whose chunks expired after 18 days drop the TTL:
-ALTER TABLE poolpilot.trace_chunks REMOVE TTL;
+-- Trace bodies are stored as deduplicated chunks (trace_chunks.py): each distinct chunk once in trace_chunk_data,
+-- numbered in the order chunks were first stored, and a trace row lists its chunk IDs in `chunk_ids`. The dashboard
+-- creates the table. Chunks are kept forever like the traces that point at them; a trace can point at any chunk
+-- ever stored, so never give trace_chunk_data a TTL of its own. Upgrading an existing hub, as an admin:
+ALTER TABLE poolpilot.traces ADD COLUMN IF NOT EXISTS chunk_ids Array(UInt64) CODEC(Delta, ZSTD(3)) AFTER chunks;
+GRANT SELECT, INSERT, CREATE TABLE ON poolpilot.trace_chunk_data TO poolpilot_traces;
 
--- Converting traces stored whole before chunking: `dashboard.py <config> --compact-traces` rewrites them one data
--- part at a time and deletes the whole copies. It needs, while it runs:
+-- Upgrading a hub with traces in an older format (whole bodies in `trace`, or hash-keyed chunks in trace_chunks):
+-- `dashboard.py <config> --compact-traces` rewrites them and deletes their old rows. It needs, while it runs:
 --   GRANT ALTER DELETE ON poolpilot.traces TO poolpilot_traces;
--- and the grant can be revoked afterwards. It waits for free disk space before each part, so it can start on a
--- full disk; lowering old_parts_lifetime on traces for the run frees each converted part sooner.
+-- and the grant can be revoked afterwards. A run is safe to stop and repeat. Once no row lists hash-keyed chunks
+-- (SELECT count() FROM poolpilot.traces WHERE notEmpty(chunks)), drop their table:
+--   DROP TABLE poolpilot.trace_chunks;

@@ -972,7 +972,7 @@ class Dashboard:
             return None
         # The time and ID together match the raw table's primary key.
         rows = self.db.rows("""
-            SELECT * EXCEPT (trace, chunks) FROM traces
+            SELECT * EXCEPT (trace, chunks, chunk_ids) FROM traces
             WHERE started_at = parseDateTime64BestEffort({started:String}, 3, 'UTC') AND trace_id = {id:String}
             ORDER BY ingested_at DESC LIMIT 1 SETTINGS max_threads = 1
             """, {"id": identifier, "started": metadata[0]["started_at"]})
@@ -1553,7 +1553,7 @@ def main():
     parser.add_argument("--fidelity-backfill", action="store_true",
                         help="print trace_metadata rows with turn counts for older traces, then exit")
     parser.add_argument("--compact-traces", action="store_true",
-                        help="rewrite traces stored whole as deduplicated chunks and delete the whole copies, then exit")
+                        help="rewrite traces stored in an older format in the current one, then exit")
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
     if args.speed_backfill:
@@ -1561,7 +1561,7 @@ def main():
         return
     if args.compact_traces:
         db = ClickHouse(config["clickhouse"])
-        trace_chunks.compact(db, trace_chunks.ChunkIndex(config["state_dir"]), traces.COLUMNS,
+        trace_chunks.convert(db, trace_chunks.ChunkIndex(config["state_dir"]), traces.COLUMNS,
                              log=lambda line: print(line, flush=True))
         return
     if args.fidelity_backfill:

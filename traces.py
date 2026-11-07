@@ -3,8 +3,8 @@
 The accompanying lossless-request-log.patch adds the publication marker. Older
 logs are excluded because their completeness cannot be verified. The spool is
 left intact so an interrupted insert can be retried. Credential-bearing transport headers are
-redacted, and the body is stored as deduplicated chunks (see trace_chunks.py). Rows stored before chunking hold
-the whole body in `trace`.
+redacted, and the body is stored as deduplicated chunks listed in `chunk_ids` (see trace_chunks.py). Rows in
+an older format hold hash-keyed chunks in `chunks`, or the whole body in `trace`.
 """
 
 from datetime import datetime, timezone
@@ -35,7 +35,7 @@ COLUMNS = (
     "trace_id", "started_at", "request_id", "source_file", "method", "path",
     "status", "model", "provider", "account", "requested_tier", "effective_tier",
     "response_tier", "downstream_transport", "upstream_transport", "size_bytes",
-    "client_ip", "user_agent", *FIDELITY_COLUMNS, "trace", "chunks",
+    "client_ip", "user_agent", *FIDELITY_COLUMNS, "trace", "chunks", "chunk_ids",
 )
 
 _CREATE = f"""
@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS {TRACE_TABLE} (
     effort_changed UInt32 DEFAULT 0,
     ultrafast_fallbacks UInt32 DEFAULT 0,
     trace String CODEC(ZSTD(3)),
-    chunks Array(String) CODEC(ZSTD(3))
+    chunks Array(String) CODEC(ZSTD(3)),
+    chunk_ids Array(UInt64) CODEC(Delta, ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(started_at)
 ORDER BY (started_at, trace_id)
@@ -102,6 +103,9 @@ def init_schema(db):
         previous = column
     if "chunks" not in columns:
         db.query(f"ALTER TABLE {TRACE_TABLE} ADD COLUMN IF NOT EXISTS chunks Array(String) CODEC(ZSTD(3)) AFTER trace")
+    if "chunk_ids" not in columns:
+        db.query(f"ALTER TABLE {TRACE_TABLE} ADD COLUMN IF NOT EXISTS chunk_ids Array(UInt64) CODEC(Delta, ZSTD(3)) "
+                 "AFTER chunks")
 
 
 def _text(value):
@@ -378,7 +382,7 @@ def _row(name, raw, modified_ns):
 
 def _tsv(value):
     if isinstance(value, list):
-        value = "[" + ",".join("'" + item + "'" for item in value) + "]"
+        value = "[" + ",".join(str(item) if isinstance(item, int) else "'" + item + "'" for item in value) + "]"
     if not isinstance(value, bytes):
         value = str(value).encode("utf-8")
     return (
@@ -410,7 +414,7 @@ def _state_connection(state_dir):
 def ingest_logs(db, logs_dir, state_dir, on_trace=None, index=None):
     """Insert complete new trace files, acknowledging each only after a successful insert.
 
-    The body goes to `trace_chunks` first, so a saved row never points at a chunk that wasn't saved. `index` is the
+    The body's chunks are saved first, so a saved row never points at a chunk that wasn't saved. `index` is the
     hub's ChunkIndex; one is opened from `state_dir` when it's left out.
 
     `on_trace(row, raw, modified_ns)` runs before each insert, for data derived from the trace; it must not raise.
@@ -466,8 +470,8 @@ def ingest_logs(db, logs_dir, state_dir, on_trace=None, index=None):
                     continue
                 if on_trace is not None:
                     on_trace(row, raw, meta.st_mtime_ns)
-                row["chunks"] = trace_chunks.store(db, index, row["trace"], row["started_at"])
-                row["trace"] = b""
+                row["chunk_ids"], _ = trace_chunks.store(db, index, row["trace"])
+                row["trace"], row["chunks"] = b"", []
                 payload = b"\t".join(_tsv(row[column]) for column in COLUMNS) + b"\n"
                 db.query(_INSERT, data=payload)
                 connection.execute(
