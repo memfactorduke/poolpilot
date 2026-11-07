@@ -272,30 +272,37 @@ def _fetch_hashed(db, hashes):
     return found
 
 
-def _read(db, where, params):
-    """trace_id -> body for the newest matching row of each trace, preferring the newest format."""
-    raw = db.query("SELECT trace_id, arrayStringConcat(arrayMap(x -> toString(x), chunk_ids), ','), "
-                   "arrayStringConcat(chunks, ','), if(empty(chunk_ids) AND empty(chunks), base64Encode(trace), '') "
-                   f"FROM traces WHERE {where} "
-                   "ORDER BY notEmpty(chunk_ids) DESC, notEmpty(chunks) DESC, ingested_at DESC LIMIT 1 BY trace_id "
-                   "SETTINGS max_threads = 1, max_block_size = 8, output_format_parallel_formatting = 0 FORMAT TSV",
-                   params) or b""
-    stored = {}
-    for line in raw.splitlines():
-        trace_id, ids, hashes, encoded = (line.split(b"\t") + [b""] * 3)[:4]
-        stored[trace_id.decode()] = ([int(value) for value in ids.split(b",")] if ids else [],
-                                     hashes.decode().split(",") if hashes else [], encoded)
-    chunks = fetch(db, [value for ids, _, _ in stored.values() for value in ids])
-    hashed = [value for _, hashes, _ in stored.values() for value in hashes]
-    by_hash = _fetch_hashed(db, hashed) if hashed else {}
-    out = {}
-    for trace_id, (ids, hashes, encoded) in stored.items():
-        if ids:
-            out[trace_id] = b"".join(chunks.get(value, MISSING) for value in ids)
-        elif hashes:
-            out[trace_id] = b"".join(by_hash.get(value, MISSING) for value in hashes)
-        elif encoded:
-            out[trace_id] = base64.b64decode(encoded)
+# Newest first. Each format is read only for traces with no row in a newer one, so a whole body, whose granule can
+# pass ClickHouse's memory cap, is loaded only when nothing else holds the trace.
+_NEW = ("notEmpty(chunk_ids)", "arrayStringConcat(arrayMap(x -> toString(x), chunk_ids), ',')")
+_HASHED = ("notEmpty(chunks)", "arrayStringConcat(chunks, ',')")
+_WHOLE = ("empty(chunk_ids) AND empty(chunks)", "base64Encode(trace)")
+
+
+def _read(db, ids, formats=(_NEW, _HASHED, _WHOLE), where="", params=None):
+    """trace_id -> body from the newest row of each trace in the first of `formats` that holds it."""
+    out, left = {}, list(ids)
+    for condition, column in formats:
+        if not left:
+            break
+        raw = db.query(f"SELECT trace_id, {column} FROM traces WHERE trace_id IN {{ids:Array(String)}}{where} "
+                       f"AND {condition} ORDER BY ingested_at DESC LIMIT 1 BY trace_id SETTINGS max_threads = 1, "
+                       "max_block_size = 8, output_format_parallel_formatting = 0 FORMAT TSV",
+                       {**(params or {}), "ids": _array(left)}) or b""
+        found = dict(line.split(b"\t", 1) for line in raw.splitlines() if b"\t" in line)
+        found = {trace_id.decode(): value for trace_id, value in found.items() if value}
+        if (condition, column) == _NEW:
+            lists = {trace_id: [int(value) for value in ids.split(b",")] for trace_id, ids in found.items()}
+            chunks = fetch(db, [value for ids in lists.values() for value in ids])
+            out.update({trace_id: b"".join(chunks.get(value, MISSING) for value in ids) for trace_id, ids in lists.items()})
+        elif (condition, column) == _HASHED:
+            lists = {trace_id: hashes.decode().split(",") for trace_id, hashes in found.items()}
+            chunks = _fetch_hashed(db, [value for hashes in lists.values() for value in hashes])
+            out.update({trace_id: b"".join(chunks.get(value, MISSING) for value in hashes)
+                        for trace_id, hashes in lists.items()})
+        else:
+            out.update({trace_id: base64.b64decode(encoded) for trace_id, encoded in found.items()})
+        left = [trace_id for trace_id in left if trace_id not in out]
     return out
 
 
@@ -306,12 +313,10 @@ def bodies(db, ids, started_at=None):
     ids = [value for value in ids if re.fullmatch(r"[0-9a-f]{64}", value)]
     if not ids:
         return {}
-    params = {"ids": _array(ids)}
-    where = "trace_id IN {ids:Array(String)}"
-    if started_at:
-        where += " AND started_at = parseDateTime64BestEffort({started:String}, 3, 'UTC')"
-        params["started"] = started_at
-    return _read(db, where, params)
+    if not started_at:
+        return _read(db, ids)
+    return _read(db, ids, where=" AND started_at = parseDateTime64BestEffort({started:String}, 3, 'UTC')",
+                 params={"started": started_at})
 
 
 # --- Converting traces stored in an older format ------------------------------------------------------------------
@@ -336,7 +341,7 @@ def convert(db, index, columns, log=print, shrink=None):
     insert = (f"INSERT INTO traces ({', '.join(['ingested_at', *meta_columns, 'trace', 'chunks', 'chunk_ids'])}) "
               "FORMAT TabSeparated")
     pending = db.rows("SELECT trace_id, max(size_bytes) AS size, max(notEmpty(chunk_ids)) AS has_new, "
-                      "max(empty(chunks) AND empty(chunk_ids)) AS whole FROM traces GROUP BY trace_id "
+                      "max(notEmpty(chunks)) AS hashed FROM traces GROUP BY trace_id "
                       "HAVING min(notEmpty(chunk_ids)) = 0 ORDER BY min(started_at) "
                       # Read only the array sizes: a block of full hash lists can pass the memory cap.
                       "SETTINGS optimize_functions_to_subcolumns = 1, max_block_size = 1024")
@@ -364,7 +369,7 @@ def convert(db, index, columns, log=print, shrink=None):
 
     batch, size = [], 0
     for row in pending:
-        if int(row["whole"]) and int(row["size"]) > _SLICE_FROM:
+        if not int(row["hashed"]) and int(row["size"]) > _SLICE_FROM:  # only a whole body holds it
             run([row], sliced=True)
             continue
         batch.append(row)
@@ -389,7 +394,7 @@ def _convert_batch(db, index, rows, meta_columns, insert, shrink, sliced):
     if sliced:
         old = {trace_id: _read_sliced(db, trace_id) for trace_id in ids}
     else:
-        old = _read(db, f"trace_id IN {{ids:Array(String)}} AND {_OLD}", params)
+        old = _read(db, ids, (_HASHED, _WHOLE))
     has_new = {row["trace_id"] for row in rows if int(row["has_new"])}
     expected, inserts = {}, []
     for trace_id, body in old.items():
@@ -407,7 +412,7 @@ def _convert_batch(db, index, rows, meta_columns, insert, shrink, sliced):
         db.query(insert, data=b"".join(inserts))
     if not expected:
         return []
-    read_back = _read(db, "trace_id IN {ids:Array(String)} AND notEmpty(chunk_ids)", {"ids": _array(list(expected))})
+    read_back = _read(db, list(expected), (_NEW,))
     verified = [trace_id for trace_id, value in expected.items()
                 if hashlib.sha256(read_back.get(trace_id, b"")).digest() == value]
     bad = [trace_id for trace_id in expected if trace_id not in verified and trace_id in read_back]
