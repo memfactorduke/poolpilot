@@ -39,7 +39,26 @@ let historyPaged = false;
 let historyTokens = false;
 let timelineEvents = null;
 let timelineLoadedAt = 0;
-let modelShow = "all";
+const MODEL_PREFERENCES_KEY = "poolpilot.models.preferences";
+
+function loadModelPreferences() {
+  const fallback = {show: "all", filter: ""};
+  try {
+    const storage = globalThis.localStorage;
+    const saved = storage ? JSON.parse(storage.getItem(MODEL_PREFERENCES_KEY) || "null") : null;
+    return {
+      show: ["all", "on", "off"].includes(saved?.show) ? saved.show : fallback.show,
+      filter: typeof saved?.filter === "string" ? saved.filter : fallback.filter,
+    };
+  } catch { return fallback; }
+}
+
+function saveModelPreferences() {
+  try { globalThis.localStorage?.setItem(MODEL_PREFERENCES_KEY, JSON.stringify({show: modelView.show, filter: modelView.filter})); }
+  catch {}
+}
+
+const modelView = {...loadModelPreferences(), scroll: new Map(), fallback: null};
 const activityCache = new Map();
 let resetArmed = null; // {id, until}: the reset button asks once more before it spends a credit
 let resetBusy = null;
@@ -1279,7 +1298,7 @@ function modelSpeeds(provider, id, model) {
 // How the hub decided this account has Ultrafast.
 const ULTRAFAST_SOURCE = {catalog: "Ultrafast detected from the account's own catalog", plan: "Ultrafast included in the plan", operator: "Ultrafast set by the operator"};
 
-const fallbackOn = () => snapshot?.speed_policy?.ultrafast_fallback !== false;
+const fallbackOn = () => modelView.fallback?.enabled ?? snapshot?.speed_policy?.ultrafast_fallback !== false;
 
 function ultrafastNote(provider, models, names) {
   const seats = accounts(provider).filter((account) => names.includes(account.label));
@@ -1295,32 +1314,42 @@ function ultrafastNote(provider, models, names) {
 function fallbackControl(names) {
   const policy = snapshot.speed_policy ?? {};
   const on = fallbackOn();
-  const control = h("span", {class: "fallback-ctl"},
+  const busy = Boolean(modelView.fallback);
+  const control = h("span", {class: "fallback-ctl", "aria-busy": busy ? "true" : null},
     h("span", {class: "lead", text: `If ${names.join(", ")} can't take it`}));
-  const seg = h("span", {class: "seg sm", role: "group", "aria-label": `When ${names.join(", ")} can't take an Ultrafast request`});
+  const seg = h("span", {class: "seg sm", role: "group", "aria-busy": busy ? "true" : null,
+    "aria-label": `When ${names.join(", ")} can't take an Ultrafast request`});
   for (const [value, label, hint] of [[true, "Run as Fast", "Serve it as Fast on another account and report the fallback"],
     [false, "Reject", "Fail the request so the client sees an error"]]) {
     const button = h("button", {type: "button", "aria-pressed": String(on === value), title: hint, text: label});
-    if (!policy.editable) {
+    if (!policy.editable || busy) {
       button.disabled = true;
-      button.title = "Set tier_policy_path in the hub config to change this.";
+      button.title = busy ? "Updating the Ultrafast fallback policy…" : "Set tier_policy_path in the hub config to change this.";
     }
-    button.addEventListener("click", () => setFallback(value, seg));
+    button.addEventListener("click", () => setFallback(value));
     seg.append(button);
   }
   control.append(seg);
   return control;
 }
 
-async function setFallback(enabled, seg) {
-  if (fallbackOn() === enabled) return;
-  for (const button of seg.querySelectorAll("button")) button.disabled = true;
+async function setFallback(enabled) {
+  if (modelView.fallback || fallbackOn() === enabled) return;
+  const previous = {...(snapshot.speed_policy ?? {})};
+  modelView.fallback = {enabled, previous};
+  snapshot.speed_policy = {...previous, ultrafast_fallback: enabled};
+  renderModels();
   try {
     snapshot.speed_policy = await request("/api/speed-policy", {ultrafast_fallback: enabled});
     notice(enabled ? "Ultrafast requests will run as Fast when they can't be served. Each fallback is reported."
       : "Ultrafast requests will be rejected when they can't be served.");
-  } catch (error) { notice(error.message); }
-  renderModels();
+  } catch (error) {
+    snapshot.speed_policy = previous;
+    notice(`${error.message} Try again when the policy is available.`);
+  } finally {
+    modelView.fallback = null;
+    renderModels();
+  }
 }
 
 // Card footer explaining the speeds a provider's models offer; null when every model is Standard only.
@@ -1340,6 +1369,12 @@ function speedLegend(provider, models) {
 
 function renderModels() {
   if (!snapshot) return;
+  const focusedId = document.activeElement && element("models").contains(document.activeElement)
+    ? document.activeElement.id : "";
+  for (const wrap of element("matrices").querySelectorAll(".mx-wrap")) {
+    const provider = wrap.closest(".mx-card")?.dataset.provider;
+    if (provider) modelView.scroll.set(provider, {left: wrap.scrollLeft, top: wrap.scrollTop});
+  }
   const catalogs = snapshot.models ?? {};
   const providerList = Object.keys(catalogs).sort((a, b) => providerRank(a) - providerRank(b));
   const all = providerList.flatMap((provider) => catalogs[provider].filter((model) => model.slug ?? model.id));
@@ -1348,8 +1383,9 @@ function renderModels() {
   const catalogTime = toDate(snapshot.last_catalog_refresh);
   element("catalog-time").textContent = catalogTime ? `catalog refreshed ${when(catalogTime)}` : "";
   element("model-show").replaceChildren(...[["all", `All ${all.length}`], ["on", `On ${on}`], ["off", `Off ${all.length - on}`]].map(([value, label]) =>
-    h("button", {type: "button", "aria-pressed": String(modelShow === value), onclick: () => { modelShow = value; renderModels(); }}, label)));
-  const term = element("model-filter").value.toLowerCase().trim();
+    h("button", {type: "button", id: `model-show-${value}`, "aria-pressed": String(modelView.show === value),
+      onclick: () => { modelView.show = value; saveModelPreferences(); renderModels(); }}, label)));
+  const term = modelView.filter.toLowerCase().trim();
   const cards = [];
   for (const provider of providerList) {
     const columns = sortAccounts(accounts(provider));
@@ -1358,8 +1394,8 @@ function renderModels() {
     for (const model of models) {
       const id = model.slug ?? model.id;
       const offering = columns.filter((account) => (account.models ?? []).includes(id));
-      if (modelShow === "on" && !model.enabled) continue;
-      if (modelShow === "off" && model.enabled) continue;
+      if (modelView.show === "on" && !model.enabled) continue;
+      if (modelView.show === "off" && model.enabled) continue;
       if (term && ![id, model.display_name, provider, ...offering.map((account) => account.label)].join(" ").toLowerCase().includes(term)) continue;
       const ready = offering.filter((account) => accountState(account) === "ready").length;
       const entitled = ultrafastAccounts(provider, id);
@@ -1397,14 +1433,27 @@ function renderModels() {
           h("span", {class: "as"}, h("span", {class: `sdot ${state}`}), STATE_LABEL[state]));
       }),
       h("th", {class: "w-avail", text: "Availability"})));
-    cards.push(h("div", {class: "card mx-card"},
+    cards.push(h("div", {class: "card mx-card", dataset: {provider}},
       h("div", {class: "cardh"}, glyph(provider, "tiny"), h("h2", {text: providerInfo(provider).name}),
         h("span", {class: "muted small", text: `${plural(models.length, "model")} · ${models.filter((model) => model.enabled).length} on · ${plural(columns.length, "account")}`})),
       h("div", {class: "mx-wrap"}, h("table", {class: "mx"}, head, h("tbody", {}, rows))),
       speedLegend(provider, models)));
   }
-  if (!cards.length) cards.push(h("div", {class: "card empty-card", text: term ? "No models match this filter." : "The catalog is empty. Refresh it to load models."}));
+  if (!cards.length) {
+    const empty = !all.length ? "The catalog is empty. Refresh it to load models."
+      : term ? "No models match this filter."
+      : modelView.show === "on" ? "No models are on."
+        : modelView.show === "off" ? "No models are off."
+          : "No models match the current view.";
+    cards.push(h("div", {class: "card empty-card", text: empty}));
+  }
   element("matrices").replaceChildren(...cards);
+  for (const wrap of element("matrices").querySelectorAll(".mx-wrap")) {
+    const provider = wrap.closest(".mx-card")?.dataset.provider;
+    const position = provider && modelView.scroll.get(provider);
+    if (position) { wrap.scrollLeft = position.left; wrap.scrollTop = position.top; }
+  }
+  if (focusedId) element(focusedId)?.focus({preventScroll: true});
 }
 
 function catalogModel(provider, id) {
@@ -1414,28 +1463,37 @@ function catalogModel(provider, id) {
 // Flips the switch at once. Toggles queue so each one sends the revision the previous one returned,
 // letting several models be switched in a row without a conflict or a wait for the whole status.
 function toggleModel(provider, id, model, toggle) {
-  if (toggle.getAttribute("aria-busy") === "true") return;
+  const key = `${provider}/${id}`;
+  if (toggle.getAttribute("aria-busy") === "true" || pendingModels.has(key)) return;
   const enabled = toggle.getAttribute("aria-checked") !== "true";
-  toggle.setAttribute("aria-checked", String(enabled));
-  toggle.setAttribute("aria-busy", "true");
-  toggle.closest("tr").classList.toggle("off", !enabled);
   const entry = catalogModel(provider, id);
   if (entry) entry.enabled = enabled;
-  const key = `${provider}/${id}`;
   pendingModels.set(key, enabled);
+  renderModels();
   modelQueue = modelQueue.then(async () => {
-    try {
-      const result = await request("/api/models", {provider, id, enabled, revision: snapshot.model_revision});
-      if (result.revision) snapshot.model_revision = result.revision;
-      notice(`${model.display_name || id} ${enabled ? "is on" : "is off"} for every device.`);
-    } catch (error) {
-      notice(error.message);
-      const current = catalogModel(provider, id);
-      if (current) current.enabled = !enabled;
+    let result = null;
+    let failure = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        result = await request("/api/models", {provider, id, enabled, revision: snapshot.model_revision});
+        if (result.revision) snapshot.model_revision = result.revision;
+        break;
+      } catch (error) {
+        failure = error;
+        if (error.status !== 409 || attempt > 0) break;
+        await refresh(true);
+      }
     }
-    if (pendingModels.get(key) === enabled) pendingModels.delete(key);
+    pendingModels.delete(key);
+    if (result) {
+      notice(`${model.display_name || id} ${enabled ? "is on" : "is off"} for every device.`);
+    } else {
+      await refresh(true);
+      notice(failure?.status === 409
+        ? `${model.display_name || id} changed on another device. The current setting is shown; try again if needed.`
+        : `${failure?.message || "The model setting could not be saved."} Refresh and try again.`);
+    }
     ++refreshGeneration; // drop a status read that left before this change
-    element(`model-${provider}-${id}`)?.removeAttribute("aria-busy");
     if (page === "models") renderModels();
   });
   modelQueue.then(() => refresh(true));
@@ -2246,7 +2304,12 @@ async function queueRefresh(event) {
 }
 element("refresh-pool").addEventListener("click", queueRefresh);
 element("refresh").addEventListener("click", queueRefresh);
-element("model-filter").addEventListener("input", renderModels);
+element("model-filter").value = modelView.filter;
+element("model-filter").addEventListener("input", (event) => {
+  modelView.filter = event.currentTarget.value;
+  saveModelPreferences();
+  renderModels();
+});
 element("history-refresh").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   if (button.disabled) return;
