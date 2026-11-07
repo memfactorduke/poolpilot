@@ -1604,6 +1604,8 @@ class Handler(BaseHTTPRequestHandler):
                         "no Ultrafast credential in the policy": "Configure an Ultrafast account in the tier policy first.",
                         "Invalid provider": "Provide a model provider.", "ids or all required": "Provide alert ids or set all to true."}
             self.respond(400, {"error": messages.get(str(error), "Invalid action parameters.")})
+        except AttributeError:  # a field of the wrong JSON type, e.g. a number where text is expected
+            self.respond(400, {"error": "Invalid action parameters."})
         except KeyError:
             self.respond(404, {"error": "Account not found."})
         except OSError:
