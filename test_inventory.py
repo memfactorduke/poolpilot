@@ -20,6 +20,9 @@ class OnePass:
     def clear(self):
         pass
 
+    def set(self):
+        self.woken = True
+
 
 class FakeProxy:
     def __init__(self, files, profiles):
@@ -27,12 +30,16 @@ class FakeProxy:
         self.profiles = profiles
         self.profile_calls = []
         self.quota_calls = []
+        self.patches = []
 
     def manage(self, path, method='GET', body=None, timeout=None):
         if path == '/credentials':
             return {'files': self.files}
         if path.startswith('/credentials/models?'):
             return {'models': []}
+        if path == '/credentials/fields' and method == 'PATCH':
+            self.patches.append(body)
+            return {}
         raise AssertionError(path)
 
     def inventory(self, provider):
@@ -80,12 +87,19 @@ def collect_once(files, profiles=None, labels=None):
     app.ultrafast_auth_ids = None
     app.speed_lock = Lock()
     app.quota_stale = set()
+    app.passes_started = 0
+    app.passes_done = 0
+    app.pending_fields = {}
     app.resets = BankedResets(app.proxy, Path(tempfile.mkdtemp()))
+    return app, run_pass(app)
+
+
+def run_pass(app):
     try:
         app.collect()
     except Stop:
         pass
-    return app, {row['label']: row for row in app.snapshot['accounts']}
+    return {row['label']: row for row in app.snapshot['accounts']}
 
 
 def claude_file(name, index, **fields):
@@ -147,6 +161,32 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(rows['A']['resets'], {'available': 1, 'next_expiry': '2026-11-20T00:00:00Z'})
         self.assertIsNone(rows['C']['resets'])
         self.assertEqual(app.proxy.reset_calls, ['x'])
+
+    def test_pass_counters_advance_once_the_pass_is_done(self):
+        app, _ = collect_once([claude_file('a.json', 'a')], {'a': {'organization_type': 'claude_pro'}})
+        self.assertEqual((app.passes_started, app.passes_done), (1, 1))
+        # A pass that fails still finishes, so the web UI never waits on it forever.
+        app.proxy.files = None
+        run_pass(app)
+        self.assertEqual((app.passes_started, app.passes_done, app.snapshot['proxy_ok']), (2, 2, False))
+
+    def test_reserve_shows_at_once_and_a_stale_pass_does_not_undo_it(self):
+        app, rows = collect_once([claude_file('a.json', 'a')], {'a': {'organization_type': 'claude_pro'}},
+                                 {'a.json': {'label': 'A'}})
+        result = app.reserve(rows['A']['id'], True)
+        self.assertEqual(app.proxy.patches, [{'name': 'a.json', 'priority': -100}])
+        self.assertEqual((result['reserve'], result['settle']), (True, 2))
+        self.assertTrue(app.snapshot['accounts'][0]['reserve'])
+        self.assertTrue(app.inventory_changed.woken)
+        # Pretend the next pass began before the move, so it read the old priority.
+        app.passes_started = 0
+        self.assertTrue(run_pass(app)['A']['reserve'])
+        # The pass the move asked for reads the proxy as it is and drops the hold.
+        app.proxy.files[0]['priority'] = -100
+        self.assertTrue(run_pass(app)['A']['reserve'])
+        self.assertEqual(app.pending_fields, {})
+        app.proxy.files[0]['priority'] = 0
+        self.assertFalse(run_pass(app)['A']['reserve'])
 
     def test_claude_plan_names(self):
         # An unknown Max tier stays unsized rather than guessing between Max and Ultra.

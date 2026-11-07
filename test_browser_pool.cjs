@@ -1,0 +1,150 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync(process.argv[2] || 'web/app.js', 'utf8');
+
+class Element {
+  constructor(tag = 'div') {
+    this.tagName = tag; this.children = []; this.dataset = {}; this.attrs = {};
+    this.style = {setProperty() {}}; this.handlers = {}; this.scrollTop = 0;
+    this.classList = {
+      add: name => this.classList.toggle(name, true), remove: name => this.classList.toggle(name, false),
+      contains: name => (this.className || '').split(' ').includes(name),
+      toggle: (name, force) => {
+        const classes = new Set((this.className || '').split(' ').filter(Boolean));
+        if (force ?? !classes.has(name)) classes.add(name); else classes.delete(name);
+        this.className = [...classes].join(' ');
+      },
+    };
+  }
+  setAttribute(key, value) { this.attrs[key] = String(value); if (key === 'id') this.id = value; if (key === 'disabled') this.disabled = true; }
+  getAttribute(key) { return this.attrs[key] ?? null; }
+  removeAttribute(key) { delete this.attrs[key]; }
+  addEventListener(event, handler) { this.handlers[event] = handler; }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) {
+    if (this.contains(document.activeElement) && document.activeElement !== this) document.activeElement = document.body;
+    this.children = nodes;
+  }
+  set textContent(value) { this.children = [String(value)]; }
+  get textContent() { return this.children.map(child => child instanceof Element ? child.textContent : child).join(''); }
+  contains(node) { return node === this || this.children.some(child => child instanceof Element && child.contains(node)); }
+  focus() { if (!this.disabled) document.activeElement = this; }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  querySelectorAll(selector) {
+    const match = node => selector === 'button' ? node.tagName === 'button'
+      : selector.startsWith('.') ? selector.slice(1).split('.').every(name => (node.className || '').split(' ').includes(name))
+      : selector.startsWith('#') ? node.id === selector.slice(1) : false;
+    return this.children.flatMap(child => child instanceof Element ? [...(match(child) ? [child] : []), ...child.querySelectorAll(selector)] : []);
+  }
+}
+const document = {
+  body: new Element('body'), activeElement: null,
+  createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag),
+  getElementById(id) { return this.body.querySelector(`#${id}`); },
+  querySelectorAll(selector) { return this.body.querySelectorAll(selector); },
+};
+document.activeElement = document.body;
+const root = id => { const node = new Element(); node.id = id; document.body.append(node); return node; };
+for (const id of ['pool', 'inspector', 'issues-pop', 'health', 'window-seg', 'copy-endpoint', 'canvas', 'wires', 'wire-labels', 'devices']) root(id);
+const requests = [];
+const context = vm.createContext({document, Node: Element, URL, URLSearchParams, Date, Map, Set,
+  setInterval() {}, setTimeout() {}, clearTimeout() {}, cancelAnimationFrame() {}, requestAnimationFrame() {},
+  getComputedStyle: () => ({display:'none'}), navigator: {clipboard: {writeText: async () => {}}}, location: {hash: ''}, console});
+vm.runInContext(source.split('const PAGES =')[0], context);
+vm.runInContext(source.slice(source.indexOf('const poolWindowLoads ='), source.indexOf('element("health").addEventListener')), context);
+vm.runInContext(source.slice(source.indexOf('let poolCopyTimer;'), source.indexOf('// Re-reads the status')), context);
+vm.runInContext(`
+  let page = 'pool';
+  snapshot = {proxy_ok:true, trace_storage_ok:true, inference_url:'http://hub:8317', accounts:[
+    {id:'work',provider:'codex',label:'Work',available:true,enabled:true,weight:1,capacity_known:true,models:[],
+      quota:{Session:{used:100,reset:Date.now()/1000+3600}},resets:{available:2}},
+    {id:'other',provider:'codex',label:'Other',available:true,resets:{available:1}}
+  ]};
+  selectedAccount = 'work';
+  traffic['1h'] = {total:5,accounts:[],clients:[],edges:[]};
+  activityCache.set('work',{at:Date.now(),events:[]});
+  scheduleWires = () => {};
+  notice = () => {};
+  renderPage = () => renderInspector();
+`, context);
+context.request = route => new Promise((resolve, reject) => requests.push({route, resolve, reject}));
+const drawWires = context.drawWires;
+const run = code => vm.runInContext(code, context);
+const element = id => document.getElementById(id);
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+(async () => {
+  run('renderInspector()');
+  element('inspector').querySelector('.insp-b').scrollTop = 120;
+  element('inspector').querySelector('button').focus();
+  run('renderInspector()');
+  assert.equal(element('inspector').querySelector('.insp-b').scrollTop, 120, 'Inspector preserves scroll on an action render');
+  assert.equal(document.activeElement, element('close-inspector'), 'Inspector preserves close-button focus');
+
+  await run('useReset(findAccount("work"))');
+  assert.match(element('inspector-work-reset').textContent, /Confirm/);
+  run('closeInspector(); openInspector("work")');
+  assert.match(element('inspector-work-reset').textContent, /Use reset/, 'Closing disarms credit confirmation');
+  await run('useReset(findAccount("work"))');
+  let releaseInventory;
+  context.settle = () => new Promise(resolve => { releaseInventory = resolve; });
+  const reset = run('useReset(findAccount("work"))');
+  assert.equal(requests.length, 1);
+  await run('useReset(findAccount("work"))');
+  assert.equal(requests.length, 1, 'Busy reset cannot submit twice');
+  requests.shift().resolve({message:'Reset used.',available:1,settle:2});
+  await flush();
+  assert.equal(element('inspector-work-reset').disabled, true, 'Reset stays disabled through inventory settlement');
+  run('openInspector("other")');
+  assert.equal(element('inspector-other-reset').disabled, true, 'Another account explains the global reset lock');
+  run('openInspector("work")');
+  releaseInventory(); await reset;
+  assert.notEqual(element('inspector-work-reset').disabled, true);
+  requests.splice(0).forEach(item => item.resolve([])); await flush();
+
+  run('activityCache.delete("work")');
+  const activity = run('loadActivity("work")');
+  await run('loadActivity("work")');
+  assert.equal(requests.length, 1, 'Activity reads deduplicate');
+  requests.shift().reject(new Error('offline')); await activity;
+  assert.match(element('inspector-activity').textContent, /Could not load/);
+  const retry = element('inspector-retry-activity').handlers.click();
+  assert.match(element('inspector-activity').textContent, /Loading/);
+  requests.shift().resolve([]); await retry;
+  assert.match(element('inspector-activity').textContent, /No sign-in activity/);
+
+  context.renderPage = () => { context.renderedWindow = run('routingWindow'); context.renderedTraffic = run('currentTraffic()'); };
+  const switchWindow = value => element('window-seg').handlers.click({target:{closest:()=>({dataset:{window:value}})}});
+  await switchWindow('24h');
+  assert.equal(context.renderedWindow, '24h');
+  assert.equal(context.renderedTraffic, null, 'Window switch clears old totals immediately');
+  assert.equal(run('poolWindowLoads.has("24h")'), true);
+  await switchWindow('24h'); assert.equal(requests.length, 1, 'Loading window cannot submit twice');
+  await switchWindow('1h');
+  requests.shift().reject(new Error('offline')); await flush();
+  assert.equal(run('routingFailed'), false, 'Old window failure does not poison the selected window');
+  await switchWindow('24h'); requests.shift().reject(new Error('offline')); await flush();
+  assert.equal(run('routingFailed'), true);
+  await switchWindow('24h'); requests.shift().resolve({total:24,accounts:[],clients:[]}); await flush();
+  assert.equal(context.renderedTraffic.total, 24, 'Selected failed window can retry');
+
+  let finishCopy; const copies = [];
+  context.navigator.clipboard.writeText = value => { copies.push(value); return new Promise(resolve => { finishCopy = resolve; }); };
+  const copying = element('copy-endpoint').handlers.click();
+  await element('copy-endpoint').handlers.click();
+  assert.equal(copies.length, 1);
+  assert.equal(element('copy-endpoint').getAttribute('aria-busy'), 'true');
+  finishCopy(); await copying;
+  assert.equal(element('copy-endpoint').getAttribute('aria-label'), 'Inference endpoint copied');
+  const card = new Element(); card.className = 'dev';
+  const client = new Element(); client.className = 'cli'; client.dataset.client = 'client';
+  card.append(client); element('devices').append(card);
+  run('traffic[routingWindow].edges = [{account:"work",client:"client"}]; selectedAccount="work"');
+  drawWires();
+  assert.equal(client.classList.contains('hl'), true, 'Selection highlights clients when wires are hidden');
+  run('selectedAccount = null'); drawWires();
+  assert.equal(client.classList.contains('hl'), false, 'Mobile selection clears immediately');
+  assert.equal(element('devices').classList.contains('dim'), false);
+  console.log('Pool interactions passed scroll, focus, reset settlement, confirmation, activity retry, window races, copy feedback, and mobile selection');
+})().catch(error => { console.error(error); process.exitCode = 1; });

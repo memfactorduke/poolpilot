@@ -56,4 +56,6 @@ class ModelPolicy:
             if not enabled:
                 updated.append(identifier)
             self.proxy.configure_exclusions({provider: sorted(set(updated))}, current)
-            return {'provider': provider, 'id': identifier, 'enabled': enabled}
+            # The new revision lets the web UI toggle the next model without reloading the whole status first.
+            _, revision = self.read()
+            return {'provider': provider, 'id': identifier, 'enabled': enabled, 'revision': revision}

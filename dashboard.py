@@ -448,13 +448,25 @@ class Dashboard:
         self.resets = BankedResets(self.proxy, self.state)
         self.quota_stale = set()  # accounts whose quota and resets are read again on the next pass
         self.inventory_changed = Event()
+        # Inventory passes begun and finished. A change made before pass N begins shows in /api/status once
+        # passes_done reaches N, so the web UI can wait for exactly that instead of guessing a delay.
+        self.passes_started = 0
+        self.passes_done = 0
+        self.pending_fields = {}  # account id -> (first pass that reads the change, fields to show until then)
         self.reauth = Reauth(self.proxy, self.resolve_account, self.signed_in, self.adopt_account,
                              self.auth_history.record, self.known_accounts)
 
     def signed_in(self):
         # Refresh the model catalog and the account roster right away after a sign-in.
         self.refresh.set()
+        return self.recollect()
+
+    def recollect(self):
+        """Start an inventory pass now. Returns the first pass that sees every change made before this call."""
+        with self.lock:
+            target = self.passes_started + 1
         self.inventory_changed.set()
+        return target
 
     def known_accounts(self, provider):
         with self.lock:
@@ -593,6 +605,11 @@ class Dashboard:
         native_cache = {}
         plan_cache = {}
         while True:
+            # Clear before the pass, not after the wait, so a wake-up that arrives mid-pass isn't lost.
+            self.inventory_changed.clear()
+            with self.lock:
+                self.passes_started += 1
+                current = self.passes_started
             try:
                 self.policy.initialize()
                 files = self.proxy.manage("/credentials")["files"]
@@ -665,6 +682,12 @@ class Dashboard:
                                  'sign_in_required_at': (file.get('renewal_event') or {}).get('occurred_at')})
                 self.auth_history.observe(rows)
                 with self.lock:
+                    # A pass that read the proxy before a change was made must not undo it on screen.
+                    for row in rows:
+                        target, fields = self.pending_fields.get(row["id"], (0, {}))
+                        if current < target:
+                            row.update(fields)
+                    self.pending_fields = {key: value for key, value in self.pending_fields.items() if current < value[0]}
                     self.snapshot = {"accounts": rows, "models": models, "proxy_ok": True, "updated_at": int(time.time())}
                 try:
                     self.publish_tier_policy([auth for _, auth in sorted(ultrafast_ids)])
@@ -695,8 +718,9 @@ class Dashboard:
                 with self.lock:
                     self.snapshot = {**self.snapshot, "proxy_ok": False}
                 print(f"Inventory unavailable: {type(error).__name__}", file=sys.stderr, flush=True)
+            with self.lock:
+                self.passes_done = current
             self.inventory_changed.wait(15)
-            self.inventory_changed.clear()
 
     def refresh_catalog(self):
         while True:
@@ -773,6 +797,7 @@ class Dashboard:
     def status(self):
         with self.lock:
             snapshot = json.loads(json.dumps(self.snapshot))
+            passes = {"passes_started": self.passes_started, "passes_done": self.passes_done}
         rules, revision = self.policy.read()
         summaries, started = self.auth_history.summary()
         for account in snapshot['accounts']:
@@ -780,7 +805,7 @@ class Dashboard:
         for provider, catalog in snapshot['models'].items():
             for model in catalog:
                 model['enabled'] = not excluded(model.get('slug') or model.get('id'), rules.get(provider, []))
-        return {**snapshot, 'auth_tracking_started_at': started, 'model_revision': revision, "trace_storage_ok": self.ingest_ok, "last_trace_import": self.last_import,
+        return {**snapshot, **passes, 'auth_tracking_started_at': started, 'model_revision': revision, "trace_storage_ok": self.ingest_ok, "last_trace_import": self.last_import,
                 'hub_name': self.config.get('name', 'PoolPilot'),
                 "deferred_oversize_traces": self.deferred_oversize_traces,
                 "last_catalog_refresh": self.last_catalog_refresh,
@@ -904,7 +929,16 @@ class Dashboard:
             if file.get("name") and account_id(file) == identifier:
                 priority = RESERVE_PRIORITY if reserve else 0
                 self.proxy.manage("/credentials/fields", "PATCH", {"name": file["name"], "priority": priority})
-                return {"id": identifier, "reserve": reserve, "priority": priority}
+                # Show the move in /api/status now rather than after the next inventory pass.
+                fields = {"reserve": reserve, "priority": priority}
+                with self.lock:
+                    target = self.passes_started + 1
+                    self.pending_fields[identifier] = (target, fields)
+                    for row in self.snapshot["accounts"]:
+                        if row["id"] == identifier:
+                            row.update(fields)
+                self.inventory_changed.set()
+                return {"id": identifier, **fields, "settle": target}
         raise KeyError(identifier)
 
     def use_reset(self, identifier):
@@ -923,8 +957,7 @@ class Dashboard:
             for row in self.snapshot["accounts"]:
                 if row["id"] == identifier:
                     row["resets"] = self.resets.summary_for(identifier)
-        self.inventory_changed.set()
-        return {"id": identifier, **result}
+        return {"id": identifier, **result, "settle": self.recollect()}
 
     def trace_list(self, query):
         model = query.get("model", [""])[0][:120]
@@ -1347,15 +1380,40 @@ class Handler(BaseHTTPRequestHandler):
 
     def respond(self, status, payload, content_type="application/json; charset=utf-8"):
         data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def send_error(self, code, message=None, explain=None):
+        messages = {400: "Malformed HTTP request.", 404: "Not found.", 501: "This HTTP method is not supported."}
+        self.respond(code, {"error": messages.get(code, "The request could not be processed.")})
+
+    def read_body(self, require_content_type=True):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ReauthError(400, "Expected a valid Content-Length header.")
+        if not 0 <= length <= 16384:
+            raise ReauthError(413, "The request body must be no larger than 16 KB.")
+        if require_content_type and self.headers.get_content_type() != "application/json":
+            raise ReauthError(415, "Expected a JSON request with Content-Type application/json.")
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            raise ReauthError(400, "Expected valid JSON in the request body.")
+        if not isinstance(body, dict):
+            raise ReauthError(400, "Expected a JSON object in the request body.")
+        return body
 
     def allowed(self):
         login = self.headers.get("Tailscale-User-Login", "").casefold()
@@ -1407,7 +1465,9 @@ class Handler(BaseHTTPRequestHandler):
                 query = parse_qs(path.query)
                 self.respond(200, self.app.events(float(query.get("since", ["0"])[0]), int(query.get("limit", ["100"])[0])))
             except ValueError:
-                self.respond(400, {"error": "Invalid request."})
+                self.respond(400, {"error": "Expected a numeric event cursor and an integer limit."})
+            except (OSError, KeyError, IndexError):
+                self.respond(503, {"error": "The event feed is temporarily unavailable."})
             return
         if not self.allowed():
             self.respond(403, {"error": "Open PoolPilot from an authorized Tailscale device."})
@@ -1444,10 +1504,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(404, {"error": "Not found."})
         except ReauthError as error:
             self.respond(error.status, {'error': str(error)})
-        except ValueError:
-            self.respond(400, {"error": "Invalid request."})
+        except ValueError as error:
+            messages = {"Invalid history filter": "Invalid sign-in history account or cursor.",
+                        "invalid cursor": "Invalid trace cursor. Refresh the trace list.",
+                        "invalid trace": "Invalid trace identifier."}
+            self.respond(400, {"error": messages.get(str(error), "Invalid request parameters.")})
         except (OSError, KeyError, IndexError):
-            self.respond(503, {"error": "Data is temporarily unavailable."})
+            resource = {"/api/status": "Hub status", "/api/stats": "Hub statistics", "/api/routing": "Traffic data",
+                        "/api/auth/history": "Sign-in history"}.get(path.path, "Dashboard data")
+            self.respond(503, {"error": f"{resource} is temporarily unavailable. Try again shortly."})
 
     def alert_action(self, body):
         if self.path == "/api/alerts/claim":
@@ -1462,30 +1527,25 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path in ("/api/alerts/claim", "/api/alerts/ack") and self.events_key_ok():
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if not 0 <= length <= 16384:
-                    raise ValueError("body too large")
-                body = json.loads(self.rfile.read(length) or b"{}")
-                if not isinstance(body, dict):
-                    raise ValueError("object required")
+                body = self.read_body(require_content_type=False)
                 self.respond(200, self.alert_action(body))
+            except ReauthError as error:
+                self.respond(error.status, {"error": str(error)})
             except ValueError:
-                self.respond(400, {"error": "Invalid action."})
+                self.respond(400, {"error": "Provide alert ids or set all to true."})
             except OSError:
                 self.respond(503, {"error": "Alerts are temporarily unavailable."})
             return
-        if not self.allowed() or self.headers.get("Origin") != self.app.config["public_url"]:
-            self.respond(403, {"error": "Action rejected."})
+        if not self.allowed():
+            self.respond(403, {"error": "Open PoolPilot from an authorized Tailscale device."})
+            return
+        if self.headers.get("Origin") != self.app.config["public_url"]:
+            self.respond(403, {"error": "Open the dashboard at its configured public URL before making changes."})
             return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 <= length <= 16384 or self.headers.get_content_type() != "application/json":
-                self.respond(415, {"error": "Expected a small JSON request."})
-                return
-            body = json.loads(self.rfile.read(length))
+            body = self.read_body()
             if self.path == "/api/refresh":
-                self.app.signed_in()
-                self.respond(202, {"queued": True})
+                self.respond(202, {"queued": True, "settle": self.app.signed_in()})
                 return
             if self.path == '/api/models':
                 provider = body.get('provider')
@@ -1537,8 +1597,15 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(404, {"error": "Not found."})
         except ReauthError as error:
             self.respond(error.status, {'error': str(error)})
-        except (ValueError, AttributeError):
-            self.respond(400, {"error": "Invalid action."})
+        except ValueError as error:
+            messages = {"reserve must be boolean": "The reserve setting must be true or false.",
+                        "invalid fallback setting": "The Ultrafast fallback setting must be true or false.",
+                        "no policy file configured": "Configure a tier policy file before changing fallback settings.",
+                        "no Ultrafast credential in the policy": "Configure an Ultrafast account in the tier policy first.",
+                        "Invalid provider": "Provide a model provider.", "ids or all required": "Provide alert ids or set all to true."}
+            self.respond(400, {"error": messages.get(str(error), "Invalid action parameters.")})
+        except AttributeError:  # a field of the wrong JSON type, e.g. a number where text is expected
+            self.respond(400, {"error": "Invalid action parameters."})
         except KeyError:
             self.respond(404, {"error": "Account not found."})
         except OSError:

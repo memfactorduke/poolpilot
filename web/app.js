@@ -18,7 +18,7 @@ let connectionLost = false;
 let lastUpdated = 0;
 let stats = null;
 let refreshGeneration = 0;
-let noticeTimer;
+const notices = new Map();
 let signInSession = null;
 let signInPoll;
 let signInGeneration = 0;
@@ -28,10 +28,13 @@ let traceCursor = "";
 let traceQuery = null;
 let tracePages = 0;
 let traceGeneration = 0;
+let traceFilterTimer = null;
 let traceLive = true;
 let traceProvider = "";
 let selectedTrace = null;
 let detailGeneration = 0;
+let detailReturnFocus = null;
+let traceLinkGeneration = 0;
 let historyGeneration = 0;
 let historyCursor = 0;
 let historyQuery = "";
@@ -39,10 +42,33 @@ let historyPaged = false;
 let historyTokens = false;
 let timelineEvents = null;
 let timelineLoadedAt = 0;
-let modelShow = "all";
+const MODEL_PREFERENCES_KEY = "poolpilot.models.preferences";
+
+function loadModelPreferences() {
+  const fallback = {show: "all", filter: ""};
+  try {
+    const storage = globalThis.localStorage;
+    const saved = storage ? JSON.parse(storage.getItem(MODEL_PREFERENCES_KEY) || "null") : null;
+    return {
+      show: ["all", "on", "off"].includes(saved?.show) ? saved.show : fallback.show,
+      filter: typeof saved?.filter === "string" ? saved.filter : fallback.filter,
+    };
+  } catch { return fallback; }
+}
+
+function saveModelPreferences() {
+  try { globalThis.localStorage?.setItem(MODEL_PREFERENCES_KEY, JSON.stringify({show: modelView.show, filter: modelView.filter})); }
+  catch {}
+}
+
+const modelView = {...loadModelPreferences(), scroll: new Map(), fallback: null};
 const activityCache = new Map();
 let resetArmed = null; // {id, until}: the reset button asks once more before it spends a credit
 let resetBusy = null;
+const pendingReserve = new Map(); // account id -> reserve, shown while the move is on its way to the hub
+const pendingModels = new Map(); // "provider/id" -> enabled, shown while the switch is on its way to the hub
+let modelQueue = Promise.resolve(); // model toggles run one at a time, each with the revision the last one returned
+let settling = 0;
 
 function h(tag, props, ...children) {
   const item = document.createElement(tag);
@@ -78,24 +104,62 @@ async function request(path, body, timeout = 15000) {
   const options = body === undefined ? {} : {
     method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
   };
-  const response = await fetch(path, {...options, signal: AbortSignal.timeout(timeout)});
-  const payload = await response.json();
+  let response, text;
+  try {
+    response = await fetch(path, {...options, cache: "no-store", signal: AbortSignal.timeout(timeout)});
+    text = await response.text();
+  } catch (error) {
+    if (error.name === "TimeoutError" || error.name === "AbortError") {
+      throw new Error(body === undefined ? "The hub took too long to respond. Try again."
+        : "The action timed out. It may still finish on the hub. Check its status before trying again.");
+    }
+    throw new Error("Can't reach the hub. Check your connection and Tailscale, then try again.");
+  }
+  let payload;
+  try { payload = JSON.parse(text); } catch { payload = null; }
   if (!response.ok) {
-    const error = new Error(payload.error ?? `Request failed (${response.status}).`);
+    const fallback = [401, 403].includes(response.status) ? "Open PoolPilot from an authorized Tailscale device."
+      : [502, 503, 504].includes(response.status) ? `The hub is temporarily unavailable (${response.status}). Try again shortly.`
+        : `Request failed (${response.status}). Try again.`;
+    const error = new Error(typeof payload?.error === "string" && payload.error.trim() ? payload.error : fallback);
     error.status = response.status;
     throw error;
+  }
+  if (!payload || typeof payload !== "object") {
+    throw new Error(text.trim() ? "The hub returned an unexpected response. Reload the page and try again."
+      : "The hub returned an empty response. Try again shortly.");
   }
   return payload;
 }
 
-function notice(message) {
+function notice(message, tone = "info") {
+  if (message instanceof Error) { tone = "error"; message = message.message; }
+  if (!message || notices.has(message)) return;
   const box = element("notice");
-  clearTimeout(noticeTimer);
-  box.textContent = message;
-  box.hidden = !message;
-  if (message) noticeTimer = setTimeout(() => { box.hidden = true; }, 4500);
+  let timer;
+  let hovered = false;
+  const dismiss = () => {
+    clearTimeout(timer);
+    notices.delete(message);
+    item.remove();
+  };
+  const item = h("div", {class: `toast ${tone}`, role: tone === "error" ? "alert" : "status", "aria-atomic": "true"},
+    h("span", {text: message}), h("button", {class: "toast-close", type: "button", "aria-label": "Dismiss notification", onclick: dismiss}, icon("x")));
+  const expire = () => {
+    clearTimeout(timer);
+    if (tone !== "error" && !hovered && !item.contains(document.activeElement)) timer = setTimeout(dismiss, tone === "success" ? 4500 : 10000);
+  };
+  item.addEventListener("pointerenter", () => { hovered = true; clearTimeout(timer); });
+  item.addEventListener("pointerleave", () => { hovered = false; expire(); });
+  item.addEventListener("focusin", () => clearTimeout(timer));
+  item.addEventListener("focusout", expire);
+  notices.set(message, item);
+  box.hidden = false;
+  box.append(item);
+  expire();
 }
 
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const clamp = (value) => Math.max(0, Math.min(100, value));
 const plural = (count, word, many = `${word}s`) => `${count} ${count === 1 ? word : many}`;
 const formatCount = (value) => Number(value || 0).toLocaleString();
@@ -103,11 +167,10 @@ const percent = (value) => (value > 0 && value < 1 ? "<1%" : `${Math.round(value
 
 function toDate(value) {
   if (value === null || value === undefined || value === "") return null;
-  if (typeof value === "number") return new Date(value * 1000);
   const text = String(value);
-  if (/^\d+(\.\d+)?$/.test(text)) return new Date(Number(text) * 1000);
   const iso = text.includes("T") ? text : text.replace(" ", "T");
-  const date = new Date(/Z$|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`);
+  const date = typeof value === "number" || /^-?\d+(\.\d+)?$/.test(text) ? new Date(Number(value) * 1000)
+    : new Date(/Z$|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`);
   return Number.isNaN(date.valueOf()) ? null : date;
 }
 
@@ -346,14 +409,14 @@ const appIcon = (app) => (app === "Codex desktop" ? "app" : app === "Earlier req
 // ---------------------------------------------------------------------------
 
 function issues() {
-  if (!snapshot) return [];
   const list = [];
   const signInAction = (account) => (SIGN_IN_PROVIDERS.includes(account.provider)
     ? {label: "Sign in again", id: `attention-${account.id}`, run: () => openSignIn(account)} : null);
   const inspectAction = (account) => ({label: "Inspect", id: `attention-inspect-${account.id}`, run: () => openInspector(account.id)});
   if (connectionLost) {
-    list.push({tone: "bad", critical: true, icon: "alert", title: "Can't reach the hub.", text: `Showing what it reported ${lastUpdated ? `at ${clockTime(new Date(lastUpdated))}` : "earlier"}. This page retries every 15 seconds.`});
+    list.push({tone: "bad", critical: true, icon: "alert", title: "Can't reach the hub.", text: `${lastUpdated ? `Showing what it reported at ${clockTime(new Date(lastUpdated))}.` : "Check your connection and Tailscale."} This page retries every 15 seconds.`});
   }
+  if (!snapshot) return list;
   if (!snapshot.proxy_ok) {
     list.push({tone: "bad", critical: true, icon: "alert", title: "The hub can't reach the proxy.", text: "Requests from your devices fail until it's back. Account details may be stale."});
   }
@@ -429,8 +492,10 @@ function renderHeader() {
   const health = element("health");
   // Non-critical issues stay quiet: a neutral pill with an amber dot. Red is kept for the "everything's broken" kind.
   health.className = `pill ${critical ? "bad" : ""}`.trim();
-  health.replaceChildren(h("span", {class: `sdot ${list.length ? (critical ? "bad" : "limit") : "ok pulse"}`}), list.length ? plural(list.length, "issue") : "All systems normal");
-  health.setAttribute("aria-label", list.length ? `${plural(list.length, "issue")}. Show them` : "All systems normal");
+  const checking = !snapshot && !connectionLost;
+  const label = list.length ? plural(list.length, "issue") : checking ? "Checking" : "All systems normal";
+  health.replaceChildren(h("span", {class: `sdot ${list.length ? (critical ? "bad" : "limit") : checking ? "" : "ok pulse"}`}), h("span", {class: "health-label", text: label}));
+  health.setAttribute("aria-label", `${label}. Show hub health`);
   renderIssuesPop(list);
   element("hub-dot").className = `sdot ${snapshot?.proxy_ok && !connectionLost ? "ok" : "bad"}`;
   element("hub-title").textContent = hubName();
@@ -441,10 +506,12 @@ function renderHeader() {
 
 function renderFreshness() {
   const box = element("freshness");
+  box.className = `fresh ${connectionLost ? "bad" : ""}`.trim();
   if (!lastUpdated) { box.textContent = connectionLost ? "Can't reach the hub" : "Connecting…"; return; }
   const age = (Date.now() - lastUpdated) / 1000;
   box.className = `fresh ${connectionLost ? "bad" : age > 60 ? "warn" : ""}`.trim();
   box.textContent = connectionLost ? `Connection lost · last update ${clockTime(new Date(lastUpdated))}`
+    : settling ? "Updating…"
     : age < 5 ? "Updated just now" : age < 60 ? `Updated ${Math.round(age)} s ago` : `Updated ${span(age)} ago`;
 }
 
@@ -492,15 +559,17 @@ function renderIssuesPop(list = issues()) {
   const pop = element("issues-pop");
   if (pop.hidden) return;
   const focused = pop.contains(document.activeElement) ? document.activeElement.id : null;
+  const scroll = pop.scrollTop;
   const rows = list.map((item) => h("li", {class: `ipop-item ${item.tone}`},
     h("span", {class: "ipop-ic"}, icon(item.icon, "i xs")),
     h("p", {class: "ipop-txt"}, h("b", {text: item.title}), ` ${item.text}`),
-    item.action ? h("button", {class: "btn sm", type: "button", id: item.action.id ? `issue-${item.action.id}` : null,
+    item.action ? h("button", {class: "btn sm", type: "button", id: `issue-${item.action.id || item.action.label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
       onclick: () => { closeIssues(); item.action.run(); }}, item.action.label) : null));
   pop.replaceChildren(
-    h("div", {class: "ipop-head"}, list.length ? plural(list.length, "issue") : "Nothing needs attention"),
-    list.length ? h("ul", {class: "ipop-list"}, ...rows) : h("p", {class: "ipop-empty", text: "Every pool is serving and the hub is reachable."}));
-  if (focused) document.getElementById(focused)?.focus({preventScroll: true});
+    h("div", {class: "ipop-head"}, list.length ? plural(list.length, "issue") : snapshot ? "Nothing needs attention" : "Checking hub health"),
+    list.length ? h("ul", {class: "ipop-list"}, ...rows) : h("p", {class: "ipop-empty", text: snapshot ? "Every pool is serving and the hub is reachable." : "Waiting for the hub's first status update."}));
+  pop.scrollTop = scroll;
+  if (focused) (document.getElementById(focused) ?? pop).focus({preventScroll: true});
 }
 
 function openIssues() {
@@ -530,14 +599,28 @@ function windowTitle(name) {
   return name === "Session" ? "Session · 5 h" : name === "Weekly" ? "Weekly" : `${name} weekly`;
 }
 
+function poolTime(date, prefix = "", recent = "") {
+  return h("span", {dataset: {poolTime: date.toISOString(), prefix, recent}, title: when(date),
+    text: `${prefix}${recent && Date.now() - date < 120000 ? recent : relative(date)}`});
+}
+
+function tickPoolTimes() {
+  if (element("pool").hidden) return;
+  for (const node of document.querySelectorAll("#pool [data-pool-time], #inspector [data-pool-time]")) {
+    const date = new Date(node.dataset.poolTime);
+    node.textContent = `${node.dataset.prefix}${node.dataset.recent && Date.now() - date < 120000 ? node.dataset.recent : relative(date)}`;
+  }
+}
+setInterval(tickPoolTimes, 5000);
+
 function windowCell(window, wide) {
   const next = window.next;
   let line = "No reset reported";
   if (next) {
     const {account, window: own} = next;
     line = own.left <= 0
-      ? [`${account.label} back `, relative(own.reset), " ", h("span", {class: "muted", text: `· ${when(own.reset)}`})]
-      : [`${account.label} +${Math.round(100 - own.left)}% `, relative(own.reset), " ", h("span", {class: "muted", text: `· ${when(own.reset)}`})];
+      ? [`${account.label} back `, poolTime(own.reset), " ", h("span", {class: "muted", text: `· ${when(own.reset)}`})]
+      : [`${account.label} +${Math.round(100 - own.left)}% `, poolTime(own.reset), " ", h("span", {class: "muted", text: `· ${when(own.reset)}`})];
   }
   return h("div", {class: `win ${wide ? "wide" : ""}`.trim()},
     h("div", {class: "k"}, h("span", {text: windowTitle(window.name)})),
@@ -670,7 +753,7 @@ function renderHub() {
   element("stat-requests").replaceChildren(totals ? formatCount(totals.requests) : "—");
   element("stat-errors").className = `v num ${rate > 2 ? "bad-text" : ""}`.trim();
   element("stat-errors").replaceChildren(totals ? formatCount(totals.errors) : "—", totals?.requests ? h("small", {text: `${rate.toFixed(1)}%`}) : null);
-  element("stat-last").replaceChildren(totals?.last ? relative(toDate(totals.last)) : "—");
+  element("stat-last").replaceChildren(totals?.last ? poolTime(toDate(totals.last)) : "—");
   element("hub-footer").replaceChildren(
     h("span", {}, h("span", {class: `chk ${snapshot.proxy_ok ? "" : "bad"}`.trim()}, icon(snapshot.proxy_ok ? "check" : "x", "i")), snapshot.proxy_ok ? "Proxy" : "Proxy down"),
     h("span", {}, h("span", {class: `chk ${snapshot.trace_storage_ok && !routingFailed ? "" : "warn"}`.trim()}, icon(snapshot.trace_storage_ok && !routingFailed ? "check" : "x", "i")),
@@ -697,9 +780,9 @@ function renderDevices() {
   }
   const cards = groups.slice(0, 6).map((group) => {
     const seen = group.device.key === "untracked" ? "" : group.device.self ? "this hub"
-      : Date.now() / 1000 - group.last_at < 120 ? "now" : relative(toDate(group.last_at));
+      : poolTime(toDate(group.last_at), "", "now");
     return h("div", {class: "dev", dataset: {device: group.device.key}},
-      h("div", {class: "dev-h"}, icon(deviceIcon(group.device), "i sm"), h("b", {text: group.device.name, title: group.device.key === "untracked" ? "Requests recorded before client tracking began" : group.device.key}), h("span", {class: "seen", text: seen})),
+      h("div", {class: "dev-h"}, icon(deviceIcon(group.device), "i sm"), h("b", {text: group.device.name, title: group.device.key === "untracked" ? "Requests recorded before client tracking began" : group.device.key}), h("span", {class: "seen"}, seen)),
       group.clients.map((client) => h("div", {class: "cli", dataset: {client: client.key}},
         h("span", {class: "ci"}, icon(appIcon(client.app), "i")), h("span", {class: "n", text: client.app}),
         h("span", {class: "sh", title: `${formatCount(client.requests)} requests`, text: total ? percent((client.requests / total) * 100) : ""}))));
@@ -710,10 +793,15 @@ function renderDevices() {
 
 function renderRoutingChrome() {
   const data = currentTraffic();
+  const loading = poolWindowLoads.has(routingWindow);
+  element("window-seg").setAttribute("aria-busy", String(loading));
   element("routing-meta").replaceChildren(...(data
     ? [`${routingWindow === "24h" ? "Last 24 hours" : "Last hour"} · `, h("span", {class: "mono", text: formatCount(data.total)}), ` ${data.total === 1 ? "request" : "requests"}`]
     : [routingFailed ? "Traffic unknown" : "Loading traffic…"]));
-  for (const button of element("window-seg").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.dataset.window === routingWindow));
+  for (const button of element("window-seg").querySelectorAll("button")) {
+    button.setAttribute("aria-pressed", String(button.dataset.window === routingWindow));
+    button.setAttribute("aria-busy", String(loading && button.dataset.window === routingWindow));
+  }
   const note = element("canvas-note");
   note.hidden = Boolean(data) || !routingFailed;
   note.textContent = `Traffic data unavailable${routingFailedSince ? ` since ${clockTime(routingFailedSince)}` : ""}. Routing still works; this view can't show it right now.`;
@@ -757,7 +845,13 @@ function drawWires() {
   const canvas = element("canvas");
   const wires = element("wires");
   const labels = element("wire-labels");
-  if (!snapshot || element("pool").hidden || getComputedStyle(wires).display === "none") return;
+  if (!snapshot || element("pool").hidden) return;
+  const highlight = selectedClients();
+  const rows = [...element("devices").querySelectorAll(".cli")];
+  for (const row of rows) row.classList.toggle("hl", highlight.has(row.dataset.client));
+  for (const card of element("devices").querySelectorAll(".dev")) card.classList.toggle("hl", Boolean(card.querySelector(".cli.hl")));
+  element("devices").classList.toggle("dim", Boolean(selectedAccount) && highlight.size > 0);
+  if (getComputedStyle(wires).display === "none") return;
   const box = canvas.getBoundingClientRect();
   const rel = (target) => {
     const rect = target.getBoundingClientRect();
@@ -769,7 +863,6 @@ function drawWires() {
   const paths = [];
   const ports = [];
   const tags = [];
-  const highlight = selectedClients();
   // A negative delay keeps the dash phase continuous across the 15-second re-render.
   const phase = `${-(Date.now() % 2800)}ms`;
   const wire = (className, points, width, lit) => paths.push(svg("path", {class: `w ${className}${lit ? " hl" : ""}`, d: pathData(points), "stroke-width": width.toFixed(2)}));
@@ -858,7 +951,6 @@ function drawWires() {
     });
   }
 
-  const rows = [...element("devices").querySelectorAll(".cli")];
   const total = currentTraffic()?.total || 0;
   const split = clientProviderRequests();
   const fanned = new Map();
@@ -891,9 +983,6 @@ function drawWires() {
     flow(points, width, false, lit);
     ports.push(svg("circle", {class: "port", cx: hub.r, cy: y1, r: 2.6}), svg("circle", {class: "port", cx: card.l, cy: target.cy, r: 3.5}));
   }
-  for (const row of rows) row.classList.toggle("hl", highlight.has(row.dataset.client));
-  for (const card of element("devices").querySelectorAll(".dev")) card.classList.toggle("hl", Boolean(card.querySelector(".cli.hl")));
-  element("devices").classList.toggle("dim", Boolean(selectedAccount) && highlight.size > 0);
   wires.replaceChildren(...paths, ...ports);
   wires.classList.toggle("dim", Boolean(selectedAccount));
   labels.replaceChildren(...tags);
@@ -908,7 +997,7 @@ function quotaBlock(window) {
   return h("div", {class: "qw"},
     h("div", {class: "qw-top"}, h("b", {text: windowTitle(window.name)}), h("span", {class: "val num"}, percent(window.left), h("small", {text: " left"}))),
     h("div", {class: "bar"}, h("i", {class: low ? "low" : "", vars: {"--w": `${window.left}%`}})),
-    h("div", {class: "qw-r"}, h("span", {text: window.reset ? `Resets ${relative(window.reset)}` : "No reset reported"}), h("span", {class: "mono", text: window.reset ? when(window.reset) : ""})));
+    h("div", {class: "qw-r"}, window.reset ? poolTime(window.reset, "Resets ") : h("span", {text: "No reset reported"}), h("span", {class: "mono", text: window.reset ? when(window.reset) : ""})));
 }
 
 function callout(tone, iconName, title, text) {
@@ -920,14 +1009,15 @@ function openInspector(id) {
   if (!account) return;
   const opening = selectedAccount !== id;
   selectedAccount = id;
+  if (opening) resetArmed = null;
   if (element("pool").hidden) location.hash = "pool";
   for (const button of document.querySelectorAll(".acct")) button.setAttribute("aria-pressed", String(button.dataset.account === id));
   renderInspector();
   element("inspector").classList.add("open");
   document.body.classList.add("inspecting");
   if (opening) {
+    element("inspector").querySelector(".insp-b").scrollTop = 0;
     element("inspector").focus({preventScroll: true});
-    loadActivity(id);
   }
   scheduleWires();
   setTimeout(scheduleWires, 320);
@@ -937,6 +1027,7 @@ function closeInspector() {
   if (!selectedAccount) return;
   const previous = selectedAccount;
   selectedAccount = null;
+  resetArmed = null;
   element("inspector").classList.remove("open");
   document.body.classList.remove("inspecting");
   for (const button of document.querySelectorAll(".acct")) button.setAttribute("aria-pressed", "false");
@@ -951,6 +1042,9 @@ function renderInspector() {
     if (selectedAccount) closeInspector();
     return;
   }
+  const inspector = element("inspector");
+  const focused = inspector.contains(document.activeElement) ? document.activeElement.id : null;
+  const scroll = inspector.querySelector(".insp-b")?.scrollTop ?? 0;
   const state = accountState(account);
   const name = providerInfo(account.provider).name;
   const summary = pool(account.provider);
@@ -991,16 +1085,16 @@ function renderInspector() {
   const edges = (currentTraffic()?.edges ?? []).filter((edge) => edge.account === account.id).sort((a, b) => b.requests - a.requests);
   const clients = new Map((currentTraffic()?.clients ?? []).map((client) => [client.key, client]));
   const movable = !["signin", "down"].includes(state);
-  const reserveButton = movable ? h("button", {class: "btn", type: "button", id: `inspector-${account.id}-reserve`, "aria-pressed": String(account.reserve)},
+  const reserveButton = movable ? h("button", {class: "btn", type: "button", id: `inspector-${account.id}-reserve`, "aria-pressed": String(account.reserve),
+    "aria-busy": pendingReserve.has(account.id) ? "true" : null, disabled: pendingReserve.has(account.id), onclick: () => toggleReserve(account.id)},
     icon("archive", "i sm"), account.reserve ? "Move to regular" : "Move to reserve") : null;
-  reserveButton?.addEventListener("click", () => toggleReserve(account, reserveButton));
   const openHistory = () => { historyQuery = account.id; historyPaged = false; };
   const resetButton = bankedResets(account) && !["signin", "off"].includes(state) ? resetControl(account, state) : null;
 
   element("inspector").replaceChildren(
     h("div", {class: "insp-h"},
       h("div", {class: "insp-top"}, glyph(account.provider, "tiny"), `${name} account`,
-        h("button", {class: "btn ghost sm icon", type: "button", "aria-label": "Close inspector", onclick: closeInspector}, icon("x", "i sm"))),
+        h("button", {class: "btn ghost sm icon", type: "button", id: "close-inspector", "aria-label": "Close inspector", onclick: closeInspector}, icon("x", "i sm"))),
       h("div", {class: "insp-title"}, h("span", {class: `sdot ${state}`}), h("h2", {text: account.label}),
         h("span", {class: `chip ${state}`, text: STATE_LABEL[state]}),
         account.ultrafast ? h("span", {class: "uf wide", title: ULTRAFAST_SOURCE[account.ultrafast_source] || "Ultrafast account"}, icon("bolt", ""), "Ultrafast") : null),
@@ -1015,16 +1109,16 @@ function renderInspector() {
       h("div", {class: "isec"}, h("h3", {text: "Account"}),
         h("dl", {class: "kv"},
           h("dt", {text: "Traffic"}), h("dd", {}, !currentTraffic() ? h("span", {class: "muted", text: "Unknown"}) : usage ? `${percent(share)} of ${name} requests` : "No requests"),
-          canSignIn ? [h("dt", {text: "Last sign-in"}), h("dd", {}, lastSignIn ? `${when(lastSignIn)} · ${relative(lastSignIn)}` : h("span", {class: "muted", text: "Not recorded yet"}))] : null,
+          canSignIn ? [h("dt", {text: "Last sign-in"}), h("dd", {}, lastSignIn ? [when(lastSignIn), " · ", poolTime(lastSignIn)] : h("span", {class: "muted", text: "Not recorded yet"}))] : null,
           h("dt", {text: "Access token"}), h("dd", {}, state === "signin" ? h("span", {class: "bad-text", text: "Rejected by the provider"})
-            : expiry ? h("span", {class: expiry < new Date() ? "bad-text" : "", text: `${expiry < new Date() ? "Expired" : "Expires"} ${when(expiry)} · ${relative(expiry)}`}) : h("span", {class: "muted", text: "Unknown"})),
+            : expiry ? h("span", {class: expiry < new Date() ? "bad-text" : ""}, `${expiry < new Date() ? "Expired" : "Expires"} ${when(expiry)} · `, poolTime(expiry)) : h("span", {class: "muted", text: "Unknown"})),
           canSignIn ? [h("dt", {text: "Sign-ins · 30 days"}), h("dd", {class: "num", text: String(account.auth?.reauth_count_30d ?? 0)})] : null,
           account.provider === "codex" ? [h("dt", {text: "Banked resets"}), h("dd", {}, resetLine(account))] : null,
           h("dt", {text: "Models"}), h("dd", {}, `${offered.length} offered`, catalog.length ? h("span", {class: "muted", text: `· ${onCount} on in the catalog`}) : null)),
         offered.length ? h("div", {class: "modelchips"}, offered.slice(0, 24).map((model) => h("span", {class: enabled.get(model) === false ? "off" : "", text: model})),
           offered.length > 24 ? h("span", {text: `+${offered.length - 24}`}) : null) : null),
       h("div", {class: "isec"}, h("h3", {text: routingWindow === "24h" ? "Last 24 hours" : "Last hour"}),
-        !currentTraffic() ? h("p", {class: "note-p", text: "Traffic data is unavailable right now."})
+        !currentTraffic() ? h("p", {class: "note-p", text: poolWindowLoads.has(routingWindow) ? "Loading traffic…" : "Traffic data is unavailable right now."})
           : usage ? [
             h("div", {class: "stats three"},
               h("div", {class: "stat"}, h("div", {class: "k", text: "Requests"}), h("div", {class: "v num", text: formatCount(usage.requests)})),
@@ -1037,34 +1131,53 @@ function renderInspector() {
                 h("span", {class: "muted dname", text: `${client.device.name} · ${formatCount(edge.requests)}`}));
             })) : null,
           ] : h("p", {class: "note-p", text: state === "reserve" ? "No requests. Reserve accounts wait until regular accounts run out." : `No requests in the ${windowWords()}.`})),
-      canSignIn ? h("div", {class: "isec"}, h("h3", {}, h("span", {text: "Recent sign-in activity"}), h("a", {href: "#signins", class: "muted", onclick: openHistory}, "View all")),
+      canSignIn ? h("div", {class: "isec"}, h("h3", {}, h("span", {text: "Recent sign-in activity"}), h("a", {href: "#signins", id: "inspector-view-activity", class: "muted", onclick: openHistory}, "View all")),
         h("div", {id: "inspector-activity"}, activityList(account.id))) : null),
     h("div", {class: "insp-f"},
       resetButton,
       canSignIn ? h("button", {class: `btn ${state === "signin" ? "primary" : ""}`.trim(), type: "button", id: `inspector-${account.id}-signin`, onclick: () => openSignIn(account)}, icon("key", "i sm"), "Sign in again") : null,
       reserveButton,
-      canSignIn ? h("a", {class: "btn fit", href: "#signins", onclick: openHistory}, icon("history", "i sm"), "History") : null,
+      canSignIn ? h("a", {class: "btn fit", id: "inspector-history", href: "#signins", onclick: openHistory}, icon("history", "i sm"), "History") : null,
       !canSignIn && !movable ? h("p", {class: "note-p", text: "Fix this account on the hub; it has no actions here."}) : null));
+  inspector.querySelector(".insp-b").scrollTop = scroll;
+  if (focused) {
+    const target = element(focused);
+    (target && !target.disabled ? target : inspector).focus({preventScroll: true});
+  }
+  if (canSignIn) loadActivity(account.id);
 }
 
 function activityList(id) {
   const cached = activityCache.get(id);
-  if (!cached) return h("p", {class: "note-p", text: "Loading…"});
+  if (!cached) return h("p", {class: "note-p", role: "status", text: "Loading sign-in activity…"});
+  if (cached.error) return h("div", {},
+    h("p", {class: "note-p", role: "status", text: "Could not load sign-in activity."}),
+    h("button", {class: "btn sm", id: "inspector-retry-activity", type: "button", onclick: () => loadActivity(id, true)}, "Try again"));
   const events = cached.events.filter((event) => !isTokenUpdate(event));
   if (!events.length) return h("p", {class: "note-p", text: "No sign-in activity recorded for this account."});
   return h("div", {class: "mini-ev"}, events.slice(0, 5).map((event) => h("div", {},
     h("i", {class: `evd ${eventTone(event)}`}), h("span", {text: historyEvent(event)}), h("span", {class: "muted", text: when(toDate(event.occurred_at))}))));
 }
 
-async function loadActivity(id) {
+const poolActivityLoads = new Set();
+async function loadActivity(id, retry = false) {
   const cached = activityCache.get(id);
-  if (cached && Date.now() - cached.at < 60000) return;
+  if (poolActivityLoads.has(id) || (cached && !retry && Date.now() - cached.at < 60000)) return;
+  poolActivityLoads.add(id);
+  if (!cached || cached.error) {
+    activityCache.delete(id);
+    if (selectedAccount === id) {
+      const retryFocused = document.activeElement?.id === "inspector-retry-activity";
+      element("inspector-activity")?.replaceChildren(activityList(id));
+      if (retryFocused) element("inspector-view-activity")?.focus({preventScroll: true});
+    }
+  }
   try {
     const events = await request(`/api/auth/history?${new URLSearchParams({account: id, before: 0})}`);
     activityCache.set(id, {at: Date.now(), events});
   } catch {
-    activityCache.set(id, {at: Date.now(), events: []});
-  }
+    activityCache.set(id, {at: Date.now(), error: true});
+  } finally { poolActivityLoads.delete(id); }
   if (selectedAccount === id) element("inspector-activity")?.replaceChildren(activityList(id));
 }
 
@@ -1093,8 +1206,8 @@ function resetControl(account, state) {
   const button = h("button", {
     class: `btn reset${armed || state === "limit" ? " primary" : ""}`, type: "button", id: `inspector-${account.id}-reset`,
     title: `Puts ${account.label}'s usage limits back to full now. Uses 1 of ${plural(resets.available, "banked reset")}; it never buys one.`,
-    disabled: busy, onclick: () => useReset(account),
-  }, icon("reset", "i sm"), busy ? "Resetting…" : armed ? `Confirm: use 1 of ${resets.available}` : `Use reset (${resets.available})`);
+    disabled: Boolean(resetBusy), "aria-busy": busy ? "true" : null, onclick: () => useReset(account),
+  }, icon("reset", "i sm"), busy ? "Resetting…" : resetBusy ? "Reset in progress…" : armed ? `Confirm: use 1 of ${resets.available}` : `Use reset (${resets.available})`);
   return button;
 }
 
@@ -1111,20 +1224,33 @@ async function useReset(account) {
   renderInspector();
   try {
     const result = await request(`/api/accounts/${account.id}/reset`, {}, 90000);
-    notice(`${result.message} ${result.available ? `${plural(result.available, "banked reset")} left.` : "No banked resets left."}`);
-    setTimeout(refresh, 1500);
-  } catch (error) { notice(error.message); }
+    notice(`${result.message} ${result.available ? `${plural(result.available, "banked reset")} left.` : "No banked resets left."}`, "success");
+    await settle(result.settle);
+  } catch (error) { notice(error); }
   finally { resetBusy = null; renderInspector(); }
 }
 
-async function toggleReserve(account, button) {
-  button.disabled = true;
+// Moves the account on screen at once, then asks the hub; a failure puts it back.
+async function toggleReserve(id) {
+  const account = findAccount(id);
+  if (!account || pendingReserve.has(id)) return;
+  const reserve = !account.reserve;
+  pendingReserve.set(id, reserve);
+  account.reserve = reserve;
+  renderPage();
+  let result = null;
   try {
-    await request(`/api/accounts/${account.id}/reserve`, {reserve: !account.reserve});
-    notice(`${account.label} moved to ${account.reserve ? "the regular pool" : "reserve"}.`);
-    setTimeout(refresh, 1200);
-  } catch (error) { notice(error.message); }
-  finally { button.disabled = false; }
+    result = await request(`/api/accounts/${id}/reserve`, {reserve});
+    notice(`${account.label} moved to ${reserve ? "reserve" : "the regular pool"}.`, "success");
+  } catch (error) {
+    notice(error);
+  }
+  pendingReserve.delete(id);
+  const current = findAccount(id);
+  if (current && !result) current.reserve = !reserve;
+  ++refreshGeneration; // a status read that left before the move would show it undone
+  renderPage();
+  if (result) settle(result.settle); else refresh(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1175,7 +1301,7 @@ function modelSpeeds(provider, id, model) {
 // How the hub decided this account has Ultrafast.
 const ULTRAFAST_SOURCE = {catalog: "Ultrafast detected from the account's own catalog", plan: "Ultrafast included in the plan", operator: "Ultrafast set by the operator"};
 
-const fallbackOn = () => snapshot?.speed_policy?.ultrafast_fallback !== false;
+const fallbackOn = () => modelView.fallback?.enabled ?? snapshot?.speed_policy?.ultrafast_fallback !== false;
 
 function ultrafastNote(provider, models, names) {
   const seats = accounts(provider).filter((account) => names.includes(account.label));
@@ -1191,32 +1317,42 @@ function ultrafastNote(provider, models, names) {
 function fallbackControl(names) {
   const policy = snapshot.speed_policy ?? {};
   const on = fallbackOn();
-  const control = h("span", {class: "fallback-ctl"},
+  const busy = Boolean(modelView.fallback);
+  const control = h("span", {class: "fallback-ctl", "aria-busy": busy ? "true" : null},
     h("span", {class: "lead", text: `If ${names.join(", ")} can't take it`}));
-  const seg = h("span", {class: "seg sm", role: "group", "aria-label": `When ${names.join(", ")} can't take an Ultrafast request`});
+  const seg = h("span", {class: "seg sm", role: "group", "aria-busy": busy ? "true" : null,
+    "aria-label": `When ${names.join(", ")} can't take an Ultrafast request`});
   for (const [value, label, hint] of [[true, "Run as Fast", "Serve it as Fast on another account and report the fallback"],
     [false, "Reject", "Fail the request so the client sees an error"]]) {
     const button = h("button", {type: "button", "aria-pressed": String(on === value), title: hint, text: label});
-    if (!policy.editable) {
+    if (!policy.editable || busy) {
       button.disabled = true;
-      button.title = "Set tier_policy_path in the hub config to change this.";
+      button.title = busy ? "Updating the Ultrafast fallback policy…" : "Set tier_policy_path in the hub config to change this.";
     }
-    button.addEventListener("click", () => setFallback(value, seg));
+    button.addEventListener("click", () => setFallback(value));
     seg.append(button);
   }
   control.append(seg);
   return control;
 }
 
-async function setFallback(enabled, seg) {
-  if (fallbackOn() === enabled) return;
-  for (const button of seg.querySelectorAll("button")) button.disabled = true;
+async function setFallback(enabled) {
+  if (modelView.fallback || fallbackOn() === enabled) return;
+  const previous = {...(snapshot.speed_policy ?? {})};
+  modelView.fallback = {enabled, previous};
+  snapshot.speed_policy = {...previous, ultrafast_fallback: enabled};
+  renderModels();
   try {
     snapshot.speed_policy = await request("/api/speed-policy", {ultrafast_fallback: enabled});
     notice(enabled ? "Ultrafast requests will run as Fast when they can't be served. Each fallback is reported."
       : "Ultrafast requests will be rejected when they can't be served.");
-  } catch (error) { notice(error.message); }
-  renderModels();
+  } catch (error) {
+    snapshot.speed_policy = previous;
+    notice(`${error.message} Try again when the policy is available.`, "error");
+  } finally {
+    modelView.fallback = null;
+    renderModels();
+  }
 }
 
 // Card footer explaining the speeds a provider's models offer; null when every model is Standard only.
@@ -1236,6 +1372,12 @@ function speedLegend(provider, models) {
 
 function renderModels() {
   if (!snapshot) return;
+  const focusedId = document.activeElement && element("models").contains(document.activeElement)
+    ? document.activeElement.id : "";
+  for (const wrap of element("matrices").querySelectorAll(".mx-wrap")) {
+    const provider = wrap.closest(".mx-card")?.dataset.provider;
+    if (provider) modelView.scroll.set(provider, {left: wrap.scrollLeft, top: wrap.scrollTop});
+  }
   const catalogs = snapshot.models ?? {};
   const providerList = Object.keys(catalogs).sort((a, b) => providerRank(a) - providerRank(b));
   const all = providerList.flatMap((provider) => catalogs[provider].filter((model) => model.slug ?? model.id));
@@ -1244,8 +1386,9 @@ function renderModels() {
   const catalogTime = toDate(snapshot.last_catalog_refresh);
   element("catalog-time").textContent = catalogTime ? `catalog refreshed ${when(catalogTime)}` : "";
   element("model-show").replaceChildren(...[["all", `All ${all.length}`], ["on", `On ${on}`], ["off", `Off ${all.length - on}`]].map(([value, label]) =>
-    h("button", {type: "button", "aria-pressed": String(modelShow === value), onclick: () => { modelShow = value; renderModels(); }}, label)));
-  const term = element("model-filter").value.toLowerCase().trim();
+    h("button", {type: "button", id: `model-show-${value}`, "aria-pressed": String(modelView.show === value),
+      onclick: () => { modelView.show = value; saveModelPreferences(); renderModels(); }}, label)));
+  const term = modelView.filter.toLowerCase().trim();
   const cards = [];
   for (const provider of providerList) {
     const columns = sortAccounts(accounts(provider));
@@ -1254,14 +1397,14 @@ function renderModels() {
     for (const model of models) {
       const id = model.slug ?? model.id;
       const offering = columns.filter((account) => (account.models ?? []).includes(id));
-      if (modelShow === "on" && !model.enabled) continue;
-      if (modelShow === "off" && model.enabled) continue;
+      if (modelView.show === "on" && !model.enabled) continue;
+      if (modelView.show === "off" && model.enabled) continue;
       if (term && ![id, model.display_name, provider, ...offering.map((account) => account.label)].join(" ").toLowerCase().includes(term)) continue;
       const ready = offering.filter((account) => accountState(account) === "ready").length;
       const entitled = ultrafastAccounts(provider, id);
       const reserve = offering.filter((account) => accountState(account) === "reserve").length;
       const toggle = h("button", {class: "switch", type: "button", role: "switch", id: `model-${provider}-${id}`, "aria-checked": String(Boolean(model.enabled)),
-        "aria-label": `${model.display_name || id} on every device`});
+        "aria-busy": pendingModels.has(`${provider}/${id}`) ? "true" : null, "aria-label": `${model.display_name || id} on every device`});
       toggle.addEventListener("click", () => toggleModel(provider, id, model, toggle));
       const cells = columns.map((account) => {
         const state = accountState(account);
@@ -1293,30 +1436,70 @@ function renderModels() {
           h("span", {class: "as"}, h("span", {class: `sdot ${state}`}), STATE_LABEL[state]));
       }),
       h("th", {class: "w-avail", text: "Availability"})));
-    cards.push(h("div", {class: "card mx-card"},
+    cards.push(h("div", {class: "card mx-card", dataset: {provider}},
       h("div", {class: "cardh"}, glyph(provider, "tiny"), h("h2", {text: providerInfo(provider).name}),
         h("span", {class: "muted small", text: `${plural(models.length, "model")} · ${models.filter((model) => model.enabled).length} on · ${plural(columns.length, "account")}`})),
       h("div", {class: "mx-wrap"}, h("table", {class: "mx"}, head, h("tbody", {}, rows))),
       speedLegend(provider, models)));
   }
-  if (!cards.length) cards.push(h("div", {class: "card empty-card", text: term ? "No models match this filter." : "The catalog is empty. Refresh it to load models."}));
+  if (!cards.length) {
+    const empty = !all.length ? "The catalog is empty. Refresh it to load models."
+      : term ? "No models match this filter."
+      : modelView.show === "on" ? "No models are on."
+        : modelView.show === "off" ? "No models are off."
+          : "No models match the current view.";
+    cards.push(h("div", {class: "card empty-card", text: empty}));
+  }
   element("matrices").replaceChildren(...cards);
+  for (const wrap of element("matrices").querySelectorAll(".mx-wrap")) {
+    const provider = wrap.closest(".mx-card")?.dataset.provider;
+    const position = provider && modelView.scroll.get(provider);
+    if (position) { wrap.scrollLeft = position.left; wrap.scrollTop = position.top; }
+  }
+  if (focusedId) element(focusedId)?.focus({preventScroll: true});
 }
 
-async function toggleModel(provider, id, model, toggle) {
-  if (toggle.getAttribute("aria-busy") === "true") return;
+function catalogModel(provider, id) {
+  return (snapshot?.models?.[provider] ?? []).find((model) => (model.slug ?? model.id) === id) ?? null;
+}
+
+// Flips the switch at once. Toggles queue so each one sends the revision the previous one returned,
+// letting several models be switched in a row without a conflict or a wait for the whole status.
+function toggleModel(provider, id, model, toggle) {
+  const key = `${provider}/${id}`;
+  if (toggle.getAttribute("aria-busy") === "true" || pendingModels.has(key)) return;
   const enabled = toggle.getAttribute("aria-checked") !== "true";
-  toggle.setAttribute("aria-checked", String(enabled));
-  toggle.setAttribute("aria-busy", "true");
-  toggle.closest("tr").classList.toggle("off", !enabled);
-  try {
-    await request("/api/models", {provider, id, enabled, revision: snapshot.model_revision});
-    notice(`${model.display_name || id} ${enabled ? "is on" : "is off"} for every device.`);
-  } catch (error) {
-    notice(error.message);
-  } finally {
-    await refresh();
-  }
+  const entry = catalogModel(provider, id);
+  if (entry) entry.enabled = enabled;
+  pendingModels.set(key, enabled);
+  renderModels();
+  modelQueue = modelQueue.then(async () => {
+    let result = null;
+    let failure = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        result = await request("/api/models", {provider, id, enabled, revision: snapshot.model_revision});
+        if (result.revision) snapshot.model_revision = result.revision;
+        break;
+      } catch (error) {
+        failure = error;
+        if (error.status !== 409 || attempt > 0) break;
+        await refresh(true);
+      }
+    }
+    pendingModels.delete(key);
+    if (result) {
+      notice(`${model.display_name || id} ${enabled ? "is on" : "is off"} for every device.`, "success");
+    } else {
+      await refresh(true);
+      notice(failure?.status === 409
+        ? `${model.display_name || id} changed on another device. The current setting is shown; try again if needed.`
+        : `${failure?.message || "The model setting could not be saved."} Refresh and try again.`);
+    }
+    ++refreshGeneration; // drop a status read that left before this change
+    if (page === "models") renderModels();
+  });
+  modelQueue.then(() => refresh(true));
 }
 
 // ---------------------------------------------------------------------------
@@ -1325,6 +1508,7 @@ async function toggleModel(provider, id, model, toggle) {
 
 const authAccounts = () => sortAccounts(accounts().filter((account) => SIGN_IN_PROVIDERS.includes(account.provider)))
   .sort((a, b) => providerRank(a.provider) - providerRank(b.provider));
+const historyView = {pending: null, rowsKey: "", loadedQuery: "", chipsKey: "", tilesKey: "", timelineKey: "", timelineRequest: null, ids: new Set()};
 const ATTEMPT_EVENTS = ["started", "completed", "cancelled", "expired", "failed", "interrupted"];
 
 function renderSignins() {
@@ -1336,15 +1520,19 @@ function renderSignins() {
   element("signins-subtitle").textContent = `Sign-ins and token renewals across every account${started ? `, tracked since ${dayLabel(started)}` : ""}. Access tokens usually renew on their own; “Needs sign-in” means the provider wants you to sign in again.`;
   const attempt = (timelineEvents ?? []).find((event) => ATTEMPT_EVENTS.includes(event.event));
   const attemptWords = {started: "started", completed: attempt?.action === "add" ? "added" : "signed in", cancelled: "cancelled", expired: "window expired", failed: "failed", interrupted: "interrupted"};
-  element("signin-tiles").replaceChildren(
-    h("div", {class: `card tile ${needing.length ? "bad" : ""}`.trim()}, h("div", {class: "k", text: "Needs sign-in now"}),
-      h("div", {class: "v num"}, String(needing.length), h("small", {text: needing.length ? needing.map((account) => account.label).join(", ") : "every account is signed in"}),
-        needing.length ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(needing[0])}, needing.length > 1 ? `Sign in to ${needing[0].label}` : "Sign in again") : null)),
-    h("div", {class: "card tile"}, h("div", {class: "k", text: "Last attempt"}),
-      h("div", {class: "v"}, attempt ? h("span", {class: "tile-text", text: `${attempt.label} · ${attemptWords[attempt.event]}`}) : "—",
-        h("small", {text: attempt ? when(toDate(attempt.occurred_at)) : timelineEvents ? "no attempts yet" : ""}))),
-    h("div", {class: "card tile"}, h("div", {class: "k", text: "Signed in again · 30 days"}),
-      h("div", {class: "v num"}, String(completed), h("small", {text: completed ? "" : "none so far"}))));
+  const tilesKey = JSON.stringify([needing.map((account) => [account.id, account.label]), completed, attempt, Boolean(timelineEvents), new Date().toDateString()]);
+  if (tilesKey !== historyView.tilesKey) {
+    historyView.tilesKey = tilesKey;
+    element("signin-tiles").replaceChildren(
+      h("div", {class: `card tile ${needing.length ? "bad" : ""}`.trim()}, h("div", {class: "k", text: "Needs sign-in now"}),
+        h("div", {class: "v num"}, String(needing.length), h("small", {text: needing.length ? needing.map((account) => account.label).join(", ") : "every account is signed in"}),
+          needing.length ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(needing[0])}, needing.length > 1 ? `Sign in to ${needing[0].label}` : "Sign in again") : null)),
+      h("div", {class: "card tile"}, h("div", {class: "k", text: "Last attempt"}),
+        h("div", {class: "v"}, attempt ? h("span", {class: "tile-text", text: `${attempt.label} · ${attemptWords[attempt.event]}`}) : "—",
+          h("small", {text: attempt ? when(toDate(attempt.occurred_at)) : timelineEvents ? "no attempts yet" : ""}))),
+      h("div", {class: "card tile"}, h("div", {class: "k", text: "Signed in again · 30 days"}),
+        h("div", {class: "v num"}, String(completed), h("small", {text: completed ? "" : "none so far"}))));
+  }
   renderHistoryChips();
   renderTimeline();
 }
@@ -1374,27 +1562,40 @@ function isTokenUpdate(event) {
   return event.action === "observation" && !["sign_in_required", "sign_in_restored"].includes(event.event);
 }
 
-async function loadTimeline(force) {
-  if (!force && timelineEvents && Date.now() - timelineLoadedAt < 60000) return;
-  const since = Date.now() / 1000 - 7 * 86400;
-  const events = [];
-  let before = 0;
-  try {
-    for (let index = 0; index < 6; index += 1) {
-      const batch = await request(`/api/auth/history?${new URLSearchParams({account: "", before})}`);
-      events.push(...batch);
-      if (batch.length < 50 || batch.at(-1).occurred_at < since) break;
-      before = batch.at(-1).id;
+function loadTimeline(force) {
+  if (historyView.timelineRequest) return historyView.timelineRequest;
+  if (!force && timelineEvents && Date.now() - timelineLoadedAt < 60000) return Promise.resolve();
+  historyView.timelineRequest = (async () => {
+    const since = Date.now() / 1000 - 7 * 86400;
+    const events = [];
+    let before = 0;
+    element("timeline").setAttribute("aria-busy", "true");
+    try {
+      for (let index = 0; index < 6; index += 1) {
+        const batch = await request(`/api/auth/history?${new URLSearchParams({account: "", before})}`);
+        events.push(...batch);
+        if (batch.length < 50 || batch.at(-1).occurred_at < since) break;
+        before = batch.at(-1).id;
+      }
+      timelineEvents = events;
+      timelineLoadedAt = Date.now();
+    } catch (error) { notice(`Could not refresh the sign-in timeline. ${error.message}`, "error"); }
+    finally {
+      historyView.timelineRequest = null;
+      element("timeline").removeAttribute("aria-busy");
     }
-    timelineEvents = events;
-    timelineLoadedAt = Date.now();
-  } catch (error) { notice(error.message); }
-  if (page === "signins") renderSignins();
+    if (page === "signins") renderSignins();
+  })();
+  return historyView.timelineRequest;
 }
 
 function renderTimeline() {
   const box = element("timeline");
   if (!snapshot) return;
+  const key = JSON.stringify([Math.floor(Date.now() / 60000), box.clientWidth, snapshot.auth_tracking_started_at,
+    authAccounts().map((account) => [account.id, account.label, accountState(account), signInSince(account)?.getTime()]), timelineEvents]);
+  if (key === historyView.timelineKey) return;
+  historyView.timelineKey = key;
   const end = Date.now() / 1000;
   const tracking = Number(snapshot.auth_tracking_started_at) || 0;
   const start = Math.max(end - 7 * 86400, Math.min(tracking, end - 3600));
@@ -1423,8 +1624,13 @@ function renderTimeline() {
     h("span", {class: "now", vars: {"--x": "100%"}, text: "now"})));
   const grid = h("div", {class: "gridlines"}, ticks.map(([date]) => h("i", {vars: {"--x": position(date.getTime() / 1000)}})), h("i", {class: "now"}));
   const events = (timelineEvents ?? []).filter((event) => event.occurred_at >= start);
+  const byAccount = new Map();
+  for (const event of events) {
+    if (!byAccount.has(event.account_id)) byAccount.set(event.account_id, []);
+    byAccount.get(event.account_id).push(event);
+  }
   const lanes = authAccounts().map((account) => {
-    const own = events.filter((event) => event.account_id === account.id).sort((a, b) => a.occurred_at - b.occurred_at);
+    const own = (byAccount.get(account.id) ?? []).sort((a, b) => a.occurred_at - b.occurred_at);
     const marks = [];
     let open = null;
     for (const event of own) {
@@ -1452,58 +1658,107 @@ function renderTimeline() {
 
 function renderHistoryChips() {
   const list = authAccounts();
-  if (historyQuery && !list.some((account) => account.id === historyQuery)) historyQuery = "";
+  if (historyQuery && !list.some((account) => account.id === historyQuery)) {
+    historyQuery = "";
+    loadHistory(false);
+  }
+  const key = JSON.stringify(list.map((account) => [account.id, account.label]));
+  const box = element("history-chips");
+  if (key === historyView.chipsKey) {
+    for (const button of box.querySelectorAll("button[data-account]")) button.setAttribute("aria-pressed", String(historyQuery === button.dataset.account));
+    const toggle = box.querySelector(".toggle");
+    toggle.setAttribute("aria-pressed", String(historyTokens));
+    toggle.querySelector("use").setAttribute("href", `#i-${historyTokens ? "check" : "plus"}`);
+    return;
+  }
+  historyView.chipsKey = key;
   element("history-chips").replaceChildren(
     ...[["", "All accounts"], ...list.map((account) => [account.id, account.label])].map(([id, label]) =>
-      h("button", {class: "fchip", type: "button", "aria-pressed": String(historyQuery === id), onclick: () => { historyQuery = id; renderHistoryChips(); loadHistory(false); }}, label)),
+      h("button", {class: "fchip", type: "button", dataset: {account: id}, "aria-pressed": String(historyQuery === id), onclick: () => { if (historyQuery === id) return; historyQuery = id; renderHistoryChips(); loadHistory(false); }}, label)),
     h("button", {class: "fchip toggle", type: "button", "aria-pressed": String(historyTokens), onclick: () => { historyTokens = !historyTokens; renderHistoryChips(); loadHistory(false); }},
       icon(historyTokens ? "check" : "plus", "i xs"), "Token updates"));
 }
 
-async function loadHistory(append) {
-  historyPaged = Boolean(append);
+function loadHistory(append) {
+  const query = JSON.stringify([historyQuery, historyTokens]);
+  if (query !== historyView.loadedQuery) append = false;
+  if (historyView.pending?.query === query) return historyView.pending.promise;
   const generation = ++historyGeneration;
-  if (!append) historyCursor = 0;
+  const before = append ? historyCursor : 0;
   const button = element("history-more");
+  const target = element("history-rows");
+  const pending = {query};
+  historyView.pending = pending;
   button.disabled = true;
-  try {
-    const events = await request(`/api/auth/history?${new URLSearchParams({account: historyQuery, before: historyCursor})}`);
-    if (generation !== historyGeneration) return;
-    const target = element("history-rows");
-    if (!append) target.replaceChildren();
-    const latestRequired = new Map();
-    for (const event of events) if (event.event === "sign_in_required" && !latestRequired.has(event.account_id)) latestRequired.set(event.account_id, event.id);
-    const shown = events.filter((event) => historyTokens || !isTokenUpdate(event));
-    // Events arrive newest first: once an attempt has ended, its "window closes" note is noise.
-    const settled = new Set();
-    for (const event of shown) {
-      const finished = settled.has(event.account_id);
-      if (["completed", "cancelled", "expired", "failed", "interrupted"].includes(event.event)) settled.add(event.account_id);
-      if (event.event === "started") settled.delete(event.account_id);
-      const account = findAccount(event.account_id);
-      const [source, sourceIcon] = SOURCES[event.source] || SOURCES.proxy;
-      const tone = eventTone(event);
-      const subs = [];
-      if (event.expires_at && event.action === "observation" && event.event !== "access_token_expired") subs.push(`Access token expires ${when(toDate(event.expires_at))}`);
-      if (event.expires_at && event.event === "started" && !finished) subs.push(`Sign-in window closes ${when(toDate(event.expires_at))}`);
-      if (Math.abs(event.observed_at - event.occurred_at) > 30) subs.push(`Observed ${when(toDate(event.observed_at))}`);
-      const actionable = account?.requires_sign_in && latestRequired.get(event.account_id) === event.id && SIGN_IN_PROVIDERS.includes(account.provider);
-      target.append(h("tr", {},
-        h("td", {class: "t", text: when(toDate(event.occurred_at))}),
-        h("td", {}, h("span", {class: "acc-cell"}, glyph(event.provider || account?.provider, "tiny"), h("span", {text: event.label || account?.label || "Account"}))),
-        h("td", {class: "ev-cell"}, h("span", {class: `evtag ${tone}`}, h("i", {class: `evd ${tone}`}), h("b", {text: historyEvent(event)})),
-          subs.map((text) => h("span", {class: "ev-sub", text}))),
-        h("td", {}, h("span", {class: "src"}, icon(sourceIcon, "i sm"), source)),
-        h("td", {class: "act"}, actionable ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(account)}, "Sign in again") : null)));
+  button.setAttribute("aria-busy", "true");
+  button.textContent = append ? "Loading earlier activity…" : "Loading activity…";
+  target.setAttribute("aria-busy", "true");
+  element("history-status").textContent = append ? "Loading earlier activity…" : "Loading activity…";
+  pending.promise = (async () => {
+    try {
+      const events = await request(`/api/auth/history?${new URLSearchParams({account: historyQuery, before})}`);
+      if (generation !== historyGeneration) return;
+      const rows = [];
+      const ids = append ? new Set(historyView.ids) : new Set();
+      const latestRequired = new Map();
+      for (const event of events) if (event.event === "sign_in_required" && !latestRequired.has(event.account_id)) latestRequired.set(event.account_id, event.id);
+      const shown = events.filter((event) => historyTokens || !isTokenUpdate(event));
+      const key = JSON.stringify([query, shown, Boolean(events.length), new Date().toDateString(),
+        authAccounts().map((account) => [account.id, account.label, account.requires_sign_in])]);
+      // Events arrive newest first: once an attempt has ended, its "window closes" note is noise.
+      const settled = new Set();
+      for (const event of shown) {
+        if (ids.has(event.id)) continue;
+        ids.add(event.id);
+        const finished = settled.has(event.account_id);
+        if (["completed", "cancelled", "expired", "failed", "interrupted"].includes(event.event)) settled.add(event.account_id);
+        if (event.event === "started") settled.delete(event.account_id);
+        const account = findAccount(event.account_id);
+        const [source, sourceIcon] = SOURCES[event.source] || SOURCES.proxy;
+        const tone = eventTone(event);
+        const subs = [];
+        if (event.expires_at && event.action === "observation" && event.event !== "access_token_expired") subs.push(`Access token expires ${when(toDate(event.expires_at))}`);
+        if (event.expires_at && event.event === "started" && !finished) subs.push(`Sign-in window closes ${when(toDate(event.expires_at))}`);
+        if (Math.abs(event.observed_at - event.occurred_at) > 30) subs.push(`Observed ${when(toDate(event.observed_at))}`);
+        const actionable = account?.requires_sign_in && latestRequired.get(event.account_id) === event.id && SIGN_IN_PROVIDERS.includes(account.provider);
+        rows.push(h("tr", {dataset: {event: event.id}},
+          h("td", {class: "t", text: when(toDate(event.occurred_at))}),
+          h("td", {}, h("span", {class: "acc-cell"}, glyph(event.provider || account?.provider, "tiny"), h("span", {text: event.label || account?.label || "Account"}))),
+          h("td", {class: "ev-cell"}, h("span", {class: `evtag ${tone}`}, h("i", {class: `evd ${tone}`}), h("b", {text: historyEvent(event)})),
+            subs.map((text) => h("span", {class: "ev-sub", text}))),
+          h("td", {}, h("span", {class: "src"}, icon(sourceIcon, "i sm"), source)),
+          h("td", {class: "act"}, actionable ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(account)}, "Sign in again") : null)));
+      }
+      historyCursor = events.length ? events.at(-1).id : before;
+      historyPaged = Boolean(append);
+      historyView.ids = ids;
+      historyView.loadedQuery = query;
+      if (!append && !shown.length) {
+        rows.push(h("tr", {dataset: {empty: "true"}}, h("td", {class: "empty", colspan: 5, text: events.length
+          ? "Only token updates on this page. Turn on Token updates to see them." : "No sign-in events recorded yet."})));
+      }
+      if (append) {
+        if (rows.length) target.querySelector("[data-empty]")?.remove();
+        target.append(...rows);
+      } else if (key !== historyView.rowsKey) target.replaceChildren(...rows);
+      historyView.rowsKey = append ? "" : key;
+      button.hidden = events.length < 50;
+      element("history-status").textContent = `${plural(target.querySelectorAll("tr[data-event]").length, "event")} shown${button.hidden ? "." : ". Earlier activity is available."}`;
+    } catch (error) {
+      if (generation !== historyGeneration) return;
+      element("history-status").textContent = `Could not load ${append ? "earlier " : ""}activity. Try again.`;
+      notice(`Could not load sign-in activity. ${error.message}`, "error");
+    } finally {
+      if (generation === historyGeneration) {
+        historyView.pending = null;
+        button.disabled = false;
+        button.removeAttribute("aria-busy");
+        button.textContent = "Load earlier activity";
+        target.removeAttribute("aria-busy");
+      }
     }
-    if (events.length) historyCursor = events.at(-1).id;
-    if (!append && !shown.length) {
-      target.append(h("tr", {}, h("td", {class: "empty", colspan: 5, text: events.length
-        ? "Only token updates on this page. Turn on Token updates to see them, or load earlier activity." : "No sign-in events recorded yet."})));
-    }
-    button.hidden = events.length < 50;
-  } catch (error) { notice(error.message); }
-  finally { if (generation === historyGeneration) button.disabled = false; }
+  })();
+  return pending.promise;
 }
 
 // ---------------------------------------------------------------------------
@@ -1677,12 +1932,42 @@ function traceRow(row) {
       : requested || upstream ? h("span", {class: "tier"}, requested || "—", icon("arrow", "i xs"), h("span", {class: downgraded ? "down" : "", text: upstream || "—"})) : h("span", {class: "muted", text: "—"})),
     h("td", {}, h("span", {class: "tport"}, icon(websocket ? "ws" : "http", "i sm"), websocket ? "WebSocket" : "HTTP")),
     h("td", {class: "client-cell hide-md"}, row.client?.app ? [row.client.app, h("span", {class: "muted", text: `· ${row.client.self ? "this hub" : row.client.device}`})] : h("span", {class: "muted", text: "—"})));
-  item.addEventListener("click", () => showDetail(row));
+  item.addEventListener("click", () => { item.focus({preventScroll: true}); showDetail(row, item); });
   item.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); showDetail(row); } });
   return item;
 }
 
+function setTraceLoading(loading, quiet = false) {
+  const card = element("trace-list-card");
+  const status = element("trace-status");
+  if (card) {
+    card.setAttribute("aria-busy", String(loading));
+    card.classList.toggle("loading", loading && !quiet);
+  }
+  if (status) {
+    status.hidden = !loading || quiet;
+    status.textContent = quiet ? "" : "Loading traces…";
+  }
+}
+
+function traceEmptyMessage() {
+  return snapshot?.trace_storage_ok === false ? "Trace storage is unavailable right now." : "No matching traces.";
+}
+
+function scheduleTraceSearch() {
+  clearTimeout(traceFilterTimer);
+  traceGeneration++;
+  setTraceLoading(true);
+  traceFilterTimer = setTimeout(() => {
+    traceFilterTimer = null;
+    if (page !== "traces") { setTraceLoading(false); return; }
+    loadTraces(false);
+  }, 250);
+}
+
 async function loadTraces(append, quiet) {
+  clearTimeout(traceFilterTimer);
+  traceFilterTimer = null;
   const generation = ++traceGeneration;
   if (!append || !traceQuery) {
     traceCursor = "";
@@ -1690,19 +1975,41 @@ async function loadTraces(append, quiet) {
     traceQuery = {provider: traceProvider, tier: element("trace-tier").value, model: element("trace-model").value.trim()};
   }
   const more = element("more");
+  const target = element("trace-rows");
+  const table = target.closest?.(".tbl-wrap");
+  const focusedTrace = document.activeElement?.closest?.("tr[data-trace]")?.dataset.trace || "";
+  const scrollTop = table?.scrollTop ?? 0;
+  setTraceLoading(true, quiet);
   more.disabled = true;
+  if (!append) more.hidden = true;
+  if (append) more.textContent = "Loading earlier traces…";
   try {
     const rows = await request(`/api/traces?${new URLSearchParams({...traceQuery, before: traceCursor})}`);
     if (generation !== traceGeneration) return;
-    const target = element("trace-rows");
     if (!append) target.replaceChildren();
     target.append(...rows.map(traceRow));
     tracePages += 1;
     if (rows.length) traceCursor = rows.at(-1).trace_id;
-    if (!append && !rows.length) target.append(h("tr", {}, h("td", {class: "empty", colspan: 7, text: "No matching traces."})));
+    if (!append && !rows.length) target.append(h("tr", {}, h("td", {class: "empty", colspan: 7, text: traceEmptyMessage()})));
     more.hidden = rows.length < 50;
-  } catch (error) { if (!quiet) notice(error.message); }
-  finally { if (generation === traceGeneration) more.disabled = false; }
+    if (table) table.scrollTop = append ? scrollTop : 0;
+    if (focusedTrace) target.querySelector(`tr[data-trace="${focusedTrace}"]`)?.focus({preventScroll: true});
+  } catch (error) {
+    if (generation !== traceGeneration || quiet) return;
+    notice(error);
+    // A failed "Load more" keeps the rows already shown; a failed fresh load says why in the table.
+    if (!append) {
+      target.replaceChildren(h("tr", {}, h("td", {class: "empty trace-error", colspan: 7, text: error.message})));
+      more.hidden = true;
+    }
+  }
+  finally {
+    if (generation === traceGeneration) {
+      more.disabled = false;
+      more.textContent = "Load earlier traces";
+      setTraceLoading(false);
+    }
+  }
 }
 
 function traceSections(text) {
@@ -1726,9 +2033,19 @@ const SECTION_LIMIT = 200000;
 function sectionBlock(title, content, folded) {
   const pre = h("pre", {tabindex: "0", text: content.length > SECTION_LIMIT ? `${content.slice(0, SECTION_LIMIT)}\n…` : content});
   const copy = h("button", {class: "btn sm", type: "button"}, icon("copy", "i xs"), "Copy");
+  let copyTimer;
   copy.addEventListener("click", async (event) => {
     event.preventDefault();
-    try { await navigator.clipboard.writeText(content); notice("Copied."); } catch { notice("Copying isn't available in this browser."); }
+    try {
+      await navigator.clipboard.writeText(content);
+      clearTimeout(copyTimer);
+      copy.replaceChildren(icon("check", "i xs"), "Copied");
+      copy.setAttribute("aria-label", "Copied");
+      copyTimer = setTimeout(() => {
+        copy.replaceChildren(icon("copy", "i xs"), "Copy");
+        copy.removeAttribute("aria-label");
+      }, 1600);
+    } catch { notice("Copying isn't available in this browser."); }
   });
   const expand = content.length > SECTION_LIMIT ? h("button", {class: "btn sm", type: "button", onclick: (event) => { event.preventDefault(); pre.textContent = content; expand.remove(); }}, "Show all") : null;
   const name = title.toLowerCase().replace(/^api /, "upstream ").replace(/^\w/, (letter) => letter.toUpperCase());
@@ -1739,8 +2056,9 @@ function sectionBlock(title, content, folded) {
     : h("div", {class: "pl"}, h("h4", {}, ...header), pre);
 }
 
-async function showDetail(row) {
+async function showDetail(row, trigger = document.activeElement) {
   const generation = ++detailGeneration;
+  detailReturnFocus = trigger && typeof trigger.focus === "function" && trigger !== element("detail") ? trigger : null;
   selectedTrace = row.trace_id;
   for (const item of element("trace-rows").querySelectorAll("tr")) item.classList.toggle("sel", item.dataset.trace === row.trace_id);
   const requested = row.requested_tier || "—";
@@ -1765,6 +2083,7 @@ async function showDetail(row) {
   body.replaceChildren(...[note, h("p", {class: "loading", text: "Loading trace…"})].filter(Boolean));
   element("detail").classList.add("open");
   element("scrim").classList.add("on");
+  element("detail").setAttribute("aria-busy", "true");
   element("detail").focus({preventScroll: true});
   try {
     const trace = await request(`/api/traces/${encodeURIComponent(row.trace_id)}`);
@@ -1772,8 +2091,12 @@ async function showDetail(row) {
     const sections = traceSections(String(trace.trace ?? "")).map((section, index) => [...section, index])
       .sort((a, b) => sectionRank(a[0]) - sectionRank(b[0]) || a[2] - b[2]);
     body.replaceChildren(...[note, ...sections.map(([title, content]) => sectionBlock(title, content, sectionRank(title) >= 3))].filter(Boolean));
+    element("detail").removeAttribute("aria-busy");
   } catch (error) {
-    if (generation === detailGeneration) body.replaceChildren(...[note, h("p", {class: "loading", text: error.message})].filter(Boolean));
+    if (generation === detailGeneration) {
+      body.replaceChildren(...[note, h("p", {class: "loading", text: error.message})].filter(Boolean));
+      element("detail").removeAttribute("aria-busy");
+    }
   }
 }
 
@@ -1782,10 +2105,14 @@ function closeDetail() {
   ++detailGeneration;
   element("detail").classList.remove("open");
   element("scrim").classList.remove("on");
+  element("detail").removeAttribute("aria-busy");
   const previous = selectedTrace;
   selectedTrace = null;
   for (const item of element("trace-rows").querySelectorAll("tr.sel")) item.classList.remove("sel");
-  element("trace-rows").querySelector(`tr[data-trace="${previous}"]`)?.focus({preventScroll: true});
+  const returnFocus = detailReturnFocus;
+  detailReturnFocus = null;
+  if (page === "traces" && returnFocus?.isConnected) returnFocus.focus({preventScroll: true});
+  else element("trace-rows").querySelector(`tr[data-trace="${previous}"]`)?.focus({preventScroll: true});
 }
 
 // ---------------------------------------------------------------------------
@@ -1793,7 +2120,11 @@ function closeDetail() {
 // ---------------------------------------------------------------------------
 
 const PAGES = ["pool", "models", "signins", "traces"];
+const pageScroll = new Map();
+const refreshReads = new Map();
+const trafficReads = new Map();
 let page = "";
+let pageGeneration = 0;
 let introTimer;
 
 function playIntro() {
@@ -1822,30 +2153,35 @@ function showFallbackTraces() {
   loadTraces(false);
 }
 
-async function openTraceLink(identifier) {
+async function openTraceLink(identifier, pageGen = pageGeneration) {
   if (!/^[A-Za-z0-9_.:-]{1,110}$/.test(identifier)) return;
+  const generation = ++traceLinkGeneration;
+  const trigger = document.activeElement;
   try {
     const row = await request(`/api/traces/${encodeURIComponent(identifier)}`);
-    showDetail(row);
-  } catch (error) { notice(error.message); }
+    if (generation !== traceLinkGeneration || pageGen !== pageGeneration || page !== "traces") return;
+    showDetail(row, trigger);
+  } catch (error) { if (generation === traceLinkGeneration && pageGen === pageGeneration) notice(error); }
 }
 
 function selectPage(name) {
+  const generation = ++pageGeneration;
   const [base, link] = String(name).split("/");
   if (link) {
     history.replaceState(null, "", `#${base}`);
-    openTraceLink(link);
+    if (base === "traces") openTraceLink(link, generation);
     name = base;
   }
   const next = PAGES.includes(name) ? name : "pool";
   const changed = next !== page;
+  const previous = page;
+  if (changed && previous) pageScroll.set(previous, window.scrollY);
   page = next;
   for (const view of PAGES) {
     const section = element(view);
     const show = view === page;
     if (show && section.hidden && changed) {
       section.classList.remove("anim");
-      void section.offsetWidth;
       section.classList.add("anim");
     }
     section.hidden = !show;
@@ -1856,15 +2192,27 @@ function selectPage(name) {
   }
   if (page !== "pool" && selectedAccount) closeInspector();
   if (page !== "traces") closeDetail();
-  if (changed) playIntro();
+  if (changed) closeIssues();
   if (snapshot) renderPage();
+  if (changed && previous) {
+    const heading = element(`${page}-title`);
+    heading.setAttribute("tabindex", "-1");
+    heading.focus({preventScroll: true});
+    window.scrollTo(0, pageScroll.get(page) ?? 0);
+  }
   if (changed && page === "traces") loadTraces(false);
   if (changed && page === "signins") { loadHistory(false); loadTimeline(false); }
 }
 
 async function loadTraffic() {
   const windows = [...new Set(["1h", routingWindow])];
-  const results = await Promise.allSettled(windows.map((window) => request(`/api/routing?window=${window}`)));
+  const results = await Promise.allSettled(windows.map((window) => {
+    if (!trafficReads.has(window)) {
+      const read = request(`/api/routing?window=${window}`).finally(() => trafficReads.delete(window));
+      trafficReads.set(window, read);
+    }
+    return trafficReads.get(window);
+  }));
   let failed = false;
   results.forEach((result, index) => {
     if (result.status === "fulfilled") {
@@ -1880,34 +2228,82 @@ async function loadTraffic() {
   routingFailed = failed;
 }
 
-async function refresh() {
-  const generation = ++refreshGeneration;
-  try {
-    const data = await request("/api/status");
-    if (generation !== refreshGeneration) return;
-    snapshot = data;
-    connectionLost = false;
-    const [statsResult] = await Promise.allSettled([data.trace_storage_ok ? request("/api/stats") : Promise.resolve(null), loadTraffic()]);
-    if (generation !== refreshGeneration) return;
+// Renders as soon as the status lands; traffic and stats follow in a second render. `statusOnly` skips them.
+function refresh(statusOnly = false) {
+  const active = refreshReads.get(statusOnly);
+  if (active?.generation === refreshGeneration) return active.promise;
+  const read = {generation: refreshGeneration};
+  read.promise = performRefresh(statusOnly, read.generation).finally(() => {
+    if (refreshReads.get(statusOnly) === read) refreshReads.delete(statusOnly);
+  });
+  refreshReads.set(statusOnly, read);
+  return read.promise;
+}
+
+async function performRefresh(statusOnly, generation) {
+  if (!statusOnly) {
+    if (!await refresh(true) || generation !== refreshGeneration) return false;
+    const [statsResult] = await Promise.allSettled([snapshot.trace_storage_ok ? request("/api/stats") : Promise.resolve(null), loadTraffic()]);
+    if (generation !== refreshGeneration) return false;
     stats = statsResult.status === "fulfilled" ? statsResult.value : null;
-    lastUpdated = Date.now();
     renderPage();
     if (page === "traces" && traceLive && tracePages === 1 && !selectedTrace) loadTraces(false, true);
     if (page === "signins" && !historyPaged) loadHistory(false);
     if (page === "signins") loadTimeline(false);
+    return true;
+  }
+  try {
+    const data = await request("/api/status");
+    if (generation !== refreshGeneration) return false;
+    for (const [id, reserve] of pendingReserve) {
+      const account = data.accounts?.find((item) => item.id === id);
+      if (account) account.reserve = reserve;
+    }
+    for (const [key, enabled] of pendingModels) {
+      const [provider, id] = [key.slice(0, key.indexOf("/")), key.slice(key.indexOf("/") + 1)];
+      const model = (data.models?.[provider] ?? []).find((item) => (item.slug ?? item.id) === id);
+      if (model) model.enabled = enabled;
+    }
+    const first = !snapshot;
+    snapshot = data;
+    connectionLost = false;
+    lastUpdated = Date.now();
+    if (first) playIntro();
+    renderPage();
+    return true;
   } catch {
-    if (generation !== refreshGeneration) return;
+    if (generation !== refreshGeneration) return false;
     connectionLost = true;
-    if (snapshot) renderPage(); else renderHeader();
+    if (snapshot) renderPage();
+    else { renderHeader(); element("status-line").textContent = "Can't reach the hub. Check your connection and Tailscale. Retrying automatically."; }
+    return false;
   }
 }
 
-element("window-seg").addEventListener("click", async (event) => {
+const poolWindowLoads = new Map();
+element("window-seg").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-window]");
-  if (!button || button.dataset.window === routingWindow) return;
-  routingWindow = button.dataset.window;
-  renderRoutingChrome();
-  if (!traffic[routingWindow]) await loadTraffic();
+  if (!button) return;
+  const window = button.dataset.window;
+  routingWindow = window;
+  if (!traffic[window] && !poolWindowLoads.has(window)) {
+    const loading = request(`/api/routing?window=${window}`).then((data) => {
+      traffic[window] = data;
+      if (data.hub_device) hubDeviceName = data.hub_device;
+      if (routingWindow === window) { routingFailed = false; routingFailedSince = null; }
+    }).catch(() => {
+      if (routingWindow === window) { routingFailed = true; routingFailedSince ??= new Date(); }
+    }).finally(() => {
+      poolWindowLoads.delete(window);
+      if (page === "pool") renderPage();
+    });
+    poolWindowLoads.set(window, loading);
+    routingFailed = false;
+    routingFailedSince = null;
+  } else if (traffic[window]) {
+    routingFailed = false;
+    routingFailedSince = null;
+  }
   renderPage();
 });
 element("health").addEventListener("click", () => {
@@ -1916,71 +2312,192 @@ element("health").addEventListener("click", () => {
 document.addEventListener("pointerdown", (event) => {
   if (!event.target.closest("#issues-pop, #health")) closeIssues();
 });
+let poolCopyTimer;
 element("copy-endpoint").addEventListener("click", async () => {
-  try { await navigator.clipboard.writeText(snapshot?.inference_url ?? ""); notice("Inference endpoint copied."); }
-  catch { notice("Copying isn't available in this browser."); }
-});
-async function queueRefresh() {
+  const button = element("copy-endpoint");
+  const endpoint = snapshot?.inference_url;
+  if (!endpoint || button.disabled) return;
+  clearTimeout(poolCopyTimer);
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
   try {
-    await request("/api/refresh", {});
-    notice("Inventory and model catalog refresh queued.");
-    setTimeout(refresh, 2500);
-  } catch (error) { notice(error.message); }
+    await navigator.clipboard.writeText(endpoint);
+    button.replaceChildren(icon("check", "i sm"));
+    button.setAttribute("aria-label", "Inference endpoint copied");
+    button.title = "Copied";
+    notice("Inference endpoint copied.");
+  } catch {
+    button.replaceChildren(icon("x", "i sm"));
+    button.setAttribute("aria-label", "Copy failed. Try again.");
+    button.title = "Copy failed. Try again.";
+    notice("Copying isn't available in this browser.");
+  } finally {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+    poolCopyTimer = setTimeout(() => {
+      button.replaceChildren(icon("copy", "i sm"));
+      button.setAttribute("aria-label", "Copy inference endpoint");
+      button.title = "Copy inference endpoint";
+    }, 2000);
+  }
+});
+// Re-reads the status until the hub's inventory pass `target` is done, so a change the hub applies on
+// that pass shows the moment it lands instead of on the next 15-second poll.
+async function settle(target) {
+  settling++;
+  renderFreshness();
+  try {
+    if (!Number.isFinite(target)) return await refresh(true);
+    for (const deadline = Date.now() + 45000; Date.now() < deadline;) {
+      await refresh(true);
+      if (snapshot && !connectionLost && (snapshot.passes_done ?? Infinity) >= target) return true;
+      await pause(700);
+    }
+    notice(connectionLost ? "Can't confirm the update while the hub is unreachable. The page will retry automatically."
+      : "The hub is still updating. Its latest status will appear automatically.", "error");
+    return false;
+  } finally {
+    settling--;
+    refresh();
+    renderFreshness();
+  }
+}
+
+// Asks the hub to read its accounts now and shows the result once it has, e.g. right after a sign-in.
+async function catchUp() {
+  try { await settle((await request("/api/refresh", {})).settle); }
+  catch (error) { notice(error); refresh(); }
+}
+
+async function queueRefresh(event) {
+  const button = event.currentTarget;
+  if (button.getAttribute("aria-busy") === "true") return;
+  const buttons = [element("refresh-pool"), element("refresh")];
+  for (const item of buttons) item.setAttribute("aria-busy", "true");
+  try {
+    const result = await request("/api/refresh", {});
+    if (await settle(result.settle)) notice("Accounts and quota are up to date. The model catalog refreshes in the background.", "success");
+  } catch (error) { notice(error); }
+  finally { for (const item of buttons) item.removeAttribute("aria-busy"); }
 }
 element("refresh-pool").addEventListener("click", queueRefresh);
 element("refresh").addEventListener("click", queueRefresh);
-element("model-filter").addEventListener("input", renderModels);
-element("history-refresh").addEventListener("click", () => { loadHistory(false); loadTimeline(true); });
+element("model-filter").value = modelView.filter;
+element("model-filter").addEventListener("input", (event) => {
+  modelView.filter = event.currentTarget.value;
+  saveModelPreferences();
+  renderModels();
+});
+element("history-refresh").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  if (button.disabled) return;
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  try {
+    if (historyView.pending) await historyView.pending.promise;
+    await Promise.all([loadHistory(false), loadTimeline(true)]);
+  } finally {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+  }
+});
 element("history-more").addEventListener("click", () => loadHistory(true));
 element("trace-provider").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-provider]");
   if (!button) return;
+  clearTimeout(traceFilterTimer);
+  traceFilterTimer = null;
   traceProvider = button.dataset.provider;
   renderTraceChrome();
   loadTraces(false);
 });
 element("trace-tier").addEventListener("change", () => loadTraces(false));
-element("trace-model").addEventListener("keydown", (event) => { if (event.key === "Enter") loadTraces(false); });
-element("trace-model").addEventListener("search", () => loadTraces(false));
+element("trace-model").addEventListener("input", scheduleTraceSearch);
+element("trace-model").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    clearTimeout(traceFilterTimer);
+    traceFilterTimer = null;
+    loadTraces(false);
+  }
+});
+element("trace-model").addEventListener("search", scheduleTraceSearch);
 element("more").addEventListener("click", () => loadTraces(true));
 element("live-toggle").addEventListener("click", () => {
   traceLive = !traceLive;
   renderTraceChrome();
   if (traceLive) loadTraces(false, true);
+  else {
+    clearTimeout(traceFilterTimer);
+    traceFilterTimer = null;
+    ++traceGeneration;
+    setTraceLoading(false);
+  }
 });
 element("close-detail").addEventListener("click", closeDetail);
 element("scrim").addEventListener("click", closeDetail);
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
-  if (!element("issues-pop").hidden) closeIssues(true);
-  else if (element("detail").classList.contains("open")) closeDetail();
-  else if (selectedAccount) closeInspector();
+  if (!element("issues-pop").hidden) { event.preventDefault(); closeIssues(true); }
+  else if (element("detail").classList.contains("open")) { event.preventDefault(); closeDetail(); }
+  else if (selectedAccount) { event.preventDefault(); closeInspector(); }
+});
+document.addEventListener("click", (event) => {
+  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const link = event.target.closest('.top a[href^="#"]');
+  if (!link) return;
+  event.preventDefault();
+  const hash = link.getAttribute("href");
+  if (hash !== location.hash) history.pushState(null, "", hash);
+  selectPage(hash.slice(1));
 });
 window.addEventListener("hashchange", () => selectPage(location.hash.slice(1)));
+function resumeRefresh() {
+  if (document.hidden) return;
+  return refresh(refreshReads.get(false)?.generation === refreshGeneration);
+}
+document.addEventListener("visibilitychange", resumeRefresh);
+window.addEventListener("focus", resumeRefresh);
+window.addEventListener("online", resumeRefresh);
+window.addEventListener("offline", () => {
+  ++refreshGeneration;
+  connectionLost = true;
+  if (snapshot) renderPage(); else renderHeader();
+});
 new ResizeObserver(scheduleWires).observe(element("canvas"));
-let resizeTimer;
-window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (page === "signins") renderTimeline(); }, 150); });
+let timelineFrame;
+new ResizeObserver(() => {
+  cancelAnimationFrame(timelineFrame);
+  timelineFrame = requestAnimationFrame(() => { if (page === "signins") renderTimeline(); });
+}).observe(element("timeline"));
 
 element("add-account").addEventListener("click", () => {
   element("add-label").value = "";
+  element("add-label").setCustomValidity("");
   element("add").showModal();
   element("add-label").focus();
 });
 element("close-add").addEventListener("click", () => element("add").close());
 element("cancel-add").addEventListener("click", () => element("add").close());
+element("add-label").addEventListener("input", () => element("add-label").setCustomValidity(""));
 element("add-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const label = element("add-label").value.trim();
-  if (!label) return;
+  if (!label) {
+    element("add-label").setCustomValidity("Enter a name for this account.");
+    element("add-label").reportValidity();
+    element("add-label").focus();
+    return;
+  }
   const provider = element("add-form").querySelector("input[name=add-provider]:checked")?.value ?? "codex";
   element("add").close();
   openSignIn({provider, label});
 });
 
+history.scrollRestoration = "manual";
 selectPage(location.hash.slice(1));
-setInterval(renderFreshness, 5000);
-refresh().finally(playIntro);
-setInterval(refresh, 15000);
+setInterval(() => { if (!document.hidden) renderFreshness(); }, 1000);
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 15000);
 
 // ---------------------------------------------------------------------------
 // Sign-in flow. test_browser_reauth.cjs runs everything below this line in isolation.
@@ -1993,11 +2510,12 @@ function queueSignIn(operation) {
 }
 
 async function openSignIn(account) {
+  const dialog = element("signin");
+  if (dialog.open && (signInSession || dialog.dataset.stage === "preparing")) return;
   const generation = ++signInGeneration;
   signInAccount = account;
   signInSession = null;
   clearInterval(signInPoll);
-  const dialog = element("signin");
   element("signin-title").textContent = account.id ? `Sign in to ${account.label} again` : `Add ${account.label}`;
   element("signin-lede").textContent = account.id
     ? "Sign in once and the hub takes this account back into its pool."
@@ -2008,6 +2526,14 @@ async function openSignIn(account) {
   element("signin-manual").hidden = true;
   element("signin-retry").hidden = true;
   element("signin-close").textContent = "Cancel sign-in";
+  element("signin-close").disabled = false;
+  element("signin-submit").disabled = false;
+  element("signin-submit").removeAttribute("aria-busy");
+  element("signin-submit").textContent = "Complete sign-in";
+  element("signin-callback").disabled = false;
+  element("signin-callback").setCustomValidity("");
+  element("signin-retry").disabled = true;
+  element("signin-retry").setAttribute("aria-busy", "true");
   element("signin-expiry").textContent = "";
   signInStage("preparing", "Preparing a secure sign-in…");
   if (!dialog.open) dialog.showModal();
@@ -2020,7 +2546,8 @@ async function openSignIn(account) {
         await request(`/api/reauth/${session.id}/cancel`, {});
         return;
       }
-      signInSession = {...session, deadline: Date.now() / 1000 + (session.expires_in ?? session.expires_at - Date.now() / 1000)};
+      const duration = session.expires_in ?? session.expires_at - Date.now() / 1000;
+      signInSession = {...session, duration, deadline: Date.now() / 1000 + duration};
       const action = account.id ? "reauth" : "add";
       const parameters = {hub: location.origin, session: session.id, provider: session.provider, label: account.label};
       if (account.id) parameters.account = account.id;
@@ -2031,7 +2558,7 @@ async function openSignIn(account) {
       element("signin-callback").value = "";
       signInStage("ready", "Continue in PoolPilot to sign in with your usual browser. This window confirms when the account is ready.");
       updateSignInExpiry();
-      signInPoll = setInterval(pollSignIn, 1000);
+      signInPoll = setInterval(() => { updateSignInExpiry(); pollSignIn(); }, 1000);
       element("signin-native").focus({preventScroll:true});
     });
   } catch (error) {
@@ -2039,12 +2566,19 @@ async function openSignIn(account) {
     signInStage("error", error.message);
     element("signin-retry").hidden = false;
     element("signin-close").textContent = "Close";
+  } finally {
+    if (generation === signInGeneration) {
+      element("signin-retry").disabled = false;
+      element("signin-retry").removeAttribute("aria-busy");
+      if (!element("signin-retry").hidden) element("signin-retry").focus({preventScroll:true});
+    }
   }
 }
 
 function signInStage(stage, message) {
   element("signin").dataset.stage = stage;
-  element("signin-state").textContent = message;
+  if (signInSession) signInSession.message = message;
+  if (element("signin-state").textContent !== message) element("signin-state").textContent = message;
   const current = stage === "verifying" ? 2 : stage === "waiting" ? 1 : stage === "complete" ? 3 : 0;
   ["signin-step-open", "signin-step-provider", "signin-step-verify"].forEach((id, index) => {
     const step = element(id);
@@ -2058,11 +2592,15 @@ function signInStage(stage, message) {
 function updateSignInExpiry() {
   if (!signInSession) return;
   const seconds = Math.max(0, Math.ceil((signInSession.deadline ?? signInSession.expires_at) - Date.now() / 1000));
-  element("signin-expiry").textContent = `Sign-in window · ${Math.floor(seconds / 60)}m ${seconds % 60}s left`;
+  element("signin-expiry").textContent = seconds ? `Sign-in window · ${Math.floor(seconds / 60)}m ${seconds % 60}s left`
+    : signInSession.callbackReceived ? "Still verifying your account…" : "Sign-in window ended. Checking status…";
+  const remaining = Math.min(1, seconds / Math.max(1, signInSession.duration));
+  element("signin-ring").setAttribute("stroke-dashoffset", String(50.27 * (1 - remaining)));
 }
 
 function startBrowserSignIn(reason) {
-  if (!signInSession) return;
+  if (!signInSession || signInSession.submitting || signInSession.callbackReceived) return;
+  signInSession.browserStarted = true;
   signInSession.nativeOpenedAt = null;
   element("signin-manual").hidden = false;
   element("signin-browser").hidden = true;
@@ -2084,17 +2622,26 @@ const signInFailures = {
 
 async function pollSignIn() {
   const session = signInSession;
-  if (!session || session.polling) return;
+  if (!session || session.polling || session.submitting) return;
   session.polling = true;
   updateSignInExpiry();
   try {
     const state = await request(`/api/reauth/${session.id}`);
-    if (signInSession !== session) return;
+    if (signInSession !== session || session.submitting) return;
     if (state.expires_in !== undefined) session.deadline = Date.now() / 1000 + state.expires_in;
-    session.callbackReceived = state.callback_received;
+    session.callbackReceived = session.callbackReceived || state.callback_received;
+    if (session.pollError) {
+      element("signin-state").textContent = session.message;
+      session.pollError = false;
+    }
     if (state.status === "wait") {
-      if (state.callback_received) signInStage("verifying", "Sign-in received. Verifying the saved account on the proxy host…");
-      else if (state.native_attached) {
+      if (session.callbackReceived) {
+        element("signin-native").hidden = true;
+        element("signin-browser").hidden = true;
+        element("signin-manual").hidden = true;
+        element("signin-close").textContent = "Close";
+        signInStage("verifying", "Sign-in received. Verifying the saved account on the proxy host…");
+      } else if (state.native_attached && !session.browserStarted) {
         session.nativeOpenedAt = null;
         signInStage("waiting", "PoolPilot is open. Finish sign-in in your browser. This window will update automatically.");
       } else if (state.native_error && session.nativeOpenedAt) {
@@ -2122,9 +2669,9 @@ async function pollSignIn() {
     }
     signInSession = null;
     element(state.status === "ok" ? "signin-close" : "signin-retry").focus({preventScroll:true});
-    refresh();
+    if (state.status === "ok") catchUp(); else refresh();
   } catch (error) {
-    if (signInSession !== session) return;
+    if (signInSession !== session || session.submitting) return;
     if ([403, 404, 410].includes(error.status)) {
       clearInterval(signInPoll);
       signInSession = null;
@@ -2137,33 +2684,78 @@ async function pollSignIn() {
       signInStage("error", "This sign-in session is no longer available. Try again to open a fresh sign-in.");
       element("signin-retry").focus({preventScroll:true});
     } else {
-      element("signin-state").textContent = `${error.message} Retrying…`;
+      session.pollError = true;
+      element("signin-state").textContent = `Could not check sign-in status. ${error.message} Retrying automatically…`;
     }
   } finally { session.polling = false; }
 }
 
-element("signin-native").addEventListener("click", () => {
-  if (signInSession) signInSession.nativeOpenedAt = Date.now();
+element("signin-native").addEventListener("click", (event) => {
+  if (!signInSession || signInSession.submitting || signInSession.callbackReceived) {
+    event.preventDefault();
+    return;
+  }
+  signInSession.browserStarted = false;
+  signInSession.nativeOpenedAt = Date.now();
+  element("signin-manual").hidden = true;
+  element("signin-browser").hidden = false;
   signInStage("waiting", "Opening PoolPilot… Finish sign-in in your browser.");
 });
 element("signin-browser").addEventListener("click", () => startBrowserSignIn());
+element("signin-link").addEventListener("click", () => {
+  if (!signInSession) return;
+  signInStage("waiting", "Provider sign-in opened in a new tab. After signing in, copy its full localhost address and paste it below.");
+});
 element("signin-retry").addEventListener("click", () => openSignIn(signInAccount));
-element("signin-submit").addEventListener("click", async () => {
+element("signin-callback").addEventListener("input", () => element("signin-callback").setCustomValidity(""));
+element("signin-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
   const session = signInSession;
-  if (!session) return;
+  if (!session || session.submitting || session.callbackReceived) return;
+  const input = element("signin-callback");
+  const redirect = input.value.trim();
+  input.setCustomValidity(redirect ? "" : "Paste the full localhost address from the provider sign-in tab.");
+  if (!input.reportValidity()) { input.focus(); return; }
+  session.submitting = true;
   const button = element("signin-submit");
   button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  button.textContent = "Sending sign-in…";
+  input.disabled = true;
+  element("signin-close").disabled = true;
+  signInStage("verifying", "Sending your sign-in to the hub…");
   try {
-    await request(`/api/reauth/${session.id}/callback`, {redirect_url: element("signin-callback").value.trim()});
+    await request(`/api/reauth/${session.id}/callback`, {redirect_url: redirect});
     if (signInSession !== session) return;
-    element("signin-callback").value = "";
-    signInStage("verifying", "Checking your account on the hub…");
-    await pollSignIn();
+    session.callbackReceived = true;
+    input.value = "";
+    element("signin-native").hidden = true;
+    element("signin-browser").hidden = true;
+    element("signin-manual").hidden = true;
+    element("signin-close").textContent = "Close";
+    signInStage("verifying", "Sign-in received. Checking your account on the hub…");
   } catch (error) {
-    if (signInSession === session) element("signin-state").textContent = error.message;
-  } finally { button.disabled = false; }
+    if (signInSession !== session) return;
+    signInStage("waiting", `Could not send this callback. ${error.message} Check the full localhost address and try again.`);
+  } finally {
+    session.submitting = false;
+    if (signInSession === session) {
+      button.disabled = Boolean(session.callbackReceived);
+      button.removeAttribute("aria-busy");
+      button.textContent = "Complete sign-in";
+      input.disabled = false;
+      element("signin-close").disabled = false;
+      if (!session.callbackReceived) input.focus({preventScroll:true});
+    }
+  }
+  if (signInSession === session && session.callbackReceived) await pollSignIn();
 });
-element("signin-close").addEventListener("click", () => element("signin").close());
+element("signin").addEventListener("cancel", (event) => {
+  if (signInSession?.submitting) event.preventDefault();
+});
+element("signin-close").addEventListener("click", () => {
+  if (!signInSession?.submitting) element("signin").close();
+});
 element("signin").addEventListener("close", async () => {
   ++signInGeneration;
   clearInterval(signInPoll);
@@ -2177,7 +2769,7 @@ element("signin").addEventListener("close", async () => {
     notice("Sign-in is finishing on the proxy host. The account list will update when it is ready.");
   } else if (session) {
     try { await queueSignIn(() => request(`/api/reauth/${session.id}/cancel`, {})); }
-    catch (error) { notice(error.message); }
+    catch (error) { notice(error); }
   }
   refresh();
 });

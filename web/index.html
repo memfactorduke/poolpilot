@@ -61,13 +61,13 @@
     <a class="tab" href="#traces" data-page="traces">Traces</a>
   </nav>
   <div class="top-right">
-    <span class="fresh" id="freshness" role="status">Connecting…</span>
-    <button class="pill" id="health" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="issues-pop"><span class="sdot"></span>Checking</button>
+    <span class="fresh" id="freshness">Connecting…</span>
+    <button class="pill" id="health" type="button" aria-label="Checking hub health" aria-haspopup="dialog" aria-expanded="false" aria-controls="issues-pop"><span class="sdot"></span><span class="health-label">Checking</span></button>
     <div class="issues-pop" id="issues-pop" role="dialog" aria-label="Issues" tabindex="-1" hidden></div>
   </div>
 </header>
 
-<div class="toast" id="notice" role="status" aria-live="polite" hidden></div>
+<div class="toasts" id="notice" aria-label="Notifications" aria-live="polite" aria-relevant="additions"></div>
 
 <div class="shell">
 <main class="page">
@@ -199,6 +199,7 @@
       <thead><tr><th class="w-when">When</th><th class="w-acct">Account</th><th>Event</th><th class="w-src">Source</th><th class="w-act"><span class="sr">Action</span></th></tr></thead>
       <tbody id="history-rows"></tbody>
     </table></div>
+    <p id="history-status" class="tracking muted small" role="status" aria-live="polite"></p>
     <div class="more"><button class="btn" id="history-more" type="button" hidden>Load earlier activity</button></div>
   </div>
 </section>
@@ -244,7 +245,8 @@
       <div class="bars-x" id="bars-x"></div>
     </div>
   </div>
-  <div class="card">
+  <div class="card trace-list-card" id="trace-list-card">
+    <p class="trace-status" id="trace-status" role="status" hidden>Loading traces…</p>
     <div class="tbl-wrap"><table class="tbl tr">
       <thead><tr><th class="w-time">Time</th><th>Model · path</th><th class="w-acct">Account</th><th class="w-code">Status</th><th class="w-tier">Tier · requested → upstream</th><th class="w-port">Transport</th><th class="w-client hide-md">Client</th></tr></thead>
       <tbody id="trace-rows"></tbody>
@@ -259,7 +261,7 @@
 <aside class="insp" id="inspector" aria-label="Account inspector" tabindex="-1"></aside>
 
 <div class="scrim" id="scrim"></div>
-<aside class="drawer" id="detail" aria-labelledby="detail-title" tabindex="-1">
+<aside class="drawer" id="detail" role="dialog" aria-modal="true" aria-labelledby="detail-title" tabindex="-1">
   <div class="dr-h">
     <div class="row"><span class="code" id="detail-code"><i></i><span></span></span><h2 id="detail-title">Trace</h2><button class="btn ghost sm icon" id="close-detail" type="button" aria-label="Close trace"><svg class="i sm" aria-hidden="true"><use href="#i-x"/></svg></button></div>
     <p class="muted mono small" id="detail-meta"></p>
@@ -307,10 +309,10 @@
       <div class="fb-row"><span class="fb-n">1</span><div><b>Open the provider sign-in page</b>
         <p class="hint">Sign in with the account you're restoring.</p>
         <div class="go"><a class="btn" id="signin-link" target="_blank" rel="noreferrer">Open provider sign-in<svg class="i xs" aria-hidden="true"><use href="#i-ext"/></svg></a></div></div></div>
-      <div class="fb-row"><span class="fb-n">2</span><div><label for="signin-callback"><b>Paste the final callback URL</b></label>
-        <input class="field" id="signin-callback" type="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="http://localhost:…/callback?code=…">
+      <form class="fb-row" id="signin-form"><span class="fb-n">2</span><div><label for="signin-callback"><b>Paste the final callback URL</b></label>
+        <input class="field" id="signin-callback" type="url" required autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="http://localhost:…/callback?code=…">
         <p class="hint">After sign-in, the browser lands on a localhost page that may not load. Copy its full address.</p>
-        <div class="go"><button class="btn primary" id="signin-submit" type="button">Complete sign-in</button></div></div></div>
+        <div class="go"><button class="btn primary" id="signin-submit" type="submit">Complete sign-in</button></div></div></form>
     </div>
   </div>
   <div class="m-f">
