@@ -199,6 +199,7 @@
       <thead><tr><th class="w-when">When</th><th class="w-acct">Account</th><th>Event</th><th class="w-src">Source</th><th class="w-act"><span class="sr">Action</span></th></tr></thead>
       <tbody id="history-rows"></tbody>
     </table></div>
+    <p id="history-status" class="tracking muted small" role="status" aria-live="polite"></p>
     <div class="more"><button class="btn" id="history-more" type="button" hidden>Load earlier activity</button></div>
   </div>
 </section>
@@ -307,10 +308,10 @@
       <div class="fb-row"><span class="fb-n">1</span><div><b>Open the provider sign-in page</b>
         <p class="hint">Sign in with the account you're restoring.</p>
         <div class="go"><a class="btn" id="signin-link" target="_blank" rel="noreferrer">Open provider sign-in<svg class="i xs" aria-hidden="true"><use href="#i-ext"/></svg></a></div></div></div>
-      <div class="fb-row"><span class="fb-n">2</span><div><label for="signin-callback"><b>Paste the final callback URL</b></label>
-        <input class="field" id="signin-callback" type="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="http://localhost:…/callback?code=…">
+      <form class="fb-row" id="signin-form"><span class="fb-n">2</span><div><label for="signin-callback"><b>Paste the final callback URL</b></label>
+        <input class="field" id="signin-callback" type="url" required autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="http://localhost:…/callback?code=…">
         <p class="hint">After sign-in, the browser lands on a localhost page that may not load. Copy its full address.</p>
-        <div class="go"><button class="btn primary" id="signin-submit" type="button">Complete sign-in</button></div></div></div>
+        <div class="go"><button class="btn primary" id="signin-submit" type="submit">Complete sign-in</button></div></div></form>
     </div>
   </div>
   <div class="m-f">
