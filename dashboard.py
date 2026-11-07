@@ -720,7 +720,6 @@ class Dashboard:
                         self.speeds_ready = True
                     except OSError as error:
                         print(f"Turn speed table unavailable: {type(error).__name__}", file=sys.stderr, flush=True)
-                self.chunk_index.prune()
                 imported, self.deferred_oversize_traces = traces.ingest_logs(
                     self.db, self.logs, self.state, self.record_speeds if self.speeds_ready else None,
                     self.chunk_index)
@@ -1231,7 +1230,7 @@ class Dashboard:
             if share < DISK_WARN_FREE:
                 issues.append({"kind": "trace_storage_low", "severity": "error" if share < DISK_CRITICAL_FREE else "warning",
                                "message": f"Trace storage is {round((1 - share) * 100)}% full ({free / 2**30:.1f} GiB free). "
-                                          "Full traces are kept 14 days; shorten that if the disk keeps filling."})
+                                          "Traces are kept forever, so grow the disk or delete old traces before it fills."})
         accounts = [account for account in snapshot.get("accounts", []) if account.get("enabled")]
         for provider in sorted({account["provider"] for account in accounts}):
             members = [account for account in accounts if account["provider"] == provider]

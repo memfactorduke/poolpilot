@@ -58,10 +58,8 @@ ALTER TABLE poolpilot.traces MODIFY SETTING
 -- Trace bodies compress about 4x with ZSTD against 1.3x with the default LZ4. Existing parts recompress as they merge.
 ALTER TABLE poolpilot.traces MODIFY COLUMN trace String CODEC(ZSTD(3));
 
--- Keep full bodies 14 days. Whole parts are dropped, which needs no merge memory. trace_metadata has no TTL, so
--- stats, routing history and alerts outlive the bodies.
-ALTER TABLE poolpilot.traces MODIFY SETTING ttl_only_drop_parts = 1;
-ALTER TABLE poolpilot.traces MODIFY TTL toDateTime(started_at) + INTERVAL 14 DAY SETTINGS materialize_ttl_after_modify = 0;
+-- Full bodies are kept forever. Hubs that used to expire them after 14 days drop the TTL:
+ALTER TABLE poolpilot.traces REMOVE TTL;
 
 -- The dashboard warns before the data disk fills.
 GRANT SELECT ON system.disks TO poolpilot_traces;
@@ -81,14 +79,11 @@ CREATE TABLE IF NOT EXISTS poolpilot.trace_chunks
 ENGINE = ReplacingMergeTree
 PARTITION BY stored_on
 ORDER BY hash
-TTL stored_on + INTERVAL 18 DAY
-SETTINGS ttl_only_drop_parts = 1, index_granularity = 64;
+SETTINGS index_granularity = 64;
 GRANT SELECT, INSERT, CREATE TABLE ON poolpilot.trace_chunks TO poolpilot_traces;
-
--- Chunked rows are small, so the TTL can delete single rows. A merged part would otherwise keep old rows until its
--- newest row expired, after their chunks are gone. Chunks are kept 18 days: the 14-day trace TTL, the 2 days a
--- chunk can be shared for, and 2 days' slack. Lengthening the trace TTL means lengthening this one and TRACE_DAYS.
-ALTER TABLE poolpilot.traces MODIFY SETTING ttl_only_drop_parts = 0;
+-- Chunks are kept forever like the traces that point at them. A trace can point at any chunk ever stored, so never
+-- give trace_chunks a TTL on its own. Hubs whose chunks expired after 18 days drop the TTL:
+ALTER TABLE poolpilot.trace_chunks REMOVE TTL;
 
 -- Converting traces stored whole before chunking: `dashboard.py <config> --compact-traces` rewrites them one data
 -- part at a time and deletes the whole copies. It needs, while it runs:
