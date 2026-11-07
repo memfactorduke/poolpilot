@@ -1221,9 +1221,9 @@ async function useReset(account) {
   renderInspector();
   try {
     const result = await request(`/api/accounts/${account.id}/reset`, {}, 90000);
-    notice(`${result.message} ${result.available ? `${plural(result.available, "banked reset")} left.` : "No banked resets left."}`);
+    notice(`${result.message} ${result.available ? `${plural(result.available, "banked reset")} left.` : "No banked resets left."}`, "success");
     await settle(result.settle);
-  } catch (error) { notice(error.message); }
+  } catch (error) { notice(error); }
   finally { resetBusy = null; renderInspector(); }
 }
 
@@ -1238,9 +1238,9 @@ async function toggleReserve(id) {
   let result = null;
   try {
     result = await request(`/api/accounts/${id}/reserve`, {reserve});
-    notice(`${account.label} moved to ${reserve ? "reserve" : "the regular pool"}.`);
+    notice(`${account.label} moved to ${reserve ? "reserve" : "the regular pool"}.`, "success");
   } catch (error) {
-    notice(error.message);
+    notice(error);
   }
   pendingReserve.delete(id);
   const current = findAccount(id);
@@ -1345,7 +1345,7 @@ async function setFallback(enabled) {
       : "Ultrafast requests will be rejected when they can't be served.");
   } catch (error) {
     snapshot.speed_policy = previous;
-    notice(`${error.message} Try again when the policy is available.`);
+    notice(`${error.message} Try again when the policy is available.`, "error");
   } finally {
     modelView.fallback = null;
     renderModels();
@@ -1486,7 +1486,7 @@ function toggleModel(provider, id, model, toggle) {
     }
     pendingModels.delete(key);
     if (result) {
-      notice(`${model.display_name || id} ${enabled ? "is on" : "is off"} for every device.`);
+      notice(`${model.display_name || id} ${enabled ? "is on" : "is off"} for every device.`, "success");
     } else {
       await refresh(true);
       notice(failure?.status === 409
@@ -1576,7 +1576,7 @@ function loadTimeline(force) {
       }
       timelineEvents = events;
       timelineLoadedAt = Date.now();
-    } catch (error) { notice(`Could not refresh the sign-in timeline. ${error.message}`); }
+    } catch (error) { notice(`Could not refresh the sign-in timeline. ${error.message}`, "error"); }
     finally {
       historyView.timelineRequest = null;
       element("timeline").removeAttribute("aria-busy");
@@ -1744,7 +1744,7 @@ function loadHistory(append) {
     } catch (error) {
       if (generation !== historyGeneration) return;
       element("history-status").textContent = `Could not load ${append ? "earlier " : ""}activity. Try again.`;
-      notice(`Could not load sign-in activity. ${error.message}`);
+      notice(`Could not load sign-in activity. ${error.message}`, "error");
     } finally {
       if (generation === historyGeneration) {
         historyView.pending = null;
@@ -1953,7 +1953,7 @@ async function loadTraces(append, quiet) {
     if (rows.length) traceCursor = rows.at(-1).trace_id;
     if (!append && !rows.length) target.append(h("tr", {}, h("td", {class: "empty", colspan: 7, text: "No matching traces."})));
     more.hidden = rows.length < 50;
-  } catch (error) { if (!quiet) notice(error.message); }
+  } catch (error) { if (!quiet) notice(error); }
   finally { if (generation === traceGeneration) more.disabled = false; }
 }
 
@@ -2676,7 +2676,7 @@ element("signin").addEventListener("close", async () => {
     notice("Sign-in is finishing on the proxy host. The account list will update when it is ready.");
   } else if (session) {
     try { await queueSignIn(() => request(`/api/reauth/${session.id}/cancel`, {})); }
-    catch (error) { notice(error.message); }
+    catch (error) { notice(error); }
   }
   refresh();
 });
