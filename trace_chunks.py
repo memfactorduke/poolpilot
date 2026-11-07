@@ -7,9 +7,8 @@ way wherever it appears. Each distinct chunk is stored once in `trace_chunks`, a
 hashes of its chunks. Joining the chunks gives back the exact bytes. On the hub this stores about a tenth of what
 compressing whole traces did.
 
-A local SQLite index remembers which chunks ClickHouse holds, so ingestion never has to ask it. A trace only reuses
-chunks stored at most REUSE_DAYS before it, and chunks are kept CHUNK_DAYS, so every chunk outlives the traces
-that point to it. A chunk still in use after REUSE_DAYS is stored again.
+A local SQLite index remembers which chunks ClickHouse holds, so ingestion never has to ask it. Traces and chunks
+are kept forever, so a trace can point at any chunk ever stored.
 """
 
 import base64
@@ -23,9 +22,6 @@ import time
 import zlib
 
 CHUNK_TABLE = "trace_chunks"
-TRACE_DAYS = 14  # the traces table's TTL
-REUSE_DAYS = 2
-CHUNK_DAYS = TRACE_DAYS + REUSE_DAYS + 2  # two days' slack for TTL merges that run late
 MIN_CHUNK = 2048
 MAX_CHUNK = 1 << 20
 CUT_MASK = 7  # cut at about one in eight boundaries past MIN_CHUNK
@@ -44,8 +40,7 @@ CREATE TABLE IF NOT EXISTS {CHUNK_TABLE} (
 ) ENGINE = ReplacingMergeTree
 PARTITION BY stored_on
 ORDER BY hash
-TTL stored_on + INTERVAL {CHUNK_DAYS} DAY
-SETTINGS ttl_only_drop_parts = 1, index_granularity = 64
+SETTINGS index_granularity = 64
 """
 
 
@@ -95,17 +90,14 @@ class ChunkIndex:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS chunks (hash TEXT PRIMARY KEY, stored_on TEXT NOT NULL) "
                         "WITHOUT ROWID")
-        self.pruned = None
 
-    def reusable(self, hashes, day):
-        """The hashes stored recently enough for a trace from `day` to point at."""
-        oldest = (day - dt.timedelta(days=REUSE_DAYS)).isoformat()
+    def reusable(self, hashes):
+        """The hashes ClickHouse already holds."""
         hashes, found = list(hashes), set()
         for index in range(0, len(hashes), _LOOKUP_BATCH):
             batch = hashes[index:index + _LOOKUP_BATCH]
             found.update(row[0] for row in self.db.execute(
-                f"SELECT hash FROM chunks WHERE stored_on >= ? AND hash IN ({','.join('?' * len(batch))})",
-                (oldest, *batch)))
+                f"SELECT hash FROM chunks WHERE hash IN ({','.join('?' * len(batch))})", batch))
         return found
 
     def remember(self, hashes, day):
@@ -114,23 +106,13 @@ class ChunkIndex:
                 "INSERT INTO chunks VALUES (?, ?) ON CONFLICT(hash) DO UPDATE SET stored_on = "
                 "max(stored_on, excluded.stored_on)", [(value, day.isoformat()) for value in hashes])
 
-    def prune(self, today=None):
-        """Forget chunks ClickHouse has dropped. Runs at most once a day."""
-        today = today or dt.date.today()
-        if self.pruned == today:
-            return
-        with self.db:
-            self.db.execute("DELETE FROM chunks WHERE stored_on < ?",
-                            ((today - dt.timedelta(days=CHUNK_DAYS - 1)).isoformat(),))
-        self.pruned = today
-
 
 def store(db, index, raw, started_at):
     """Save the chunks of `raw` that ClickHouse doesn't hold yet. Returns the trace's chunk hashes in order."""
     day = _day(started_at)
     pieces = split(raw)
     hashes = [digest(piece) for piece in pieces]
-    have = index.reusable(set(hashes), day)
+    have = index.reusable(set(hashes))
     new = {}
     for value, piece in zip(hashes, pieces):
         if value not in have:
@@ -335,7 +317,7 @@ def _compact_batch(db, index, ids, meta_columns, insert, sliced=False):
         for trace_id in ids:
             try:
                 bodies_read.append((trace_id, _read_sliced(db, trace_id)))
-            except OSError:  # too big for ClickHouse's memory cap even in slices: it stays whole until its TTL
+            except OSError:  # too big for ClickHouse's memory cap even in slices: it stays whole
                 pass
     else:
         raw = db.query("SELECT trace_id, base64Encode(trace) FROM traces WHERE trace_id IN {ids:Array(String)} AND "

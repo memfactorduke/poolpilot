@@ -158,17 +158,13 @@ class StoreTest(unittest.TestCase):
         self.assertLess(sum(map(len, self.db.chunks.values())) - stored, len(second) * 0.15)
         self.assertEqual(bodies(self.db, ["1" * 64, "2" * 64, "not-an-id"]), {"1" * 64: first, "2" * 64: second})
 
-    def test_chunks_older_than_the_reuse_window_are_stored_again(self):
+    def test_chunks_are_reused_however_old_they_are(self):
         raw = conversation(10)
-        self.save("1" * 64, raw, "2026-11-01 23:59:59.000")
+        self.save("1" * 64, raw, "2026-01-01 23:59:59.000")
         inserts = self.db.chunk_inserts
-        self.save("2" * 64, raw, f"2026-11-0{1 + trace_chunks.REUSE_DAYS} 08:00:00.000")
-        self.assertEqual(self.db.chunk_inserts, inserts, "inside the window: nothing new")
-        self.save("3" * 64, raw, f"2026-11-0{2 + trace_chunks.REUSE_DAYS} 08:00:00.000")
-        self.assertEqual(self.db.chunk_inserts, inserts + 1, "past the window: stored again")
-        self.index.prune(dt.date(2026, 11, 4) + dt.timedelta(days=trace_chunks.CHUNK_DAYS))
-        self.assertEqual(self.index.reusable(set(self.db.chunks), dt.date(2026, 11, 4)), set(),
-                         "ClickHouse has dropped them, so the index forgets them")
+        self.save("2" * 64, raw, "2026-11-06 08:00:00.000")
+        self.assertEqual(self.db.chunk_inserts, inserts)
+        self.assertEqual(bodies(self.db, ["2" * 64]), {"2" * 64: raw})
 
     def test_a_dropped_chunk_reads_as_a_gap_instead_of_failing(self):
         raw = conversation(40)
