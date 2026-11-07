@@ -498,15 +498,17 @@ function renderIssuesPop(list = issues()) {
   const pop = element("issues-pop");
   if (pop.hidden) return;
   const focused = pop.contains(document.activeElement) ? document.activeElement.id : null;
+  const scroll = pop.scrollTop;
   const rows = list.map((item) => h("li", {class: `ipop-item ${item.tone}`},
     h("span", {class: "ipop-ic"}, icon(item.icon, "i xs")),
     h("p", {class: "ipop-txt"}, h("b", {text: item.title}), ` ${item.text}`),
-    item.action ? h("button", {class: "btn sm", type: "button", id: item.action.id ? `issue-${item.action.id}` : null,
+    item.action ? h("button", {class: "btn sm", type: "button", id: `issue-${item.action.id || item.action.label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
       onclick: () => { closeIssues(); item.action.run(); }}, item.action.label) : null));
   pop.replaceChildren(
     h("div", {class: "ipop-head"}, list.length ? plural(list.length, "issue") : "Nothing needs attention"),
     list.length ? h("ul", {class: "ipop-list"}, ...rows) : h("p", {class: "ipop-empty", text: "Every pool is serving and the hub is reachable."}));
-  if (focused) document.getElementById(focused)?.focus({preventScroll: true});
+  pop.scrollTop = scroll;
+  if (focused) (document.getElementById(focused) ?? pop).focus({preventScroll: true});
 }
 
 function openIssues() {
@@ -536,14 +538,28 @@ function windowTitle(name) {
   return name === "Session" ? "Session · 5 h" : name === "Weekly" ? "Weekly" : `${name} weekly`;
 }
 
+function poolTime(date, prefix = "", recent = "") {
+  return h("span", {dataset: {poolTime: date.toISOString(), prefix, recent}, title: when(date),
+    text: `${prefix}${recent && Date.now() - date < 120000 ? recent : relative(date)}`});
+}
+
+function tickPoolTimes() {
+  if (element("pool").hidden) return;
+  for (const node of document.querySelectorAll("#pool [data-pool-time], #inspector [data-pool-time]")) {
+    const date = new Date(node.dataset.poolTime);
+    node.textContent = `${node.dataset.prefix}${node.dataset.recent && Date.now() - date < 120000 ? node.dataset.recent : relative(date)}`;
+  }
+}
+setInterval(tickPoolTimes, 5000);
+
 function windowCell(window, wide) {
   const next = window.next;
   let line = "No reset reported";
   if (next) {
     const {account, window: own} = next;
     line = own.left <= 0
-      ? [`${account.label} back `, relative(own.reset), " ", h("span", {class: "muted", text: `· ${when(own.reset)}`})]
-      : [`${account.label} +${Math.round(100 - own.left)}% `, relative(own.reset), " ", h("span", {class: "muted", text: `· ${when(own.reset)}`})];
+      ? [`${account.label} back `, poolTime(own.reset), " ", h("span", {class: "muted", text: `· ${when(own.reset)}`})]
+      : [`${account.label} +${Math.round(100 - own.left)}% `, poolTime(own.reset), " ", h("span", {class: "muted", text: `· ${when(own.reset)}`})];
   }
   return h("div", {class: `win ${wide ? "wide" : ""}`.trim()},
     h("div", {class: "k"}, h("span", {text: windowTitle(window.name)})),
@@ -676,7 +692,7 @@ function renderHub() {
   element("stat-requests").replaceChildren(totals ? formatCount(totals.requests) : "—");
   element("stat-errors").className = `v num ${rate > 2 ? "bad-text" : ""}`.trim();
   element("stat-errors").replaceChildren(totals ? formatCount(totals.errors) : "—", totals?.requests ? h("small", {text: `${rate.toFixed(1)}%`}) : null);
-  element("stat-last").replaceChildren(totals?.last ? relative(toDate(totals.last)) : "—");
+  element("stat-last").replaceChildren(totals?.last ? poolTime(toDate(totals.last)) : "—");
   element("hub-footer").replaceChildren(
     h("span", {}, h("span", {class: `chk ${snapshot.proxy_ok ? "" : "bad"}`.trim()}, icon(snapshot.proxy_ok ? "check" : "x", "i")), snapshot.proxy_ok ? "Proxy" : "Proxy down"),
     h("span", {}, h("span", {class: `chk ${snapshot.trace_storage_ok && !routingFailed ? "" : "warn"}`.trim()}, icon(snapshot.trace_storage_ok && !routingFailed ? "check" : "x", "i")),
@@ -703,9 +719,9 @@ function renderDevices() {
   }
   const cards = groups.slice(0, 6).map((group) => {
     const seen = group.device.key === "untracked" ? "" : group.device.self ? "this hub"
-      : Date.now() / 1000 - group.last_at < 120 ? "now" : relative(toDate(group.last_at));
+      : poolTime(toDate(group.last_at), "", "now");
     return h("div", {class: "dev", dataset: {device: group.device.key}},
-      h("div", {class: "dev-h"}, icon(deviceIcon(group.device), "i sm"), h("b", {text: group.device.name, title: group.device.key === "untracked" ? "Requests recorded before client tracking began" : group.device.key}), h("span", {class: "seen", text: seen})),
+      h("div", {class: "dev-h"}, icon(deviceIcon(group.device), "i sm"), h("b", {text: group.device.name, title: group.device.key === "untracked" ? "Requests recorded before client tracking began" : group.device.key}), h("span", {class: "seen"}, seen)),
       group.clients.map((client) => h("div", {class: "cli", dataset: {client: client.key}},
         h("span", {class: "ci"}, icon(appIcon(client.app), "i")), h("span", {class: "n", text: client.app}),
         h("span", {class: "sh", title: `${formatCount(client.requests)} requests`, text: total ? percent((client.requests / total) * 100) : ""}))));
@@ -716,10 +732,15 @@ function renderDevices() {
 
 function renderRoutingChrome() {
   const data = currentTraffic();
+  const loading = poolWindowLoads.has(routingWindow);
+  element("window-seg").setAttribute("aria-busy", String(loading));
   element("routing-meta").replaceChildren(...(data
     ? [`${routingWindow === "24h" ? "Last 24 hours" : "Last hour"} · `, h("span", {class: "mono", text: formatCount(data.total)}), ` ${data.total === 1 ? "request" : "requests"}`]
     : [routingFailed ? "Traffic unknown" : "Loading traffic…"]));
-  for (const button of element("window-seg").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.dataset.window === routingWindow));
+  for (const button of element("window-seg").querySelectorAll("button")) {
+    button.setAttribute("aria-pressed", String(button.dataset.window === routingWindow));
+    button.setAttribute("aria-busy", String(loading && button.dataset.window === routingWindow));
+  }
   const note = element("canvas-note");
   note.hidden = Boolean(data) || !routingFailed;
   note.textContent = `Traffic data unavailable${routingFailedSince ? ` since ${clockTime(routingFailedSince)}` : ""}. Routing still works; this view can't show it right now.`;
@@ -763,7 +784,13 @@ function drawWires() {
   const canvas = element("canvas");
   const wires = element("wires");
   const labels = element("wire-labels");
-  if (!snapshot || element("pool").hidden || getComputedStyle(wires).display === "none") return;
+  if (!snapshot || element("pool").hidden) return;
+  const highlight = selectedClients();
+  const rows = [...element("devices").querySelectorAll(".cli")];
+  for (const row of rows) row.classList.toggle("hl", highlight.has(row.dataset.client));
+  for (const card of element("devices").querySelectorAll(".dev")) card.classList.toggle("hl", Boolean(card.querySelector(".cli.hl")));
+  element("devices").classList.toggle("dim", Boolean(selectedAccount) && highlight.size > 0);
+  if (getComputedStyle(wires).display === "none") return;
   const box = canvas.getBoundingClientRect();
   const rel = (target) => {
     const rect = target.getBoundingClientRect();
@@ -775,7 +802,6 @@ function drawWires() {
   const paths = [];
   const ports = [];
   const tags = [];
-  const highlight = selectedClients();
   // A negative delay keeps the dash phase continuous across the 15-second re-render.
   const phase = `${-(Date.now() % 2800)}ms`;
   const wire = (className, points, width, lit) => paths.push(svg("path", {class: `w ${className}${lit ? " hl" : ""}`, d: pathData(points), "stroke-width": width.toFixed(2)}));
@@ -864,7 +890,6 @@ function drawWires() {
     });
   }
 
-  const rows = [...element("devices").querySelectorAll(".cli")];
   const total = currentTraffic()?.total || 0;
   const split = clientProviderRequests();
   const fanned = new Map();
@@ -897,9 +922,6 @@ function drawWires() {
     flow(points, width, false, lit);
     ports.push(svg("circle", {class: "port", cx: hub.r, cy: y1, r: 2.6}), svg("circle", {class: "port", cx: card.l, cy: target.cy, r: 3.5}));
   }
-  for (const row of rows) row.classList.toggle("hl", highlight.has(row.dataset.client));
-  for (const card of element("devices").querySelectorAll(".dev")) card.classList.toggle("hl", Boolean(card.querySelector(".cli.hl")));
-  element("devices").classList.toggle("dim", Boolean(selectedAccount) && highlight.size > 0);
   wires.replaceChildren(...paths, ...ports);
   wires.classList.toggle("dim", Boolean(selectedAccount));
   labels.replaceChildren(...tags);
@@ -914,7 +936,7 @@ function quotaBlock(window) {
   return h("div", {class: "qw"},
     h("div", {class: "qw-top"}, h("b", {text: windowTitle(window.name)}), h("span", {class: "val num"}, percent(window.left), h("small", {text: " left"}))),
     h("div", {class: "bar"}, h("i", {class: low ? "low" : "", vars: {"--w": `${window.left}%`}})),
-    h("div", {class: "qw-r"}, h("span", {text: window.reset ? `Resets ${relative(window.reset)}` : "No reset reported"}), h("span", {class: "mono", text: window.reset ? when(window.reset) : ""})));
+    h("div", {class: "qw-r"}, window.reset ? poolTime(window.reset, "Resets ") : h("span", {text: "No reset reported"}), h("span", {class: "mono", text: window.reset ? when(window.reset) : ""})));
 }
 
 function callout(tone, iconName, title, text) {
@@ -926,14 +948,15 @@ function openInspector(id) {
   if (!account) return;
   const opening = selectedAccount !== id;
   selectedAccount = id;
+  if (opening) resetArmed = null;
   if (element("pool").hidden) location.hash = "pool";
   for (const button of document.querySelectorAll(".acct")) button.setAttribute("aria-pressed", String(button.dataset.account === id));
   renderInspector();
   element("inspector").classList.add("open");
   document.body.classList.add("inspecting");
   if (opening) {
+    element("inspector").querySelector(".insp-b").scrollTop = 0;
     element("inspector").focus({preventScroll: true});
-    loadActivity(id);
   }
   scheduleWires();
   setTimeout(scheduleWires, 320);
@@ -943,6 +966,7 @@ function closeInspector() {
   if (!selectedAccount) return;
   const previous = selectedAccount;
   selectedAccount = null;
+  resetArmed = null;
   element("inspector").classList.remove("open");
   document.body.classList.remove("inspecting");
   for (const button of document.querySelectorAll(".acct")) button.setAttribute("aria-pressed", "false");
@@ -957,6 +981,9 @@ function renderInspector() {
     if (selectedAccount) closeInspector();
     return;
   }
+  const inspector = element("inspector");
+  const focused = inspector.contains(document.activeElement) ? document.activeElement.id : null;
+  const scroll = inspector.querySelector(".insp-b")?.scrollTop ?? 0;
   const state = accountState(account);
   const name = providerInfo(account.provider).name;
   const summary = pool(account.provider);
@@ -998,7 +1025,7 @@ function renderInspector() {
   const clients = new Map((currentTraffic()?.clients ?? []).map((client) => [client.key, client]));
   const movable = !["signin", "down"].includes(state);
   const reserveButton = movable ? h("button", {class: "btn", type: "button", id: `inspector-${account.id}-reserve`, "aria-pressed": String(account.reserve),
-    "aria-busy": pendingReserve.has(account.id) ? "true" : null, onclick: () => toggleReserve(account.id)},
+    "aria-busy": pendingReserve.has(account.id) ? "true" : null, disabled: pendingReserve.has(account.id), onclick: () => toggleReserve(account.id)},
     icon("archive", "i sm"), account.reserve ? "Move to regular" : "Move to reserve") : null;
   const openHistory = () => { historyQuery = account.id; historyPaged = false; };
   const resetButton = bankedResets(account) && !["signin", "off"].includes(state) ? resetControl(account, state) : null;
@@ -1006,7 +1033,7 @@ function renderInspector() {
   element("inspector").replaceChildren(
     h("div", {class: "insp-h"},
       h("div", {class: "insp-top"}, glyph(account.provider, "tiny"), `${name} account`,
-        h("button", {class: "btn ghost sm icon", type: "button", "aria-label": "Close inspector", onclick: closeInspector}, icon("x", "i sm"))),
+        h("button", {class: "btn ghost sm icon", type: "button", id: "close-inspector", "aria-label": "Close inspector", onclick: closeInspector}, icon("x", "i sm"))),
       h("div", {class: "insp-title"}, h("span", {class: `sdot ${state}`}), h("h2", {text: account.label}),
         h("span", {class: `chip ${state}`, text: STATE_LABEL[state]}),
         account.ultrafast ? h("span", {class: "uf wide", title: ULTRAFAST_SOURCE[account.ultrafast_source] || "Ultrafast account"}, icon("bolt", ""), "Ultrafast") : null),
@@ -1021,16 +1048,16 @@ function renderInspector() {
       h("div", {class: "isec"}, h("h3", {text: "Account"}),
         h("dl", {class: "kv"},
           h("dt", {text: "Traffic"}), h("dd", {}, !currentTraffic() ? h("span", {class: "muted", text: "Unknown"}) : usage ? `${percent(share)} of ${name} requests` : "No requests"),
-          canSignIn ? [h("dt", {text: "Last sign-in"}), h("dd", {}, lastSignIn ? `${when(lastSignIn)} · ${relative(lastSignIn)}` : h("span", {class: "muted", text: "Not recorded yet"}))] : null,
+          canSignIn ? [h("dt", {text: "Last sign-in"}), h("dd", {}, lastSignIn ? [when(lastSignIn), " · ", poolTime(lastSignIn)] : h("span", {class: "muted", text: "Not recorded yet"}))] : null,
           h("dt", {text: "Access token"}), h("dd", {}, state === "signin" ? h("span", {class: "bad-text", text: "Rejected by the provider"})
-            : expiry ? h("span", {class: expiry < new Date() ? "bad-text" : "", text: `${expiry < new Date() ? "Expired" : "Expires"} ${when(expiry)} · ${relative(expiry)}`}) : h("span", {class: "muted", text: "Unknown"})),
+            : expiry ? h("span", {class: expiry < new Date() ? "bad-text" : ""}, `${expiry < new Date() ? "Expired" : "Expires"} ${when(expiry)} · `, poolTime(expiry)) : h("span", {class: "muted", text: "Unknown"})),
           canSignIn ? [h("dt", {text: "Sign-ins · 30 days"}), h("dd", {class: "num", text: String(account.auth?.reauth_count_30d ?? 0)})] : null,
           account.provider === "codex" ? [h("dt", {text: "Banked resets"}), h("dd", {}, resetLine(account))] : null,
           h("dt", {text: "Models"}), h("dd", {}, `${offered.length} offered`, catalog.length ? h("span", {class: "muted", text: `· ${onCount} on in the catalog`}) : null)),
         offered.length ? h("div", {class: "modelchips"}, offered.slice(0, 24).map((model) => h("span", {class: enabled.get(model) === false ? "off" : "", text: model})),
           offered.length > 24 ? h("span", {text: `+${offered.length - 24}`}) : null) : null),
       h("div", {class: "isec"}, h("h3", {text: routingWindow === "24h" ? "Last 24 hours" : "Last hour"}),
-        !currentTraffic() ? h("p", {class: "note-p", text: "Traffic data is unavailable right now."})
+        !currentTraffic() ? h("p", {class: "note-p", text: poolWindowLoads.has(routingWindow) ? "Loading traffic…" : "Traffic data is unavailable right now."})
           : usage ? [
             h("div", {class: "stats three"},
               h("div", {class: "stat"}, h("div", {class: "k", text: "Requests"}), h("div", {class: "v num", text: formatCount(usage.requests)})),
@@ -1043,34 +1070,53 @@ function renderInspector() {
                 h("span", {class: "muted dname", text: `${client.device.name} · ${formatCount(edge.requests)}`}));
             })) : null,
           ] : h("p", {class: "note-p", text: state === "reserve" ? "No requests. Reserve accounts wait until regular accounts run out." : `No requests in the ${windowWords()}.`})),
-      canSignIn ? h("div", {class: "isec"}, h("h3", {}, h("span", {text: "Recent sign-in activity"}), h("a", {href: "#signins", class: "muted", onclick: openHistory}, "View all")),
+      canSignIn ? h("div", {class: "isec"}, h("h3", {}, h("span", {text: "Recent sign-in activity"}), h("a", {href: "#signins", id: "inspector-view-activity", class: "muted", onclick: openHistory}, "View all")),
         h("div", {id: "inspector-activity"}, activityList(account.id))) : null),
     h("div", {class: "insp-f"},
       resetButton,
       canSignIn ? h("button", {class: `btn ${state === "signin" ? "primary" : ""}`.trim(), type: "button", id: `inspector-${account.id}-signin`, onclick: () => openSignIn(account)}, icon("key", "i sm"), "Sign in again") : null,
       reserveButton,
-      canSignIn ? h("a", {class: "btn fit", href: "#signins", onclick: openHistory}, icon("history", "i sm"), "History") : null,
+      canSignIn ? h("a", {class: "btn fit", id: "inspector-history", href: "#signins", onclick: openHistory}, icon("history", "i sm"), "History") : null,
       !canSignIn && !movable ? h("p", {class: "note-p", text: "Fix this account on the hub; it has no actions here."}) : null));
+  inspector.querySelector(".insp-b").scrollTop = scroll;
+  if (focused) {
+    const target = element(focused);
+    (target && !target.disabled ? target : inspector).focus({preventScroll: true});
+  }
+  if (canSignIn) loadActivity(account.id);
 }
 
 function activityList(id) {
   const cached = activityCache.get(id);
-  if (!cached) return h("p", {class: "note-p", text: "Loading…"});
+  if (!cached) return h("p", {class: "note-p", role: "status", text: "Loading sign-in activity…"});
+  if (cached.error) return h("div", {},
+    h("p", {class: "note-p", role: "status", text: "Could not load sign-in activity."}),
+    h("button", {class: "btn sm", id: "inspector-retry-activity", type: "button", onclick: () => loadActivity(id, true)}, "Try again"));
   const events = cached.events.filter((event) => !isTokenUpdate(event));
   if (!events.length) return h("p", {class: "note-p", text: "No sign-in activity recorded for this account."});
   return h("div", {class: "mini-ev"}, events.slice(0, 5).map((event) => h("div", {},
     h("i", {class: `evd ${eventTone(event)}`}), h("span", {text: historyEvent(event)}), h("span", {class: "muted", text: when(toDate(event.occurred_at))}))));
 }
 
-async function loadActivity(id) {
+const poolActivityLoads = new Set();
+async function loadActivity(id, retry = false) {
   const cached = activityCache.get(id);
-  if (cached && Date.now() - cached.at < 60000) return;
+  if (poolActivityLoads.has(id) || (cached && !retry && Date.now() - cached.at < 60000)) return;
+  poolActivityLoads.add(id);
+  if (!cached || cached.error) {
+    activityCache.delete(id);
+    if (selectedAccount === id) {
+      const retryFocused = document.activeElement?.id === "inspector-retry-activity";
+      element("inspector-activity")?.replaceChildren(activityList(id));
+      if (retryFocused) element("inspector-view-activity")?.focus({preventScroll: true});
+    }
+  }
   try {
     const events = await request(`/api/auth/history?${new URLSearchParams({account: id, before: 0})}`);
     activityCache.set(id, {at: Date.now(), events});
   } catch {
-    activityCache.set(id, {at: Date.now(), events: []});
-  }
+    activityCache.set(id, {at: Date.now(), error: true});
+  } finally { poolActivityLoads.delete(id); }
   if (selectedAccount === id) element("inspector-activity")?.replaceChildren(activityList(id));
 }
 
@@ -1099,8 +1145,8 @@ function resetControl(account, state) {
   const button = h("button", {
     class: `btn reset${armed || state === "limit" ? " primary" : ""}`, type: "button", id: `inspector-${account.id}-reset`,
     title: `Puts ${account.label}'s usage limits back to full now. Uses 1 of ${plural(resets.available, "banked reset")}; it never buys one.`,
-    disabled: busy, onclick: () => useReset(account),
-  }, icon("reset", "i sm"), busy ? "Resetting…" : armed ? `Confirm: use 1 of ${resets.available}` : `Use reset (${resets.available})`);
+    disabled: Boolean(resetBusy), "aria-busy": busy ? "true" : null, onclick: () => useReset(account),
+  }, icon("reset", "i sm"), busy ? "Resetting…" : resetBusy ? "Reset in progress…" : armed ? `Confirm: use 1 of ${resets.available}` : `Use reset (${resets.available})`);
   return button;
 }
 
@@ -1118,7 +1164,7 @@ async function useReset(account) {
   try {
     const result = await request(`/api/accounts/${account.id}/reset`, {}, 90000);
     notice(`${result.message} ${result.available ? `${plural(result.available, "banked reset")} left.` : "No banked resets left."}`);
-    settle(result.settle);
+    await settle(result.settle);
   } catch (error) { notice(error.message); }
   finally { resetBusy = null; renderInspector(); }
 }
@@ -1953,12 +1999,30 @@ async function refresh(statusOnly = false) {
   }
 }
 
-element("window-seg").addEventListener("click", async (event) => {
+const poolWindowLoads = new Map();
+element("window-seg").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-window]");
-  if (!button || button.dataset.window === routingWindow) return;
-  routingWindow = button.dataset.window;
-  renderRoutingChrome();
-  if (!traffic[routingWindow]) await loadTraffic();
+  if (!button) return;
+  const window = button.dataset.window;
+  routingWindow = window;
+  if (!traffic[window] && !poolWindowLoads.has(window)) {
+    const loading = request(`/api/routing?window=${window}`).then((data) => {
+      traffic[window] = data;
+      if (data.hub_device) hubDeviceName = data.hub_device;
+      if (routingWindow === window) { routingFailed = false; routingFailedSince = null; }
+    }).catch(() => {
+      if (routingWindow === window) { routingFailed = true; routingFailedSince ??= new Date(); }
+    }).finally(() => {
+      poolWindowLoads.delete(window);
+      if (page === "pool") renderPage();
+    });
+    poolWindowLoads.set(window, loading);
+    routingFailed = false;
+    routingFailedSince = null;
+  } else if (traffic[window]) {
+    routingFailed = false;
+    routingFailedSince = null;
+  }
   renderPage();
 });
 element("health").addEventListener("click", () => {
@@ -1967,9 +2031,34 @@ element("health").addEventListener("click", () => {
 document.addEventListener("pointerdown", (event) => {
   if (!event.target.closest("#issues-pop, #health")) closeIssues();
 });
+let poolCopyTimer;
 element("copy-endpoint").addEventListener("click", async () => {
-  try { await navigator.clipboard.writeText(snapshot?.inference_url ?? ""); notice("Inference endpoint copied."); }
-  catch { notice("Copying isn't available in this browser."); }
+  const button = element("copy-endpoint");
+  const endpoint = snapshot?.inference_url;
+  if (!endpoint || button.disabled) return;
+  clearTimeout(poolCopyTimer);
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  try {
+    await navigator.clipboard.writeText(endpoint);
+    button.replaceChildren(icon("check", "i sm"));
+    button.setAttribute("aria-label", "Inference endpoint copied");
+    button.title = "Copied";
+    notice("Inference endpoint copied.");
+  } catch {
+    button.replaceChildren(icon("x", "i sm"));
+    button.setAttribute("aria-label", "Copy failed. Try again.");
+    button.title = "Copy failed. Try again.";
+    notice("Copying isn't available in this browser.");
+  } finally {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+    poolCopyTimer = setTimeout(() => {
+      button.replaceChildren(icon("copy", "i sm"));
+      button.setAttribute("aria-label", "Copy inference endpoint");
+      button.title = "Copy inference endpoint";
+    }, 2000);
+  }
 });
 // Re-reads the status until the hub's inventory pass `target` is done, so a change the hub applies on
 // that pass shows the moment it lands instead of on the next 15-second poll.
