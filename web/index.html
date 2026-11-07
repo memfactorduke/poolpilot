@@ -245,7 +245,8 @@
       <div class="bars-x" id="bars-x"></div>
     </div>
   </div>
-  <div class="card">
+  <div class="card trace-list-card" id="trace-list-card">
+    <p class="trace-status" id="trace-status" role="status" hidden>Loading traces…</p>
     <div class="tbl-wrap"><table class="tbl tr">
       <thead><tr><th class="w-time">Time</th><th>Model · path</th><th class="w-acct">Account</th><th class="w-code">Status</th><th class="w-tier">Tier · requested → upstream</th><th class="w-port">Transport</th><th class="w-client hide-md">Client</th></tr></thead>
       <tbody id="trace-rows"></tbody>
@@ -260,7 +261,7 @@
 <aside class="insp" id="inspector" aria-label="Account inspector" tabindex="-1"></aside>
 
 <div class="scrim" id="scrim"></div>
-<aside class="drawer" id="detail" aria-labelledby="detail-title" tabindex="-1">
+<aside class="drawer" id="detail" role="dialog" aria-modal="true" aria-labelledby="detail-title" tabindex="-1">
   <div class="dr-h">
     <div class="row"><span class="code" id="detail-code"><i></i><span></span></span><h2 id="detail-title">Trace</h2><button class="btn ghost sm icon" id="close-detail" type="button" aria-label="Close trace"><svg class="i sm" aria-hidden="true"><use href="#i-x"/></svg></button></div>
     <p class="muted mono small" id="detail-meta"></p>
