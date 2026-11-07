@@ -774,6 +774,7 @@ dialog.modal[open]::backdrop{animation:fadein .2s ease}
 .tier.fell b{font-weight:600}
 .fell-tag{margin-left:4px;padding:0 5px;border-radius:4px;font:600 10px var(--sans);letter-spacing:.02em;text-transform:uppercase;background:var(--amber-soft);border:1px solid var(--amber-line)}
 .fallback-ctl{display:flex;align-items:center;gap:8px;white-space:nowrap}
+.fallback-ctl[aria-busy=true]{cursor:progress;opacity:.75}
 .fallback-ctl .lead{color:var(--text-2)}
 .tbl th.num,.tbl td.num{text-align:right;font-variant-numeric:tabular-nums}
 .tbl td .served-off{color:var(--amber-text);font-weight:500}
