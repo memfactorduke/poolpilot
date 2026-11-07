@@ -1,60 +1,82 @@
-"""Store trace bodies as deduplicated chunks.
+"""Store trace bodies as deduplicated, compressed chunks.
 
-Most of a trace repeats earlier traces byte for byte. Coding agents resend the whole conversation on every turn,
-and the proxy logs a request once as the client sent it and again for each upstream attempt. So each body is cut
-into chunks at line and JSON boundaries chosen by the bytes just before them, which cuts the same content the same
-way wherever it appears. Each distinct chunk is stored once in `trace_chunks`, and a trace row keeps the ordered
-hashes of its chunks. Joining the chunks gives back the exact bytes. On the hub this stores about a tenth of what
-compressing whole traces did.
+Most of a trace repeats earlier traces. Coding agents resend the whole conversation on every turn, and the proxy
+logs a request once as the client sent it and again for each upstream attempt. So each body is cut into chunks,
+each distinct chunk is stored once in `trace_chunk_data`, and a trace row keeps the IDs of its chunks in order.
 
-A local SQLite index remembers which chunks ClickHouse holds, so ingestion never has to ask it. Traces and chunks
-are kept forever, so a trace can point at any chunk ever stored.
+- Text is cut at line and JSON boundaries chosen by the bytes just before them, which cuts the same content the
+  same way wherever it appears.
+- Long base64 runs (images, encrypted reasoning) are cut on their own, from the start of the run, so a repeated
+  image makes the same chunks whatever text comes before it.
+- PNG and JPEG images are re-encoded as AVIF where macOS `sips` is available, and the media type written just
+  before them is changed to match. They look the same but aren't pixel-exact. Everything else is kept byte for
+  byte.
+- Chunk IDs count up in the order chunks are first stored, and the table is sorted by ID, so chunks from the same
+  session sit together and compress well.
+
+A local SQLite index remembers which chunks ClickHouse holds and hands out IDs, so ingestion never has to ask
+ClickHouse. A chunk reaches ClickHouse before the index learns about it, so the index never points at nothing.
+
+Traces stored in an older format (whole bodies, or hash-keyed chunks in `trace_chunks`) are still read, and
+`convert()` rewrites them.
 """
 
 import base64
-import datetime as dt
+import binascii
+import collections
 import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
-import time
+import subprocess
+import tempfile
+import threading
 import zlib
 
-CHUNK_TABLE = "trace_chunks"
+CHUNK_TABLE = "trace_chunk_data"
+HASH_TABLE = "trace_chunks"  # the previous format: chunks keyed by hash, read until converted
 MIN_CHUNK = 2048
 MAX_CHUNK = 1 << 20
 CUT_MASK = 7  # cut at about one in eight boundaries past MIN_CHUNK
 WINDOW = 48  # bytes before a boundary that decide whether to cut there
+IMAGE_QUALITY = 80
 MISSING = b"\n[Part of this trace is no longer stored.]\n"
 # Boundaries: a line start, an object in a JSON array, and a JSON key (plain or inside an escaped JSON string).
 _BOUNDARY = re.compile(rb'(?<=\n)|(?<=[\[,])(?=\{")|(?=,")|(?=,\\")')
+_BLOB = re.compile(rb"[A-Za-z0-9+/=_-]{512,}")
+_IMAGE = re.compile(rb"(?:iVBORw0KGgo|/9j/)[A-Za-z0-9+/]{2000,}={0,2}")  # a PNG or JPEG blob, matched whole
+_MEDIA_TYPE = re.compile(rb"image/(?:png|jpeg|jpg)")
+_MEDIA_TYPE_REACH = 80  # how far before an image its media type can be
 _HEX = re.compile(r"[0-9a-f]{32}")
 _LOOKUP_BATCH = 500
+_FETCH_BATCH = 2000
+_IMAGE_CACHE_BYTES = 256 << 20
 
+# Granules and compressed blocks of about 1 MiB: bigger blocks compress better, and capping granules by bytes keeps
+# a read of one chunk, or a merge, from loading many 1 MiB image chunks at once.
 CREATE = f"""
 CREATE TABLE IF NOT EXISTS {CHUNK_TABLE} (
-    hash String,
-    stored_on Date,
-    data String CODEC(ZSTD(3))
-) ENGINE = ReplacingMergeTree
-PARTITION BY stored_on
-ORDER BY hash
-SETTINGS index_granularity = 64
+    id UInt64,
+    data String CODEC(ZSTD(9))
+) ENGINE = MergeTree
+ORDER BY id
+SETTINGS index_granularity_bytes = 1048576, min_compress_block_size = 1048576, merge_max_block_size = 64
 """
 
 
 def split(raw):
-    """Cut `raw` into chunks whose concatenation is `raw`. The same run of bytes is cut the same way anywhere."""
+    """Cut text into chunks whose concatenation is `raw`. The same run of bytes is cut the same way anywhere."""
     pieces, start = [], 0
     for boundary in _BOUNDARY.finditer(raw):
-        cut = boundary.start()
-        while cut - start > MAX_CHUNK:
+        cut_at = boundary.start()
+        while cut_at - start > MAX_CHUNK:
             pieces.append(raw[start:start + MAX_CHUNK])
             start += MAX_CHUNK
-        if cut - start >= MIN_CHUNK and zlib.crc32(raw[cut - WINDOW:cut]) & CUT_MASK == 0:
-            pieces.append(raw[start:cut])
-            start = cut
+        if cut_at - start >= MIN_CHUNK and zlib.crc32(raw[cut_at - WINDOW:cut_at]) & CUT_MASK == 0:
+            pieces.append(raw[start:cut_at])
+            start = cut_at
     while len(raw) - start > MAX_CHUNK:
         pieces.append(raw[start:start + MAX_CHUNK])
         start += MAX_CHUNK
@@ -63,13 +85,32 @@ def split(raw):
     return pieces
 
 
+def cut(raw, shrink=None):
+    """The chunks of a trace body. Blobs get chunks of their own, and an image is swapped for `shrink(blob)` when
+    that returns something."""
+    pieces, start = [], 0
+    for blob in _BLOB.finditer(raw):
+        run, before = blob.group(), raw[start:blob.start()]
+        if shrink and _IMAGE.fullmatch(run):
+            smaller = shrink(run)
+            if smaller:
+                run, before = smaller, _retype(before)
+        pieces += split(before)
+        pieces += [run[offset:offset + MAX_CHUNK] for offset in range(0, len(run), MAX_CHUNK)]
+        start = blob.end()
+    return pieces + split(raw[start:])
+
+
+def _retype(text):
+    """`text` with the media type just before an image changed to AVIF."""
+    found = list(_MEDIA_TYPE.finditer(text, max(0, len(text) - _MEDIA_TYPE_REACH)))
+    if not found:
+        return text
+    return text[:found[-1].start()] + b"image/avif" + text[found[-1].end():]
+
+
 def digest(piece):
-    return hashlib.blake2b(piece, digest_size=16).hexdigest()
-
-
-def _day(value):
-    """A date from a `YYYY-MM-DD…` timestamp string or a date."""
-    return value if isinstance(value, dt.date) else dt.date.fromisoformat(str(value)[:10])
+    return hashlib.blake2b(piece, digest_size=16).digest()
 
 
 def _tsv(value):
@@ -77,8 +118,64 @@ def _tsv(value):
             .replace(b"\t", b"\\t").replace(b"\n", b"\\n").replace(b"\r", b"\\r"))
 
 
+class ImageShrinker:
+    """Re-encodes base64 PNG and JPEG images as base64 AVIF with macOS `sips`, remembering recent results.
+
+    Returns None when the image can't be decoded, `sips` is missing or fails, or AVIF wouldn't be smaller. `sips`
+    encodes the same image to the same bytes, so a repeated image still deduplicates after a restart."""
+
+    def __init__(self, quality=IMAGE_QUALITY, budget=_IMAGE_CACHE_BYTES, sips=None):
+        self.quality, self.budget = quality, budget
+        self.sips = sips or shutil.which("sips") or ("/usr/bin/sips" if os.path.exists("/usr/bin/sips") else None)
+        self.cache, self.size, self.lock = collections.OrderedDict(), 0, threading.Lock()
+
+    def __call__(self, run):
+        if not self.sips:
+            return None
+        key = digest(run)
+        with self.lock:
+            if key in self.cache:
+                self.cache.move_to_end(key)
+                return self.cache[key] or None
+        result = self._encode(run) or b""
+        with self.lock:
+            if key not in self.cache:
+                self.cache[key] = result
+                self.size += len(result) + 64
+                while self.size > self.budget and self.cache:
+                    _, dropped = self.cache.popitem(last=False)
+                    self.size -= len(dropped) + 64
+        return result or None
+
+    def _encode(self, run):
+        try:
+            image = base64.b64decode(run, validate=True)
+        except (binascii.Error, ValueError):  # cut short or not really base64: keep it as it is
+            return None
+        with tempfile.TemporaryDirectory() as folder:
+            source, target = Path(folder) / "image", Path(folder) / "image.avif"
+            source.write_bytes(image)
+            try:
+                subprocess.run([self.sips, "-s", "format", "avif", "-s", "formatOptions", str(self.quality),
+                                str(source), "--out", str(target)], capture_output=True, timeout=120, check=True)
+                encoded = base64.b64encode(target.read_bytes())
+            except (OSError, subprocess.SubprocessError):
+                return None
+        return encoded if len(encoded) < len(run) else None
+
+
+_shrinker = None
+
+
+def default_shrinker():
+    global _shrinker
+    if _shrinker is None:
+        _shrinker = ImageShrinker()
+    return _shrinker
+
+
 class ChunkIndex:
-    """Which chunks ClickHouse holds, and the day each was stored. Shared by the dashboard and the compactor."""
+    """Which chunks ClickHouse holds, and their IDs. Shared by the dashboard and the converter."""
 
     def __init__(self, state_dir):
         path = Path(state_dir) / "trace-chunks.sqlite3"
@@ -88,54 +185,84 @@ class ChunkIndex:
         os.close(fd)
         self.db = sqlite3.connect(path, timeout=60, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("CREATE TABLE IF NOT EXISTS chunks (hash TEXT PRIMARY KEY, stored_on TEXT NOT NULL) "
-                        "WITHOUT ROWID")
+        self.db.execute("CREATE TABLE IF NOT EXISTS stored (hash BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID")
+        self.db.execute("CREATE TABLE IF NOT EXISTS next_id (id INTEGER NOT NULL)")
+        self.db.execute("DROP TABLE IF EXISTS chunks")  # the hash-keyed format's index
+        self.db.commit()
+        self.checked = False
 
-    def reusable(self, hashes):
-        """The hashes ClickHouse already holds."""
-        hashes, found = list(hashes), set()
+    def known(self, hashes):
+        """hash -> ID for the hashes ClickHouse already holds."""
+        hashes, found = list(hashes), {}
         for index in range(0, len(hashes), _LOOKUP_BATCH):
             batch = hashes[index:index + _LOOKUP_BATCH]
-            found.update(row[0] for row in self.db.execute(
-                f"SELECT hash FROM chunks WHERE hash IN ({','.join('?' * len(batch))})", batch))
+            found.update(self.db.execute(
+                f"SELECT hash, id FROM stored WHERE hash IN ({','.join('?' * len(batch))})", batch).fetchall())
         return found
 
-    def remember(self, hashes, day):
+    def reserve(self, db, count):
+        """The first of `count` new IDs. An ID is never handed out twice, even if the insert using it fails."""
         with self.db:
-            self.db.executemany(
-                "INSERT INTO chunks VALUES (?, ?) ON CONFLICT(hash) DO UPDATE SET stored_on = "
-                "max(stored_on, excluded.stored_on)", [(value, day.isoformat()) for value in hashes])
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute("SELECT id FROM next_id").fetchone()
+            first = row[0] if row else 1
+            if not self.checked:  # a lost or restored index must not hand out IDs ClickHouse already holds
+                rows = db.rows(f"SELECT max(id) AS id FROM {CHUNK_TABLE}")
+                first = max(first, int(rows[0]["id"]) + 1 if rows else 1)
+                self.checked = True
+            self.db.execute("DELETE FROM next_id")
+            self.db.execute("INSERT INTO next_id VALUES (?)", (first + count,))
+        return first
+
+    def remember(self, assigned):
+        with self.db:
+            self.db.executemany("INSERT OR REPLACE INTO stored VALUES (?, ?)", list(assigned.items()))
 
 
-def store(db, index, raw, started_at):
-    """Save the chunks of `raw` that ClickHouse doesn't hold yet. Returns the trace's chunk hashes in order."""
-    day = _day(started_at)
-    pieces = split(raw)
+def store(db, index, raw, shrink=None):
+    """Save the chunks of `raw` that ClickHouse doesn't hold yet.
+
+    Returns the trace's chunk IDs in order, and the bytes they join to: `raw` with its images shrunk. `shrink`
+    defaults to AVIF through `sips`; pass `lambda blob: None` to keep images as they are."""
+    pieces = cut(raw, default_shrinker() if shrink is None else shrink)
     hashes = [digest(piece) for piece in pieces]
-    have = index.reusable(set(hashes))
+    ids = index.known(set(hashes))
     new = {}
     for value, piece in zip(hashes, pieces):
-        if value not in have:
+        if value not in ids:
             new.setdefault(value, piece)
     if new:
-        stamp = day.isoformat().encode()
-        db.query(f"INSERT INTO {CHUNK_TABLE} (hash, stored_on, data) FORMAT TabSeparated",
-                 data=b"".join(value.encode() + b"\t" + stamp + b"\t" + _tsv(piece) + b"\n"
-                               for value, piece in new.items()))
-        index.remember(new, day)  # only after ClickHouse has them
-    return hashes
+        first = index.reserve(db, len(new))
+        assigned = {value: first + offset for offset, value in enumerate(new)}
+        db.query(f"INSERT INTO {CHUNK_TABLE} (id, data) FORMAT TabSeparated",
+                 data=b"".join(b"%d\t%s\n" % (assigned[value], _tsv(piece)) for value, piece in new.items()))
+        index.remember(assigned)  # only after ClickHouse has them
+        ids.update(assigned)
+    return [ids[value] for value in hashes], b"".join(pieces)
 
 
 def _array(values):
     return "[" + ",".join("'" + value + "'" for value in values) + "]"
 
 
-def fetch_chunks(db, hashes):
-    """hash -> bytes for the chunks ClickHouse still holds."""
-    hashes = sorted({value for value in hashes if _HEX.fullmatch(value)})
-    found = {}
+def fetch(db, ids):
+    """ID -> bytes for the chunks ClickHouse holds."""
+    ids, found = sorted({int(value) for value in ids}), {}
+    for index in range(0, len(ids), _FETCH_BATCH):
+        raw = db.query(f"SELECT id, base64Encode(data) FROM {CHUNK_TABLE} WHERE id IN {{ids:Array(UInt64)}} "
+                       "SETTINGS max_threads = 1, max_block_size = 64, output_format_parallel_formatting = 0 FORMAT TSV",
+                       {"ids": "[" + ",".join(map(str, ids[index:index + _FETCH_BATCH])) + "]"}) or b""
+        for line in raw.splitlines():
+            value, _, encoded = line.partition(b"\t")
+            found[int(value)] = base64.b64decode(encoded)
+    return found
+
+
+def _fetch_hashed(db, hashes):
+    """hash -> bytes from the hash-keyed chunk table of the previous format."""
+    hashes, found = sorted({value for value in hashes if _HEX.fullmatch(value)}), {}
     for index in range(0, len(hashes), _LOOKUP_BATCH):
-        raw = db.query(f"SELECT hash, base64Encode(data) FROM {CHUNK_TABLE} WHERE hash IN {{h:Array(String)}} "
+        raw = db.query(f"SELECT hash, base64Encode(data) FROM {HASH_TABLE} WHERE hash IN {{h:Array(String)}} "
                        "LIMIT 1 BY hash SETTINGS max_threads = 1, max_block_size = 64, "
                        "output_format_parallel_formatting = 0 FORMAT TSV",
                        {"h": _array(hashes[index:index + _LOOKUP_BATCH])}) or b""
@@ -145,8 +272,35 @@ def fetch_chunks(db, hashes):
     return found
 
 
+def _read(db, where, params):
+    """trace_id -> body for the newest matching row of each trace, preferring the newest format."""
+    raw = db.query("SELECT trace_id, arrayStringConcat(arrayMap(x -> toString(x), chunk_ids), ','), "
+                   "arrayStringConcat(chunks, ','), if(empty(chunk_ids) AND empty(chunks), base64Encode(trace), '') "
+                   f"FROM traces WHERE {where} "
+                   "ORDER BY notEmpty(chunk_ids) DESC, notEmpty(chunks) DESC, ingested_at DESC LIMIT 1 BY trace_id "
+                   "SETTINGS max_threads = 1, max_block_size = 8, output_format_parallel_formatting = 0 FORMAT TSV",
+                   params) or b""
+    stored = {}
+    for line in raw.splitlines():
+        trace_id, ids, hashes, encoded = (line.split(b"\t") + [b""] * 3)[:4]
+        stored[trace_id.decode()] = ([int(value) for value in ids.split(b",")] if ids else [],
+                                     hashes.decode().split(",") if hashes else [], encoded)
+    chunks = fetch(db, [value for ids, _, _ in stored.values() for value in ids])
+    hashed = [value for _, hashes, _ in stored.values() for value in hashes]
+    by_hash = _fetch_hashed(db, hashed) if hashed else {}
+    out = {}
+    for trace_id, (ids, hashes, encoded) in stored.items():
+        if ids:
+            out[trace_id] = b"".join(chunks.get(value, MISSING) for value in ids)
+        elif hashes:
+            out[trace_id] = b"".join(by_hash.get(value, MISSING) for value in hashes)
+        elif encoded:
+            out[trace_id] = base64.b64decode(encoded)
+    return out
+
+
 def bodies(db, ids, started_at=None):
-    """trace_id -> the trace's bytes, whether it's stored whole (older rows) or as chunks.
+    """trace_id -> the trace's bytes, in whichever format it's stored.
 
     `started_at` narrows the read to one primary-key range when reading a single trace."""
     ids = [value for value in ids if re.fullmatch(r"[0-9a-f]{64}", value)]
@@ -157,145 +311,121 @@ def bodies(db, ids, started_at=None):
     if started_at:
         where += " AND started_at = parseDateTime64BestEffort({started:String}, 3, 'UTC')"
         params["started"] = started_at
-    raw = db.query("SELECT trace_id, arrayStringConcat(chunks, ','), base64Encode(trace) FROM traces "
-                   f"WHERE {where} ORDER BY notEmpty(chunks) DESC, ingested_at DESC LIMIT 1 BY trace_id "
-                   "SETTINGS max_threads = 1, max_block_size = 8, output_format_parallel_formatting = 0 FORMAT TSV",
-                   params) or b""
-    stored = {}
-    for line in raw.splitlines():
-        trace_id, hashes, encoded = (line.split(b"\t") + [b"", b""])[:3]
-        stored[trace_id.decode()] = (hashes.decode().split(",") if hashes else [], encoded)
-    chunks = fetch_chunks(db, [value for hashes, _ in stored.values() for value in hashes])
-    out = {}
-    for trace_id, (hashes, encoded) in stored.items():
-        if hashes:
-            out[trace_id] = b"".join(chunks.get(value, MISSING) for value in hashes)
-        elif encoded:
-            out[trace_id] = base64.b64decode(encoded)
-    return out
+    return _read(db, where, params)
 
 
-# --- Compacting traces stored whole -------------------------------------------------------------------------------
+# --- Converting traces stored in an older format ------------------------------------------------------------------
 
-_COMPACT_BATCH_BYTES = 8 * 1024 * 1024  # raw trace bytes per read, inside ClickHouse's memory cap on the hub
-_FREE_MARGIN = 16 * 1024 * 1024  # smallest parts go first, so a nearly full disk only has to fit a small part's chunks
-_MAX_FAILURES = 40
-_PART_TRIES = 5
-_SLICE_FROM = 16 * 1024 * 1024  # traces bigger than this are read in slices
+_CONVERT_BATCH_BYTES = 8 * 1024 * 1024  # raw trace bytes per read, inside ClickHouse's memory cap on the hub
+_SLICE_FROM = 16 * 1024 * 1024  # whole bodies bigger than this are read in slices
 _SLICE_BYTES = 8 * 1024 * 1024
-_DELETE_BATCH = 1000  # IDs per ALTER, well inside max_query_size
+_DELETE_BATCH = 1000  # IDs per DELETE, well inside max_query_size
+_OLD = "empty(chunk_ids)"
 
 
-def _free_space(db):
-    rows = db.rows("SELECT free_space FROM system.disks WHERE name = 'default'")
-    return int(rows[0]["free_space"]) if rows else 0
+def convert(db, index, columns, log=print, shrink=None):
+    """Rewrite every trace that still has a row in an older format as chunk IDs, then delete its older rows.
 
+    An older row is deleted only after the trace's new row reads back as exactly the bytes `store` returned; a new
+    row that doesn't is deleted instead, and the trace is tried again next run. Each new row keeps the trace's
+    trace_metadata values and `ingested_at`, so the materialized view writes the row it already has and the event
+    feed doesn't deliver the trace again. A trace too big to read under ClickHouse's memory cap keeps its old row.
+    Safe to stop and run again. Needs SELECT, INSERT and ALTER DELETE on traces, SELECT on trace_metadata and both
+    chunk tables, and INSERT on trace_chunk_data. Returns (converted, left)."""
+    meta_columns = [column for column in columns if column not in ("trace", "chunks", "chunk_ids")]
+    insert = (f"INSERT INTO traces ({', '.join(['ingested_at', *meta_columns, 'trace', 'chunks', 'chunk_ids'])}) "
+              "FORMAT TabSeparated")
+    pending = db.rows("SELECT trace_id, max(size_bytes) AS size, max(notEmpty(chunk_ids)) AS has_new, "
+                      "max(empty(chunks) AND empty(chunk_ids)) AS whole FROM traces GROUP BY trace_id "
+                      "HAVING min(notEmpty(chunk_ids)) = 0 ORDER BY min(started_at) "
+                      # Read only the array sizes: a block of full hash lists can pass the memory cap.
+                      "SETTINGS optimize_functions_to_subcolumns = 1, max_block_size = 1024")
+    log(f"{len(pending)} traces to convert.")
+    counts, deletable = {"done": 0, "left": 0}, []
 
-def _room_needed(part):
-    """Room for a part's chunks: they take well under a tenth of its raw bytes."""
-    return int(part["bytes"]) // 10 + _FREE_MARGIN
-
-
-def compact(db, index, columns, log=print, wait=time.sleep):
-    """Rewrite traces stored whole as chunked rows, one data part at a time, and delete the whole copies.
-
-    A whole copy is deleted only after its chunked row reads back as the same bytes. The biggest part that fits goes first, and
-    with no room for any it waits for the smallest, so this can start on a full disk; a write that fails anyway is
-    retried. Each rewritten row keeps its trace_metadata values and `ingested_at`, so the materialized view writes
-    the row it already has and the event feed doesn't deliver the trace again. Safe to stop and run again.
-    Needs SELECT, INSERT and ALTER DELETE on traces, SELECT and INSERT on trace_chunks, SELECT on trace_metadata
-    and system.disks."""
-    meta_columns = [column for column in columns if column not in ("trace", "chunks")]
-    insert = f"INSERT INTO traces ({', '.join(['ingested_at', *meta_columns, 'trace', 'chunks'])}) FORMAT TabSeparated"
-    done_parts, failures, part_failures = set(), 0, {}
-    while True:
-        # `bytes` counts only traces not converted yet: an earlier try may have converted most of a part.
-        parts = [part for part in db.rows(
-            "SELECT _part AS part, count() AS rows, sum(size_bytes) AS total, sumIf(size_bytes, trace_id NOT IN "
-            "(SELECT trace_id FROM traces WHERE notEmpty(chunks))) AS bytes FROM traces WHERE empty(chunks) "
-            "GROUP BY _part ORDER BY bytes") if part["part"] not in done_parts]
-        if not parts:
-            return
-        free = _free_space(db)
-        # Of the parts whose chunks fit, the biggest frees the most space; with room for none, wait for the smallest.
-        fits = [part for part in parts if _room_needed(part) <= free]
-        part = max(fits, key=lambda part: int(part["total"])) if fits else parts[0]
-        for _ in range(120):
-            if free >= _room_needed(part):
-                break
-            log(f"Waiting for {_room_needed(part) >> 20} MiB free before part {part['part']}.")
-            wait(15)
-            free = _free_space(db)
+    def run(rows, sliced=False):
         try:
-            converted, listed = _compact_part(db, index, part["part"], meta_columns, insert, wait)
-        except OSError as error:  # usually a full disk: wait for merges to release space, then try the part again
-            failures += 1
-            if failures > _MAX_FAILURES:
-                raise
-            part_failures[part["part"]] = part_failures.get(part["part"], 0) + 1
-            if part_failures[part["part"]] >= _PART_TRIES:  # e.g. a trace too big to read: keep it whole
-                done_parts.add(part["part"])
-                log(f"Part {part['part']} failed {_PART_TRIES} times ({type(error).__name__}); left whole.")
-                continue
-            log(f"Part {part['part']} failed ({type(error).__name__}); retrying.")
-            wait(15)
-            continue
-        failures = 0
-        done_parts.add(part["part"])
-        log(f"Compacted {converted} of {listed} traces in part {part['part']} ({int(part['total']) / 1e9:.2f} GB raw).")
+            verified = _convert_batch(db, index, rows, meta_columns, insert, shrink, sliced)
+        except OSError as error:
+            if len(rows) > 1:  # find the trace that can't be read, and convert the rest
+                for row in rows:
+                    run([row], sliced)
+                return
+            log(f"Trace {rows[0]['trace_id']} left as it is ({type(error).__name__}).")
+            counts["left"] += 1
+            return
+        counts["left"] += len(rows) - len(verified)
+        counts["done"] += len(verified)
+        deletable.extend(verified)
+        if len(deletable) >= _DELETE_BATCH:
+            _delete_old_rows(db, deletable)
+            deletable.clear()
+            log(f"Converted {counts['done']} of {len(pending)} traces.")
 
-
-def _compact_part(db, index, part, meta_columns, insert, wait):
-    listed = db.rows("SELECT trace_id, size_bytes FROM traces WHERE _part = {p:String} AND empty(chunks) "
-                     "ORDER BY started_at", {"p": part})
-    batch, size, converted = [], 0, []
-    for row in listed:
-        if int(row["size_bytes"]) > _SLICE_FROM:  # read on its own, in slices
-            converted += _compact_batch(db, index, [row["trace_id"]], meta_columns, insert, sliced=True)
+    batch, size = [], 0
+    for row in pending:
+        if int(row["whole"]) and int(row["size"]) > _SLICE_FROM:
+            run([row], sliced=True)
             continue
-        batch.append(row["trace_id"])
-        size += int(row["size_bytes"])
-        if size >= _COMPACT_BATCH_BYTES:
-            converted += _compact_batch(db, index, batch, meta_columns, insert)
+        batch.append(row)
+        size += int(row["size"])
+        if size >= _CONVERT_BATCH_BYTES:
+            run(batch)
             batch, size = [], 0
-    converted += _compact_batch(db, index, batch, meta_columns, insert)
-    if converted and len(converted) == len(listed) and _only_rows(db, part, len(listed)):
-        # Dropping the part frees it at once. A DELETE mutation would first reserve the part's size on disk.
-        try:
-            if not re.fullmatch(r"[0-9A-Za-z_]+", part):
-                raise OSError("unexpected part name")
-            db.query(f"ALTER TABLE traces DROP PART '{part}'")
-            return len(converted), len(listed)
-        except OSError:
-            pass  # merged into another part since: delete the rows instead
-    for group in range(0, len(converted), _DELETE_BATCH):
-        _delete_whole_copies(db, converted[group:group + _DELETE_BATCH], wait)
-    return len(converted), len(listed)
+    if batch:
+        run(batch)
+    if deletable:
+        _delete_old_rows(db, deletable)
+    log(f"Converted {counts['done']} traces; {counts['left']} left in an older format.")
+    return counts["done"], counts["left"]
 
 
-def _only_rows(db, part, count):
-    """Whether `part` holds nothing but the `count` whole-body rows just converted."""
-    return int(db.rows("SELECT count() AS n FROM traces WHERE _part = {p:String}", {"p": part})[0]["n"]) == count
+def _convert_batch(db, index, rows, meta_columns, insert, shrink, sliced):
+    """Convert `rows` from convert's pending query. Returns the trace IDs whose new row verified."""
+    ids = [row["trace_id"] for row in rows]
+    params = {"ids": _array(ids)}
+    meta = {row["trace_id"]: row for row in db.rows(
+        "SELECT * FROM trace_metadata FINAL WHERE trace_id IN {ids:Array(String)}", params)}
+    if sliced:
+        old = {trace_id: _read_sliced(db, trace_id) for trace_id in ids}
+    else:
+        old = _read(db, f"trace_id IN {{ids:Array(String)}} AND {_OLD}", params)
+    has_new = {row["trace_id"] for row in rows if int(row["has_new"])}
+    expected, inserts = {}, []
+    for trace_id, body in old.items():
+        if trace_id not in meta or not body:  # without its metadata row the trace keeps its old row
+            continue
+        chunk_ids, stored = store(db, index, body, shrink)
+        expected[trace_id] = hashlib.sha256(stored).digest()
+        if trace_id in has_new:  # an earlier run wrote the new row: only check it
+            continue
+        row = meta[trace_id]
+        values = [row["ingested_at"], *(row[column] for column in meta_columns), "", "[]",
+                  "[" + ",".join(map(str, chunk_ids)) + "]"]
+        inserts.append(b"\t".join(_tsv(str(value).encode()) for value in values) + b"\n")
+    if inserts:
+        db.query(insert, data=b"".join(inserts))
+    if not expected:
+        return []
+    read_back = _read(db, "trace_id IN {ids:Array(String)} AND notEmpty(chunk_ids)", {"ids": _array(list(expected))})
+    verified = [trace_id for trace_id, value in expected.items()
+                if hashlib.sha256(read_back.get(trace_id, b"")).digest() == value]
+    bad = [trace_id for trace_id in expected if trace_id not in verified and trace_id in read_back]
+    if bad:  # a new row that reads back wrong would hide the good old row
+        db.query("DELETE FROM traces WHERE notEmpty(chunk_ids) AND trace_id IN {ids:Array(String)}",
+                 {"ids": _array(bad)})
+    return verified
 
 
-def _delete_whole_copies(db, ids, wait):
-    """Delete the whole-body rows of traces that have a verified chunked row, and wait for the mutation."""
-    ids = [value for value in ids if re.fullmatch(r"[0-9a-f]{64}", value)]
-    if not ids:
-        return
-    db.query("ALTER TABLE traces DELETE WHERE empty(chunks) AND trace_id IN (" +
-             ",".join("'" + value + "'" for value in ids) + ")")
-    for _ in range(600):
-        left = db.rows("SELECT count() AS n FROM traces WHERE empty(chunks) AND trace_id IN {ids:Array(String)}",
-                       {"ids": _array(ids)})
-        if not int(left[0]["n"]):
-            return
-        wait(2)
+def _delete_old_rows(db, trace_ids):
+    for group in range(0, len(trace_ids), _DELETE_BATCH):
+        db.query(f"DELETE FROM traces WHERE {_OLD} AND trace_id IN {{ids:Array(String)}}",
+                 {"ids": _array(trace_ids[group:group + _DELETE_BATCH])})
 
 
 def _read_sliced(db, trace_id):
     """One whole body, a slice per query: reading a 100 MiB trace at once can pass ClickHouse's memory cap."""
-    params, where = {"id": trace_id}, "trace_id = {id:String} AND empty(chunks)"
+    params, where = {"id": trace_id}, f"trace_id = {{id:String}} AND {_OLD} AND empty(chunks)"
     rows = db.rows(f"SELECT length(trace) AS n FROM traces WHERE {where} LIMIT 1 "
                    "SETTINGS max_threads = 1, max_block_size = 1", params)
     pieces = []
@@ -304,57 +434,3 @@ def _read_sliced(db, trace_id):
             f"SELECT base64Encode(substring(trace, {offset + 1}, {_SLICE_BYTES})) FROM traces WHERE {where} LIMIT 1 "
             "SETTINGS max_threads = 1, max_block_size = 1 FORMAT TSVRaw", params).strip()))
     return b"".join(pieces)
-
-
-def _compact_batch(db, index, ids, meta_columns, insert, sliced=False):
-    if not ids:
-        return []
-    params = {"ids": _array(ids)}
-    meta = {row["trace_id"]: row for row in db.rows(
-        "SELECT * FROM trace_metadata FINAL WHERE trace_id IN {ids:Array(String)}", params)}
-    if sliced:
-        bodies_read = []
-        for trace_id in ids:
-            try:
-                bodies_read.append((trace_id, _read_sliced(db, trace_id)))
-            except OSError:  # too big for ClickHouse's memory cap even in slices: it stays whole
-                pass
-    else:
-        raw = db.query("SELECT trace_id, base64Encode(trace) FROM traces WHERE trace_id IN {ids:Array(String)} AND "
-                       "empty(chunks) LIMIT 1 BY trace_id SETTINGS max_threads = 1, max_block_size = 1, "
-                       "output_format_parallel_formatting = 0 FORMAT TSV", params) or b""
-        bodies_read = [(trace_id.decode(), base64.b64decode(encoded)) for trace_id, _, encoded in
-                       (line.partition(b"\t") for line in raw.splitlines())]
-    found = {}
-    for trace_id, body in bodies_read:
-        if trace_id in meta and body:  # without its metadata row the trace keeps its whole copy
-            found[trace_id] = body
-    expected = {trace_id: hashlib.sha256(body).digest() for trace_id, body in found.items()}
-    # A retried part skips traces an earlier try converted, so it needs no new space for them.
-    done = set(_verified(db, expected)) if expected else set()
-    rows = []
-    for trace_id, body in found.items():
-        if trace_id in done:
-            continue
-        row = meta[trace_id]
-        hashes = store(db, index, body, row["started_at"])
-        values = [row["ingested_at"], *(row[column] for column in meta_columns), "", _array(hashes)]
-        rows.append(b"\t".join(_tsv(str(value).encode()) for value in values) + b"\n")
-    if rows:
-        db.query(insert, data=b"".join(rows))
-        done.update(_verified(db, {trace_id: digest for trace_id, digest in expected.items() if trace_id not in done}))
-    return [trace_id for trace_id in found if trace_id in done]
-
-
-def _verified(db, expected):
-    """The traces whose chunked row reads back from ClickHouse as exactly the original bytes."""
-    raw = db.query("SELECT trace_id, arrayStringConcat(chunks, ',') FROM traces WHERE trace_id IN {ids:Array(String)} "
-                   "AND notEmpty(chunks) LIMIT 1 BY trace_id FORMAT TSV", {"ids": _array(list(expected))}) or b""
-    lists = {}
-    for line in raw.splitlines():
-        trace_id, _, hashes = line.partition(b"\t")
-        lists[trace_id.decode()] = hashes.decode().split(",")
-    chunks = fetch_chunks(db, [value for hashes in lists.values() for value in hashes])
-    return [trace_id for trace_id, hashes in lists.items()
-            if all(value in chunks for value in hashes)
-            and hashlib.sha256(b"".join(chunks[value] for value in hashes)).digest() == expected.get(trace_id)]

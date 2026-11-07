@@ -1,17 +1,20 @@
 import base64
-import datetime as dt
 import hashlib
 import json
 from pathlib import Path
 import re
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 import trace_chunks
-from trace_chunks import ChunkIndex, bodies, compact, split, store
+from trace_chunks import ChunkIndex, ImageShrinker, bodies, convert, cut, split, store
 from traces import COLUMNS, _row, ingest_logs
 from test_traces import SSE
+
+KEEP = lambda blob: None  # noqa: E731 - store's shrink that leaves images alone
 
 
 def conversation(turns, prefix=b""):
@@ -23,6 +26,27 @@ def conversation(turns, prefix=b""):
     return prefix + json.dumps({"model": "m", "input": messages}, separators=(",", ":")).encode()
 
 
+def blob(seed, size, head=b""):
+    """Base64 that looks like an encoded file starting with `head`."""
+    noise = b"".join(hashlib.sha256(f"{seed}.{n}".encode()).digest() for n in range(size // 32 + 1))
+    return base64.b64encode(head + noise)[:size]
+
+
+PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"  # every PNG starts with its IHDR chunk
+
+
+def png(width=192, height=128):
+    """A real PNG of a smooth gradient, which AVIF encodes far smaller."""
+    rows = b"".join(b"\x00" + bytes(value for x in range(width)
+                                    for value in (x * 255 // width, y * 255 // height, (x + y) % 256))
+                    for y in range(height))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return PNG[:8] + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows, 0)) + chunk(b"IEND", b"")
+
+
 def unescape(field):
     return re.sub(rb"\\(.)", lambda m: {b"n": b"\n", b"t": b"\t", b"r": b"\r", b"0": b"\0"}.get(m[1], m[1]), field)
 
@@ -32,50 +56,43 @@ def listed(value):
 
 
 class FakeClickHouse:
-    """Just enough of ClickHouse for the chunk store, its readers and the compactor."""
+    """Just enough of ClickHouse for the chunk store, its readers and the converter."""
 
     def __init__(self):
-        self.traces = []  # dicts with every column, plus "part"
+        self.traces = []  # dicts with every column; trace is bytes, chunks a list of hashes, chunk_ids a list of ints
         self.metadata = {}
-        self.chunks = {}
+        self.data = {}  # trace_chunk_data
+        self.hashed = {}  # trace_chunks, the previous format
         self.chunk_inserts = 0
-        self.free = 1 << 40
-        self.dropped, self.deleted = [], 0
 
     def rows(self, sql, params=None):
         params = params or {}
-        legacy = [row for row in self.traces if not row["chunks"]]
-        if "FROM system.disks" in sql:
-            return [{"free_space": str(self.free)}]
-        if "GROUP BY _part" in sql:
-            parts, chunked = {}, {row["trace_id"] for row in self.traces if row["chunks"]}
-            for row in legacy:
-                part = parts.setdefault(row["part"], {"part": row["part"], "rows": 0, "bytes": 0, "total": 0})
-                part["rows"] += 1
-                part["total"] += int(row["size_bytes"])
-                part["bytes"] += 0 if row["trace_id"] in chunked else int(row["size_bytes"])
-            return sorted(parts.values(), key=lambda part: part["bytes"])
+        if "max(id)" in sql:
+            return [{"id": str(max(self.data, default=0))}]
+        if "GROUP BY trace_id" in sql:
+            groups = {}
+            for row in sorted(self.traces, key=lambda row: row["started_at"]):
+                group = groups.setdefault(row["trace_id"], {"trace_id": row["trace_id"], "size": 0, "new": [],
+                                                            "whole": False})
+                group["size"] = max(group["size"], int(row["size_bytes"]))
+                group["new"].append(bool(row["chunk_ids"]))
+                group["whole"] |= not row["chunk_ids"] and not row["chunks"]
+            return [{"trace_id": group["trace_id"], "size": str(group["size"]), "has_new": str(int(any(group["new"]))),
+                     "whole": str(int(group["whole"]))} for group in groups.values() if not all(group["new"])]
         if "SELECT length(trace) AS n" in sql:
-            return [{"n": str(len(row["trace"]))} for row in legacy if row["trace_id"] == params["id"]][:1]
-        if "SELECT count() AS n FROM traces WHERE _part" in sql:
-            return [{"n": str(sum(row["part"] == params["p"] for row in self.traces))}]
-        if "WHERE _part = {p:String}" in sql:
-            return [{"trace_id": row["trace_id"], "size_bytes": row["size_bytes"]}
-                    for row in legacy if row["part"] == params["p"]]
+            return [{"n": str(len(row["trace"]))} for row in self.traces
+                    if row["trace_id"] == params["id"] and not row["chunk_ids"] and not row["chunks"]][:1]
         if "FROM trace_metadata FINAL" in sql:
             return [dict(self.metadata[trace_id]) for trace_id in listed(params["ids"]) if trace_id in self.metadata]
-        if "SELECT count() AS n" in sql:
-            ids = set(listed(params["ids"]))
-            return [{"n": str(sum(row["trace_id"] in ids for row in legacy))}]
         raise AssertionError(sql)
 
     def query(self, sql, params=None, data=None):
         params = params or {}
-        if sql.startswith("INSERT INTO trace_chunks"):
+        if sql.startswith("INSERT INTO trace_chunk_data"):
             self.chunk_inserts += 1
             for line in data.splitlines():
-                value, day, piece = line.split(b"\t")
-                self.chunks[value.decode()] = unescape(piece)
+                value, piece = line.split(b"\t")
+                self.data[int(value)] = unescape(piece)
             return b""
         if sql.startswith("INSERT INTO traces"):
             columns = re.search(r"\(([^)]*)\)", sql)[1].split(", ")
@@ -83,57 +100,99 @@ class FakeClickHouse:
                 row = dict(zip(columns, (unescape(field) for field in line.split(b"\t"))))
                 row = {key: value if key == "trace" else value.decode() for key, value in row.items()}
                 row["chunks"] = listed(row["chunks"])
-                self.traces.append({**row, "part": "new"})
+                row["chunk_ids"] = json.loads(row["chunk_ids"])
+                self.traces.append(row)
             return b""
-        if sql.startswith("ALTER TABLE traces DROP PART"):
-            part = re.search(r"'([^']+)'", sql)[1]
-            self.dropped.append(part)
-            self.traces = [row for row in self.traces if row["part"] != part]
+        if sql.startswith("DELETE FROM traces WHERE"):
+            ids, new = set(listed(params["ids"])), "notEmpty(chunk_ids)" in sql
+            self.traces = [row for row in self.traces if row["trace_id"] not in ids or bool(row["chunk_ids"]) != new]
             return b""
-        if sql.startswith("ALTER TABLE traces DELETE"):
-            self.deleted += 1
-            ids = set(listed(sql))
-            self.traces = [row for row in self.traces if row["chunks"] or row["trace_id"] not in ids]
-            return b""
-        if "FROM trace_chunks" in sql:
-            return b"\n".join(value.encode() + b"\t" + base64.b64encode(self.chunks[value])
-                              for value in listed(params["h"]) if value in self.chunks)
-        if "AND notEmpty(chunks) LIMIT 1 BY" in sql:
-            ids = listed(params["ids"])
-            return b"\n".join(row["trace_id"].encode() + b"\t" + ",".join(row["chunks"]).encode()
-                              for row in self.traces if row["trace_id"] in ids and row["chunks"])
+        if "FROM trace_chunk_data WHERE id IN" in sql:
+            return b"\n".join(b"%d\t%s" % (value, base64.b64encode(self.data[value]))
+                              for value in json.loads(params["ids"]) if value in self.data)
+        if "FROM trace_chunks WHERE hash IN" in sql:
+            return b"\n".join(value.encode() + b"\t" + base64.b64encode(self.hashed[value])
+                              for value in listed(params["h"]) if value in self.hashed)
         if "base64Encode(substring(trace" in sql:
             offset, length = map(int, re.search(r"substring\(trace, (\d+), (\d+)\)", sql).groups())
-            row = next(row for row in self.traces if row["trace_id"] == params["id"] and not row["chunks"])
+            row = next(row for row in self.traces if row["trace_id"] == params["id"] and not row["chunk_ids"])
             return base64.b64encode(row["trace"][offset - 1:offset - 1 + length]) + b"\n"
-        if "arrayStringConcat(chunks" in sql:
-            ids = listed(params["ids"])
-            picked = {}
-            for row in self.traces:  # chunked rows win, as in the real query
-                if row["trace_id"] in ids and (row["trace_id"] not in picked or row["chunks"]):
+        if "arrayMap(x -> toString(x), chunk_ids)" in sql:
+            ids, picked = listed(params["ids"]), {}
+
+            def rank(row):
+                return bool(row["chunk_ids"]), bool(row["chunks"]), row["ingested_at"]
+            for row in self.traces:
+                if row["trace_id"] not in ids:
+                    continue
+                if ("AND empty(chunk_ids)" in sql and row["chunk_ids"]
+                        or "AND notEmpty(chunk_ids)" in sql and not row["chunk_ids"]):
+                    continue
+                if row["trace_id"] not in picked or rank(row) > rank(picked[row["trace_id"]]):
                     picked[row["trace_id"]] = row
-            return b"\n".join(row["trace_id"].encode() + b"\t" + ",".join(row["chunks"]).encode() + b"\t" +
-                              (base64.b64encode(row["trace"]) if not row["chunks"] else b"")
-                              for row in picked.values())
-        if "base64Encode(trace)" in sql:
-            ids = listed(params["ids"])
-            return b"\n".join(row["trace_id"].encode() + b"\t" + base64.b64encode(row["trace"])
-                              for row in self.traces if row["trace_id"] in ids and not row["chunks"])
+            return b"\n".join(b"\t".join((
+                row["trace_id"].encode(), ",".join(map(str, row["chunk_ids"])).encode(),
+                ",".join(row["chunks"]).encode(),
+                base64.b64encode(row["trace"]) if not row["chunk_ids"] and not row["chunks"] else b""))
+                for row in picked.values())
         raise AssertionError(sql)
 
 
 class SplitTest(unittest.TestCase):
     def test_chunks_join_back_exactly(self):
         for raw in (b"", b"x", conversation(30), SSE + b"\xff\x00" * 5000, b"A" * (3 * trace_chunks.MAX_CHUNK + 5)):
-            pieces = split(raw)
-            self.assertEqual(b"".join(pieces), raw)
-            self.assertTrue(all(len(piece) <= trace_chunks.MAX_CHUNK for piece in pieces))
+            for pieces in (split(raw), cut(raw)):
+                self.assertEqual(b"".join(pieces), raw)
+                self.assertTrue(all(len(piece) <= trace_chunks.MAX_CHUNK for piece in pieces))
 
     def test_a_longer_conversation_reuses_the_earlier_turns_chunks(self):
-        earlier = {trace_chunks.digest(piece): len(piece) for piece in split(conversation(40))}
-        later = split(conversation(41, prefix=b"=== API REQUEST 1 ===\nBody:\n"))
+        earlier = {trace_chunks.digest(piece) for piece in cut(conversation(40))}
+        later = cut(conversation(41, prefix=b"=== API REQUEST 1 ===\nBody:\n"))
         shared = sum(len(piece) for piece in later if trace_chunks.digest(piece) in earlier)
         self.assertGreater(shared / sum(map(len, later)), 0.8)  # all but the edges and the new message
+
+
+class CutTest(unittest.TestCase):
+    def test_an_image_makes_the_same_chunks_whatever_comes_before_it(self):
+        image = blob("screenshot", 3 * trace_chunks.MAX_CHUNK // 2, PNG)
+        first = conversation(12) + b'{"type":"input_image","image_url":"data:image/png;base64,' + image + b'"}'
+        second = conversation(13)[:-7] + b'","image_url":"data:image/png;base64,' + image + b'"}]}'
+        pieces = [set(map(trace_chunks.digest, cut(raw, KEEP))) for raw in (first, second)]
+        image_chunks = {trace_chunks.digest(image[:trace_chunks.MAX_CHUNK]),
+                        trace_chunks.digest(image[trace_chunks.MAX_CHUNK:])}
+        self.assertLessEqual(image_chunks, pieces[0] & pieces[1])
+        self.assertEqual(b"".join(cut(second, KEEP)), second)
+
+    def test_images_are_swapped_for_the_smaller_encoding_and_retyped(self):
+        image, sealed = blob("photo", 6000, b"\xff\xd8\xff\xe0"), blob("reasoning", 4000, b"gAAAA")
+        raw = (b'{"source":{"type":"base64","media_type":"image/jpeg","data":"' + image + b'"}},'
+               b'{"encrypted_content":"' + sealed + b'"}')
+        seen = []
+
+        def shrink(run):
+            seen.append(run)
+            return b"AAAAHGZ0eXBhdmlm"
+        self.assertEqual(b"".join(cut(raw, shrink)),
+                         raw.replace(b"image/jpeg", b"image/avif").replace(image, b"AAAAHGZ0eXBhdmlm"))
+        self.assertEqual(seen, [image], "only images are offered to shrink")
+        self.assertEqual(b"".join(cut(raw, KEEP)), raw, "an image shrink declines stays as it was")
+
+
+@unittest.skipUnless(ImageShrinker().sips, "needs macOS sips")
+class ImageShrinkerTest(unittest.TestCase):
+    def test_a_png_becomes_a_smaller_avif_and_is_remembered(self):
+        shrinker = ImageShrinker()
+        original = base64.b64encode(png())
+        smaller = shrinker(original)
+        self.assertIn(b"ftypavif", base64.b64decode(smaller)[:32])
+        self.assertLess(len(smaller), len(original) / 4)
+        with patch.object(shrinker, "_encode", side_effect=AssertionError("encoded again")):
+            self.assertEqual(shrinker(original), smaller)
+        self.assertEqual(ImageShrinker()(original), smaller, "the same image encodes the same way")
+
+    def test_broken_images_are_left_alone(self):
+        self.assertIsNone(ImageShrinker()(base64.b64encode(png())[:-5]))
+        self.assertIsNone(ImageShrinker()(base64.b64encode(PNG + b"not really a png" * 200)))
 
 
 class StoreTest(unittest.TestCase):
@@ -146,30 +205,46 @@ class StoreTest(unittest.TestCase):
         self.index.db.close()
         self.root.cleanup()
 
-    def save(self, trace_id, raw, started_at):
-        hashes = store(self.db, self.index, raw, started_at)
-        self.db.traces.append({"trace_id": trace_id, "trace": b"", "chunks": hashes, "part": "new"})
+    def save(self, trace_id, raw, shrink=KEEP):
+        ids, stored = store(self.db, self.index, raw, shrink)
+        self.db.traces.append({"trace_id": trace_id, "trace": b"", "chunks": [], "chunk_ids": ids,
+                               "ingested_at": "2026-11-06 01:00:00.000", "started_at": "2026-11-06 01:00:00.000"})
+        return ids, stored
 
-    def test_only_new_chunks_are_stored_and_both_traces_read_back(self):
+    def test_only_new_chunks_are_stored_in_arrival_order_and_both_traces_read_back(self):
         first, second = conversation(40), conversation(41)
-        self.save("1" * 64, first, "2026-11-06 01:00:00.000")
-        stored = sum(map(len, self.db.chunks.values()))
-        self.save("2" * 64, second, "2026-11-06 01:01:00.000")
-        self.assertLess(sum(map(len, self.db.chunks.values())) - stored, len(second) * 0.15)
+        first_ids, _ = self.save("1" * 64, first)
+        stored = sum(map(len, self.db.data.values()))
+        second_ids, _ = self.save("2" * 64, second)
+        self.assertLess(sum(map(len, self.db.data.values())) - stored, len(second) * 0.15)
+        self.assertGreater(min(set(second_ids) - set(first_ids)), max(first_ids))
         self.assertEqual(bodies(self.db, ["1" * 64, "2" * 64, "not-an-id"]), {"1" * 64: first, "2" * 64: second})
-
-    def test_chunks_are_reused_however_old_they_are(self):
-        raw = conversation(10)
-        self.save("1" * 64, raw, "2026-01-01 23:59:59.000")
         inserts = self.db.chunk_inserts
-        self.save("2" * 64, raw, "2026-11-06 08:00:00.000")
-        self.assertEqual(self.db.chunk_inserts, inserts)
-        self.assertEqual(bodies(self.db, ["2" * 64]), {"2" * 64: raw})
+        self.save("3" * 64, second)
+        self.assertEqual(self.db.chunk_inserts, inserts, "nothing new")
+
+    def test_a_lost_index_never_hands_out_an_id_clickhouse_holds(self):
+        first = conversation(10)
+        self.save("1" * 64, first)
+        before = max(self.db.data)
+        with tempfile.TemporaryDirectory() as other:
+            fresh = ChunkIndex(other)
+            store(self.db, fresh, conversation(11), KEEP)
+            fresh.db.close()
+        self.assertGreater(len(self.db.data), before)
+        self.assertEqual(sorted(self.db.data), list(range(1, len(self.db.data) + 1)))
+        self.assertEqual(bodies(self.db, ["1" * 64])["1" * 64], first, "the first trace's chunks were not overwritten")
+
+    def test_shrunk_images_are_what_reads_back(self):
+        image = blob("diagram", 5000, PNG)
+        raw = b'{"image_url":"data:image/png;base64,' + image + b'"}'
+        _, stored = self.save("1" * 64, raw, shrink=lambda run: b"AAAAHGZ0eXBhdmlm")
+        self.assertEqual(stored, b'{"image_url":"data:image/avif;base64,AAAAHGZ0eXBhdmlm"}')
+        self.assertEqual(bodies(self.db, ["1" * 64])["1" * 64], stored)
 
     def test_a_dropped_chunk_reads_as_a_gap_instead_of_failing(self):
-        raw = conversation(40)
-        self.save("1" * 64, raw, "2026-11-06")
-        self.db.chunks.pop(next(iter(self.db.chunks)))
+        self.save("1" * 64, conversation(40))
+        self.db.data.pop(next(iter(self.db.data)))
         self.assertIn(trace_chunks.MISSING, bodies(self.db, ["1" * 64])["1" * 64])
 
     def test_ingested_trace_reads_back_as_its_redacted_body(self):
@@ -179,116 +254,93 @@ class StoreTest(unittest.TestCase):
         (logs / "v1-responses-2026-11-04T000102-qwe.log").write_bytes(body)
         self.assertEqual(ingest_logs(self.db, logs, Path(self.root.name) / "state", index=self.index), (1, 0))
         [row] = self.db.traces
-        self.assertEqual(row["trace"], b"")
-        self.assertGreater(len(row["chunks"]), 1)
+        self.assertEqual((row["trace"], row["chunks"]), (b"", []))
+        self.assertGreater(len(row["chunk_ids"]), 1)
         self.assertEqual(bodies(self.db, [row["trace_id"]])[row["trace_id"]],
                          _row("v1-responses-2026-11-04T000102-qwe.log", body, 0)["trace"])
 
 
-class CompactTest(unittest.TestCase):
-    def test_whole_traces_become_chunks_keep_their_metadata_and_lose_the_whole_copy(self):
-        db = FakeClickHouse()
-        columns = [column for column in COLUMNS if column not in ("trace", "chunks")]
-        originals = {}
-        for n in range(6):
-            trace_id = f"{n:064x}"
-            raw = conversation(30 + n)
-            originals[trace_id] = raw
-            base = {column: "0" for column in columns}
-            base.update(trace_id=trace_id, started_at=f"2026-11-04 0{n}:00:00.000", size_bytes=str(len(raw)),
-                        model="gpt", user_agent="codex\ttab")
-            # The legacy row predates the turn-count backfill, which only rewrote trace_metadata.
-            db.traces.append({**base, "ingested_at": "2026-11-04 09:00:00.000", "trace": raw, "chunks": [],
-                              "part": "p_small" if n < 2 else "p_big"})
-            if n != 5:  # no metadata row: the compactor must leave this trace alone
-                db.metadata[trace_id] = {**base, "ingested_at": "2026-11-04 09:00:00.000", "turns": "3"}
-        db.free = 0
-        waits = []
-        slicing = patch.multiple(trace_chunks, _SLICE_FROM=len(originals[f"{3:064x}"]) - 1, _SLICE_BYTES=4096)
-        slicing.start()
-        self.addCleanup(slicing.stop)  # traces 3 and up are read in 4 KiB slices
-        with tempfile.TemporaryDirectory() as root:
-            index = ChunkIndex(root)
-
-            def wait(seconds):
-                waits.append(seconds)
-                db.free = 1 << 40
-
-            real_query = db.query
-
-            def lossy_query(sql, params=None, data=None):
-                if sql.startswith("INSERT INTO trace_chunks") and b"\t2026-11-04\t" in (data or b"") and not lost:
-                    lost.append(True)  # this insert "succeeds" but one chunk never lands
-                    data = b"\n".join(data.splitlines()[:-1])  # the first trace's own tail
-                return real_query(sql, params, data)
-            lost = []
-            full = [True]
-
-            def full_disk_query(sql, params=None, data=None):
-                if sql.startswith("INSERT INTO traces") and full:
-                    full.pop()
-                    raise OSError("NOT_ENOUGH_SPACE")  # the first write fails; the part is tried again
-                return lossy_query(sql, params, data)
-            db.query = full_disk_query
-            compact(db, index, COLUMNS, log=lambda line: None, wait=wait)
-            self.assertEqual(len([row for row in db.traces if not row["chunks"]]), 2,
-                             "the trace that didn't read back, and the one without metadata, keep their whole copy")
-            index.db.execute("DELETE FROM chunks")  # forget, so the rerun stores the chunk again
-            chunked = sum(bool(row["chunks"]) for row in db.traces)
-            compact(db, index, COLUMNS, log=lambda line: None, wait=wait)
-            self.assertEqual(sum(bool(row["chunks"]) for row in db.traces), chunked + 1,
-                             "the rerun rewrites only the trace that didn't read back")
-            index.db.close()
-        self.assertEqual(waits[:1], [15], "waits for room before writing")
-        self.assertEqual(db.dropped, ["p_small"], "a part converted whole is dropped")
-        self.assertGreater(db.deleted, 0, "rows of a part that isn't fully converted are deleted one by one")
-        legacy = [row["trace_id"] for row in db.traces if not row["chunks"]]
-        self.assertEqual(legacy, [f"{5:064x}"])
-        chunked = {row["trace_id"]: row for row in db.traces if row["chunks"]}
-        self.assertEqual(len(chunked), 5)
-        self.assertEqual({row["turns"] for row in chunked.values()}, {"3"})
-        self.assertEqual({row["ingested_at"] for row in chunked.values()}, {"2026-11-04 09:00:00.000"})
-        self.assertEqual(chunked[f"{1:064x}"]["user_agent"], "codex\ttab")
-        self.assertEqual(bodies(db, list(originals)), originals)
-        self.assertLess(sum(map(len, db.chunks.values())), sum(map(len, list(originals.values())[:5])) * 0.35)
+def legacy_db(count=6):
+    """Traces in both older formats: 0-2 stored whole, 3-5 as hash-keyed chunks. Trace 5 has no metadata row."""
+    db, originals = FakeClickHouse(), {}
+    columns = [column for column in COLUMNS if column not in ("trace", "chunks", "chunk_ids")]
+    for n in range(count):
+        trace_id = f"{n:064x}"
+        raw = conversation(30 + n) + b'{"image_url":"data:image/png;base64,' + blob(n % 2, 5000, PNG) + b'"}'
+        originals[trace_id] = raw
+        base = {column: "0" for column in columns}
+        base.update(trace_id=trace_id, started_at=f"2026-11-04 0{n}:00:00.000", size_bytes=str(len(raw)),
+                    model="gpt", user_agent="codex\ttab", ingested_at="2026-11-04 09:00:00.000")
+        if n < 3:
+            row = {**base, "trace": raw, "chunks": [], "chunk_ids": []}
+        else:
+            hashes = []
+            for piece in split(raw):
+                hashes.append(hashlib.blake2b(piece, digest_size=16).hexdigest())
+                db.hashed[hashes[-1]] = piece
+            row = {**base, "trace": b"", "chunks": hashes, "chunk_ids": []}
+        db.traces.append(row)
+        if n != 5:  # the converter must leave this trace alone
+            db.metadata[trace_id] = {**base, "turns": "3"}  # the turn-count backfill only rewrote trace_metadata
+    return db, originals
 
 
-if __name__ == "__main__":
-    unittest.main()
+def avif(run):
+    return b"AAAAHGZ0eXBhdmlm" + run[-8:]
 
 
-class CompactGiveUpTest(unittest.TestCase):
-    def test_a_part_that_keeps_failing_is_left_whole_and_the_rest_still_compact(self):
-        db = FakeClickHouse()
-        columns = [column for column in COLUMNS if column not in ("trace", "chunks")]
-        for n, part in enumerate(("p_bad", "p_good")):
-            trace_id, raw = f"{n:064x}", conversation(20 + n)
-            base = {**{column: "0" for column in columns}, "trace_id": trace_id, "size_bytes": str(len(raw)),
-                    "started_at": "2026-11-04 01:00:00.000", "ingested_at": "2026-11-04 09:00:00.000"}
-            db.traces.append({**base, "trace": raw, "chunks": [], "part": part})
-            db.metadata[trace_id] = dict(base)
+def converted(raw):
+    return re.sub(rb"data:image/png;base64,([A-Za-z0-9+/]+)", lambda m: b"data:image/avif;base64," + avif(m[1]), raw)
+
+
+class ConvertTest(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.TemporaryDirectory()
+        self.index = ChunkIndex(self.root.name)
+
+    def tearDown(self):
+        self.index.db.close()
+        self.root.cleanup()
+
+    def convert(self, db):
+        return convert(db, self.index, COLUMNS, log=lambda line: None, shrink=avif)
+
+    def test_older_traces_get_new_rows_with_their_metadata_and_lose_their_old_rows(self):
+        db, originals = legacy_db()
+        with patch.multiple(trace_chunks, _SLICE_FROM=len(originals[f"{2:064x}"]) - 1, _SLICE_BYTES=4096):
+            self.assertEqual(self.convert(db), (5, 1))  # trace 2 is read in 4 KiB slices
+        new = {row["trace_id"]: row for row in db.traces if row["chunk_ids"]}
+        self.assertEqual(sorted(new), sorted(originals)[:5])
+        self.assertEqual([row["trace_id"] for row in db.traces if not row["chunk_ids"]], [f"{5:064x}"])
+        self.assertEqual({row["turns"] for row in new.values()}, {"3"})
+        self.assertEqual({row["ingested_at"] for row in new.values()}, {"2026-11-04 09:00:00.000"})
+        self.assertEqual(new[f"{1:064x}"]["user_agent"], "codex\ttab")
+        self.assertEqual(bodies(db, list(originals)),
+                         {trace_id: converted(raw) if trace_id in new else raw for trace_id, raw in originals.items()})
+        self.assertEqual(self.convert(db), (0, 1), "a second run has nothing to do")
+
+    def test_a_new_row_that_reads_back_wrong_is_deleted_and_the_trace_tried_again(self):
+        db, originals = legacy_db(2)
         real_query = db.query
+        lost = []
 
-        def failing_query(sql, params=None, data=None):
-            if "base64Encode(trace)" in sql and f"{0:064x}" in params.get("ids", ""):
-                raise OSError("MEMORY_LIMIT_EXCEEDED")
+        def lossy_query(sql, params=None, data=None):
+            if sql.startswith("INSERT INTO trace_chunk_data") and not lost:
+                lost.append(True)  # this insert "succeeds" but trace 0's image never lands
+                data = b"\n".join(line for line in data.splitlines() if b"AAAAHGZ0eXBhdmlm" not in line)
             return real_query(sql, params, data)
-        db.query = failing_query
-        with tempfile.TemporaryDirectory() as root:
-            index = ChunkIndex(root)
-            compact(db, index, COLUMNS, log=lambda line: None, wait=lambda seconds: None)
-            index.db.close()
-        self.assertEqual([(row["part"], bool(row["chunks"])) for row in db.traces], [("p_bad", False), ("new", True)])
+        db.query = lossy_query
+        self.assertEqual(self.convert(db), (1, 1))
+        self.assertEqual(sorted((row["trace_id"][-1], bool(row["chunk_ids"])) for row in db.traces),
+                         [("0", False), ("1", True)])
+        self.assertEqual(bodies(db, [f"{0:064x}"])[f"{0:064x}"], originals[f"{0:064x}"], "the old row still reads")
+        self.index.db.execute("DELETE FROM stored")  # forget the lost chunk, so the rerun stores it again
+        self.index.db.commit()
+        self.assertEqual(self.convert(db), (1, 0))
+        self.assertEqual(bodies(db, list(originals)), {key: converted(raw) for key, raw in originals.items()})
 
-    def test_a_trace_too_big_to_read_stays_whole_and_its_neighbours_compact(self):
-        db = FakeClickHouse()
-        columns = [column for column in COLUMNS if column not in ("trace", "chunks")]
-        for n in range(3):
-            trace_id, raw = f"{n:064x}", conversation(20 + n) * (4 if n == 0 else 1)
-            base = {**{column: "0" for column in columns}, "trace_id": trace_id, "size_bytes": str(len(raw)),
-                    "started_at": "2026-11-04 01:00:00.000", "ingested_at": "2026-11-04 09:00:00.000"}
-            db.traces.append({**base, "trace": raw, "chunks": [], "part": "p_mixed"})
-            db.metadata[trace_id] = dict(base)
+    def test_a_trace_too_big_to_read_keeps_its_old_row_and_the_rest_convert(self):
+        db, originals = legacy_db(3)
         real_query = db.query
 
         def capped_query(sql, params=None, data=None):
@@ -296,9 +348,19 @@ class CompactGiveUpTest(unittest.TestCase):
                 raise OSError("MEMORY_LIMIT_EXCEEDED")
             return real_query(sql, params, data)
         db.query = capped_query
-        with tempfile.TemporaryDirectory() as root, patch.object(trace_chunks, "_SLICE_FROM", len(conversation(22)) + 1):
-            index = ChunkIndex(root)
-            compact(db, index, COLUMNS, log=lambda line: None, wait=lambda seconds: None)
-            index.db.close()
-        self.assertEqual(sorted((row["trace_id"][-1], bool(row["chunks"])) for row in db.traces),
-                         [("0", False), ("1", True), ("2", True)])
+        with patch.object(trace_chunks, "_SLICE_FROM", len(originals[f"{2:064x}"]) - 1):  # only trace 2
+            self.assertEqual(self.convert(db), (2, 1))
+        self.assertEqual(sorted((row["trace_id"][-1], bool(row["chunk_ids"])) for row in db.traces),
+                         [("0", True), ("1", True), ("2", False)])
+
+    def test_a_row_written_before_a_crash_is_checked_not_written_again(self):
+        db, originals = legacy_db(1)
+        trace_id = f"{0:064x}"
+        ids, _ = store(db, self.index, originals[trace_id], avif)
+        db.traces.append({**db.traces[0], "trace": b"", "chunk_ids": ids})
+        self.assertEqual(self.convert(db), (1, 0))
+        self.assertEqual([bool(row["chunk_ids"]) for row in db.traces], [True])
+
+
+if __name__ == "__main__":
+    unittest.main()

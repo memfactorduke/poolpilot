@@ -104,6 +104,10 @@ class RecordingDB:
             raise ConnectionError("ClickHouse offline")
         self.calls.append((sql, params, data))
 
+    def rows(self, sql, params=None):
+        self.calls.append((sql, params, None))
+        return [{"id": "0"}]
+
 
 class TracesTest(unittest.TestCase):
     def test_sse_complete_and_transport_secrets_redacted(self):
@@ -158,13 +162,14 @@ class TracesTest(unittest.TestCase):
             self.assertEqual(ingest_logs(db, logs, state), (1, 0))
             self.assertEqual(ingest_logs(db, logs, state), (0, 0))
             self.assertTrue(all("ADD COLUMN IF NOT EXISTS" in call[0] for call in db.calls[3:5]))
-            self.assertTrue(any("ADD COLUMN IF NOT EXISTS chunks" in call[0] for call in db.calls))
+            self.assertTrue(any("ADD COLUMN IF NOT EXISTS chunk_ids" in call[0] for call in db.calls))
             inserts = [call for call in db.calls if call[0].startswith("INSERT INTO traces ")]
             self.assertEqual(len(inserts), 1)
             fields = inserts[0][2].rstrip(b"\n").split(b"\t")
             self.assertEqual(len(fields), len(COLUMNS))
-            self.assertEqual(fields[COLUMNS.index("trace")], b"", "the body lives in trace_chunks")
-            chunks = [call for call in db.calls if call[0].startswith("INSERT INTO trace_chunks ")]
+            self.assertEqual(fields[COLUMNS.index("trace")], b"", "the body lives in trace_chunk_data")
+            self.assertEqual(fields[COLUMNS.index("chunk_ids")], b"[2]", "the failed insert's ID isn't reused")
+            chunks = [call for call in db.calls if call[0].startswith("INSERT INTO trace_chunk_data ")]
             self.assertIn(b"\xff\\0\n", chunks[-1][2])
             self.assertEqual((state / "trace-ingest.sqlite3").stat().st_mode & 0o777, 0o600)
 
@@ -244,7 +249,7 @@ class FidelityTest(unittest.TestCase):
 
             def query(self, sql, params=None):
                 self.params = params
-                return trace_id.encode() + b"\t\t" + base64.b64encode(changed) + b"\n"
+                return trace_id.encode() + b"\t\t\t" + base64.b64encode(changed) + b"\n"
 
         db = BackfillDB()
         rows = list(fidelity_backfill_rows(db))
