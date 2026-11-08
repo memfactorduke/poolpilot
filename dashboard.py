@@ -28,10 +28,14 @@ from model_policy import ModelPolicy, excluded
 from auth_history import AuthHistory
 from alerts import Alerts
 from resets import BankedResets
+import drain
 
 WEB = Path(__file__).resolve().parent / "web"
 MANAGEMENT = "/v8/management"
-RESERVE_PRIORITY = -100
+RESERVE_PRIORITY = drain.RESERVE_PRIORITY
+# Claude quota is read this often for the account at the front of the drain queue, so it steps back before
+# its session runs out, and every five minutes for the rest.
+DRAIN_HEAD_QUOTA_SECONDS = 120
 # An Ultrafast request that an account served at another speed: the plugin's graceful fallback.
 FALLBACK_SQL = "requested_tier = 'ultrafast' AND effective_tier != 'ultrafast' AND account != ''"
 # Errors that aren't worth an alert: the client hung up (499), or something probed a path that isn't an API
@@ -446,6 +450,8 @@ class Dashboard:
         self.auth_history = AuthHistory(self.state)
         self.alerts = Alerts(self.state)
         self.resets = BankedResets(self.proxy, self.state)
+        self.reserve_flags = drain.ReserveFlags(self.state)
+        self.drain_head = set()  # Claude accounts at the front of the drain queue
         self.quota_stale = set()  # accounts whose quota and resets are read again on the next pass
         self.inventory_changed = Event()
         # Inventory passes begun and finished. A change made before pass N begins shows in /api/status once
@@ -618,6 +624,7 @@ class Dashboard:
                     for provider in ("codex", "claude")
                 }
                 rows = []
+                names = {}
                 quota_jobs = []
                 reset_jobs = []
                 ultrafast_ids = []
@@ -643,11 +650,13 @@ class Dashboard:
                     # Cooling accounts keep refreshing usage so their reset time stays accurate.
                     signed_in = provider in ("codex", "claude") and file.get("auth_index") and enabled and not requires_sign_in
                     upstream_id = (file.get("id_token") or {}).get("chatgpt_account_id") or seat.get("account_id")
-                    if signed_in and (now - old[0] >= 300 or identifier in stale):
+                    interval = DRAIN_HEAD_QUOTA_SECONDS if identifier in self.drain_head else 300
+                    if signed_in and (now - old[0] >= interval or identifier in stale):
                         quota_jobs.append((identifier, provider, file["auth_index"], upstream_id))
                     if signed_in and provider == "codex" and (self.resets.due(identifier, now) or identifier in stale):
                         reset_jobs.append((identifier, file["auth_index"], upstream_id))
                     priority = int(file.get("priority") or 0)
+                    names[identifier] = file["name"]
                     claims = file.get('id_token') or {}
                     detected = plan_cache.get(identifier, (0, ''))[1] if provider == 'claude' else ''
                     plan = seat.get('plan') or claims.get('chatgpt_plan_type') or detected or file.get('plan_type') or ''
@@ -665,7 +674,7 @@ class Dashboard:
                     rows.append({"id": identifier, "label": seat.get("label", f"{provider.title()} {index}"),
                                  'plan': plan, 'weight': weight, 'capacity_known': weight is not None,
                                  "provider": provider, "enabled": enabled, "available": available,
-                                 "reserve": priority < 0, "priority": priority,
+                                 "reserve": self.reserve_flags.get(file["name"], priority), "priority": priority,
                                  "status": ("Sign-in required" if requires_sign_in else "Cooling down" if cooling
                                             else file.get("status", "unknown")),
                                  "cooldown_until": file.get("next_retry_after") if cooling else None,
@@ -714,6 +723,7 @@ class Dashboard:
                         for row in rows:
                             if row["provider"] == "codex":
                                 row["resets"] = self.resets.summary_for(row["id"])
+                self.apply_drain_order(rows, names)
             except Exception as error:  # The thread must survive any bad pass and retry.
                 with self.lock:
                     self.snapshot = {**self.snapshot, "proxy_ok": False}
@@ -721,6 +731,27 @@ class Dashboard:
             with self.lock:
                 self.passes_done = current
             self.inventory_changed.wait(15)
+
+    def apply_drain_order(self, rows, names):
+        """Publish the Claude drain order as credential priorities; see drain.py."""
+        with self.lock:
+            accounts = [dict(row) for row in rows]
+        order = drain.plan(accounts)
+        for row in accounts:
+            step = order.get(row["id"])
+            if step is None or step["priority"] == row["priority"]:
+                continue
+            try:
+                self.proxy.manage("/credentials/fields", "PATCH", {"name": names[row["id"]], "priority": step["priority"]})
+            except (OSError, ValueError) as error:
+                print(f"Drain order update failed: {type(error).__name__}", file=sys.stderr, flush=True)
+                order.pop(row["id"])
+        with self.lock:
+            for row in rows:
+                step = order.get(row["id"])
+                if step is not None:
+                    row.update(priority=step["priority"], drain={"position": step["position"], "note": step["note"]})
+            self.drain_head = {identifier for identifier, step in order.items() if step["position"] == 1}
 
     def refresh_catalog(self):
         while True:
@@ -927,10 +958,14 @@ class Dashboard:
         files = self.proxy.manage("/credentials")["files"]
         for file in files:
             if file.get("name") and account_id(file) == identifier:
-                priority = RESERVE_PRIORITY if reserve else 0
-                self.proxy.manage("/credentials/fields", "PATCH", {"name": file["name"], "priority": priority})
+                self.reserve_flags.set(file["name"], reserve)
+                fields = {"reserve": reserve}
+                if (file.get("provider") or file.get("type")) != "claude":
+                    # Claude priorities follow the drain order, which the pass this wakes recomputes.
+                    priority = RESERVE_PRIORITY if reserve else 0
+                    self.proxy.manage("/credentials/fields", "PATCH", {"name": file["name"], "priority": priority})
+                    fields["priority"] = priority
                 # Show the move in /api/status now rather than after the next inventory pass.
-                fields = {"reserve": reserve, "priority": priority}
                 with self.lock:
                     target = self.passes_started + 1
                     self.pending_fields[identifier] = (target, fields)
