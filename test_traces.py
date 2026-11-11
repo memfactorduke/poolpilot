@@ -6,7 +6,7 @@ from pathlib import Path
 
 import json
 
-from traces import COLUMNS, FIDELITY_COLUMNS, _row, fidelity, fidelity_backfill_rows, ingest_logs, init_schema
+from traces import COLUMNS, FIDELITY_COLUMNS, _row, error_reason, fidelity, fidelity_backfill_rows, ingest_logs, init_schema
 
 
 SSE = b"""=== REQUEST INFO ===
@@ -201,6 +201,24 @@ def asked(model="gpt-6.1-sol", tier="ultrafast", effort="high"):
     if tier is not None:
         body["service_tier"] = tier
     return body
+
+
+class ErrorReasonTest(unittest.TestCase):
+    def test_json_error_body(self):
+        raw = (b"=== API RESPONSE ===\n{}\n\n=== RESPONSE ===\nStatus: 400\nContent-Type: application/json\n\n"
+               b'{"type":"error","error":{"type":"invalid_request_error","message":"Claude Code 2.1.280 does\\n not support"}}\n')
+        self.assertEqual(error_reason(raw), "Claude Code 2.1.280 does not support")
+
+    def test_streamed_error_and_plain_string_error(self):
+        sse = b'=== RESPONSE ===\nStatus: 429\n\nevent: error\ndata: {"type":"error","error":{"message":"Slow down."}}\n'
+        self.assertEqual(error_reason(sse), "Slow down.")
+        plain = b'=== RESPONSE ===\nStatus: 502\n\n{"error":"upstream unavailable"}'
+        self.assertEqual(error_reason(plain), "upstream unavailable")
+
+    def test_success_or_unreadable_body_has_no_reason(self):
+        self.assertEqual(error_reason(b'=== RESPONSE ===\nStatus: 200\n\n{"error":{"message":"x"}}'), "")
+        self.assertEqual(error_reason(b"=== RESPONSE ===\nStatus: 500\n\nnot json"), "")
+        self.assertEqual(error_reason(b"no sections"), "")
 
 
 class FidelityTest(unittest.TestCase):

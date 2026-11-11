@@ -489,6 +489,26 @@ def trace_row(raw):
     return _row("backfill.log", raw, 0)
 
 
+def error_reason(raw):
+    """The provider's own message from a failed request's response, on one line, or "" when there is none."""
+    responses = [section for label, section in _parts(raw) if label == b"RESPONSE"]
+    if not responses:
+        return ""
+    head, _, body = responses[-1].partition(b"\n\n")
+    status = _STATUS.search(head)
+    if not status or int(status.group(1)) < 400:
+        return ""
+    candidates = [body] + [line.strip()[5:] if line.strip().startswith(b"data:") else line
+                           for line in body.splitlines() if b'"error"' in line]
+    for candidate in candidates:
+        value = _json(candidate.strip())
+        error = value.get("error")
+        message = error.get("message") if isinstance(error, dict) else error
+        if isinstance(message, str) and message.strip():
+            return " ".join(message.split())[:300]
+    return ""
+
+
 def fidelity_backfill_rows(db):
     """Yield trace_metadata rows with turn counts for traces ingested before the counts existed.
 

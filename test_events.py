@@ -59,6 +59,7 @@ def dashboard(rows=(), accounts=(), alerts=(), config=None):
     app.live_burn_lock = Lock()
     app.open_turn_files = {}
     app.logs = Path("/nonexistent/poolpilot-logs")
+    app.error_reasons = {}
     return app
 
 
@@ -68,6 +69,10 @@ def trace(trace_id, status=200, requested="ultrafast", effective="priority", acc
             "method": "POST", "path": "/v1/responses", "model": "gpt-6.1-sol", "provider": "codex",
             "account": account_name, "requested_tier": requested, "effective_tier": effective,
             "client_ip": "100.77.42.88", "user_agent": "codex-tui/0.154.0"}
+
+
+FLOOR = ("Claude Code 2.1.280 does not support this model; version 2.1.290 or newer is required. "
+         "Run 'claude update', or update the Claude desktop app, then try again.")
 
 
 class SpeedPolicyTest(unittest.TestCase):
@@ -149,6 +154,54 @@ class EventsTest(unittest.TestCase):
         app = dashboard()
         app.events(0, 10)
         self.assertIn(f"(status >= 400 AND NOT ({NOISE_SQL}))", app.db.calls[0][0])
+
+    def test_version_floor_refusal_blames_the_hub_when_the_client_is_new_enough(self):
+        row = {**trace("d" * 64, status=400, requested="", effective=""), "provider": "claude",
+               "model": "claude-fable-5-2", "user_agent": "claude-cli/2.1.322 (external, t3-code, agent-sdk/0.3.284)"}
+        app = dashboard([row], [account("IB-AI")])
+        app.error_reasons["d" * 64] = FLOOR
+        event = app.events(0)["events"][0]
+        self.assertEqual(event["kind"], "client_version_rejected")
+        self.assertEqual((event["presented_version"], event["required_version"]), ("2.1.280", "2.1.290"))
+        self.assertIn("Anthropic refused claude-fable-5-2 for Claude Code on Studio", event["message"])
+        self.assertIn("The client runs 2.1.322", event["message"])
+        self.assertIn('add "t3-code" to claude-header-defaults.native-entrypoints', event["message"])
+
+    def test_version_floor_refusal_asks_an_old_client_to_update(self):
+        row = {**trace("e" * 64, status=400), "provider": "claude", "model": "claude-fable-5-2",
+               "user_agent": "claude-cli/2.1.250 (external, cli)"}
+        app = dashboard([row])
+        app.error_reasons["e" * 64] = FLOOR.replace("2.1.280", "2.1.250")
+        message = app.events(0)["events"][0]["message"]
+        self.assertIn("The client runs 2.1.250: update Claude Code there.", message)
+        self.assertNotIn("hub", message)
+
+    def test_version_floor_refusal_for_a_non_claude_code_client_points_at_the_proxy(self):
+        row = {**trace("f" * 64, status=400), "provider": "claude", "model": "claude-fable-5-2",
+               "user_agent": "curl/8.7.1"}
+        app = dashboard([row])
+        app.error_reasons["f" * 64] = FLOOR
+        self.assertIn("upgrade CLIProxyAPI", app.events(0)["events"][0]["message"])
+
+    def test_other_errors_carry_the_providers_message(self):
+        app = dashboard([trace("a" * 64, status=429)], [account("IB-AI")])
+        app.error_reasons["a" * 64] = "Rate limit reached."
+        event = app.events(0)["events"][0]
+        self.assertEqual((event["kind"], event["reason"]), ("request_error", "Rate limit reached."))
+        self.assertTrue(event["message"].endswith('(Codex CLI on Studio). The provider said: "Rate limit reached."'))
+
+    def test_saved_failures_keep_their_reason_and_the_store_stays_bounded(self):
+        app = dashboard()
+        raw = (b"=== RESPONSE ===\nStatus: 400\nContent-Type: application/json\n\n"
+               b'{"type":"error","error":{"type":"invalid_request_error","message":"' + FLOOR.encode() + b'"}}\n')
+        app.on_trace({"trace_id": "x", "status": 400}, raw, 0)
+        app.on_trace({"trace_id": "ok", "status": 200}, raw, 0)
+        self.assertEqual(app.error_reasons, {"x": FLOOR})
+        import dashboard as module
+        for index in range(module.ERROR_REASONS_KEPT + 5):
+            app.on_trace({"trace_id": str(index), "status": 400}, raw, 0)
+        self.assertEqual(len(app.error_reasons), module.ERROR_REASONS_KEPT)
+        self.assertNotIn("x", app.error_reasons)
 
     def test_failed_fallback_is_reported_as_an_error_that_mentions_the_fallback(self):
         feed = dashboard([trace("c" * 64, status=500)], [account("IB-AI")]).events(0)

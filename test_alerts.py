@@ -58,6 +58,17 @@ class AlertsTest(unittest.TestCase):
         self.alerts.record(feed([error_event(100, 429), error_event(101, 500), error_event(102, 429, "Mark")]), now=110)
         self.assertEqual(len(self.alerts.claim(120)["alerts"]), 3)
 
+    def test_version_refusals_group_by_model_and_client_not_by_trace(self):
+        def refusal(recorded, client):
+            return {"id": f"trace:{recorded}", "kind": "client_version_rejected", "severity": "error",
+                    "provider": "claude", "account": "Main", "model": "claude-fable-5-2", "status": 400,
+                    "client": client, "recorded_at": recorded, "message": "Anthropic refused claude-fable-5-2."}
+        self.alerts.record(feed([refusal(100, "Claude Code on contabo"), refusal(101, "Claude Code on contabo"),
+                                 refusal(102, "Claude Code on Studio")]), now=110)
+        alerts = self.alerts.claim(120)["alerts"]
+        self.assertEqual(sorted(alert["count"] for alert in alerts), [1, 2])
+        self.assertEqual({alert["kind"] for alert in alerts}, {"client_version_rejected"})
+
     def test_standing_issue_reminds_daily_and_resolution_is_told_once(self):
         self.alerts.record(feed(issues=[SIGN_IN]), now=100)
         self.assertEqual(self.reasons(110), [], "a few minutes' grace for standing issues")
