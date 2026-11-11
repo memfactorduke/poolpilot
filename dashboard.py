@@ -190,7 +190,9 @@ PLAN_WEIGHTS = {'plus': 1, 'team': 1, 'business': 1, 'prolite': 10, 'self_serve_
                 'pro': 20, 'promax': 50}
 # Claude (claude.com/pricing since 2026-10-30): Pro 1x, Max 5x, Ultra 10x a week. Ultra's old
 # "Max 20x" name described its five-hour window, which verified Ultra accounts no longer have.
-CLAUDE_WEIGHTS = {'pro': 1, 'max': 5, 'ultra': 10}
+# Team seats (support.claude.com "What is the Team plan?"): Standard 1.25x and Premium 6.25x Pro
+# per session. Anthropic gives no weekly multiple for Team, so the session one stands in.
+CLAUDE_WEIGHTS = {'pro': 1, 'max': 5, 'ultra': 10, 'team': 1.25, 'team_premium': 6.25}
 CAPABILITY_ORDER = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
 
 
@@ -410,9 +412,12 @@ def claude_plan(organization):
     """Name a Claude plan from its organization type and usage tier, as Claude Code reads them.
 
     Claude Code still reports the tiers by their old names: "max_5x" is Max and "max_20x" is Ultra.
+    A Team seat on the "max_5x" tier is a Premium seat.
     """
     kind = {"claude_pro": "pro", "claude_max": "max", "claude_team": "team",
             "claude_enterprise": "enterprise"}.get(organization.get("organization_type"), "")
+    if kind == "team" and organization.get("rate_limit_tier") == "default_claude_max_5x":
+        kind = "team_premium"
     if kind == "max":
         kind = {"default_claude_max_5x": "max", "default_claude_max_20x": "ultra"}.get(
             organization.get("rate_limit_tier"), "")

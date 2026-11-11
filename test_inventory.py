@@ -127,15 +127,18 @@ class InventoryTest(unittest.TestCase):
     def test_claude_plan_sets_account_weight(self):
         _, rows = collect_once(
             [claude_file('max.json', 'a'), claude_file('five.json', 'b'), claude_file('pro.json', 'c'),
-             claude_file('down.json', 'd')],
+             claude_file('down.json', 'd'), claude_file('premium.json', 'e'), claude_file('standard.json', 'f')],
             {'a': {'organization_type': 'claude_max', 'rate_limit_tier': 'default_claude_max_20x'},
              'b': {'organization_type': 'claude_max', 'rate_limit_tier': 'default_claude_max_5x'},
-             'c': {'organization_type': 'claude_pro'}, 'd': ValueError('profile unavailable')},
+             'c': {'organization_type': 'claude_pro'}, 'd': ValueError('profile unavailable'),
+             'e': {'organization_type': 'claude_team', 'rate_limit_tier': 'default_claude_max_5x'},
+             'f': {'organization_type': 'claude_team', 'rate_limit_tier': 'default_claude_team'}},
             {'max.json': {'label': 'Max'}, 'five.json': {'label': 'Five'}, 'pro.json': {'label': 'Pro'},
-             'down.json': {'label': 'Down'}})
+             'down.json': {'label': 'Down'}, 'premium.json': {'label': 'Premium'},
+             'standard.json': {'label': 'Standard'}})
         self.assertEqual({label: (row['plan'], row['weight'], row['capacity_known']) for label, row in rows.items()}, {
             'Max': ('ultra', 10, True), 'Five': ('max', 5, True), 'Pro': ('pro', 1, True),
-            'Down': ('', None, False)})
+            'Down': ('', None, False), 'Premium': ('team_premium', 6.25, True), 'Standard': ('team', 1.25, True)})
 
     def test_codex_plan_sets_account_weight(self):
         # After OpenAI's 2026-10-29 change: Pro $100 10x, Pro $200 20x, Pro $500 50x Plus.
@@ -192,6 +195,9 @@ class InventoryTest(unittest.TestCase):
         # An unknown Max tier stays unsized rather than guessing between Max and Ultra.
         self.assertEqual(claude_plan({'organization_type': 'claude_max', 'rate_limit_tier': 'other'}), '')
         self.assertEqual(claude_plan({'organization_type': 'claude_team'}), 'team')
+        # A Team Premium seat carries the Max tier, as Claude Code reads it.
+        self.assertEqual(claude_plan({'organization_type': 'claude_team', 'rate_limit_tier': 'default_claude_max_5x'}),
+                         'team_premium')
         self.assertEqual(claude_plan({}), '')
 
 
