@@ -11,6 +11,7 @@ const calls = [];
 const refreshes = [];
 const requests = [];
 let renders = 0;
+const anchors = [];
 const context = vm.createContext({
   accounts: () => [],
   accountState: () => "ready",
@@ -25,7 +26,7 @@ const context = vm.createContext({
   h: () => ({}),
   document: {},
   globalThis: {localStorage: null},
-  modelView: {show: "all", filter: "", scroll: new Map(), fallback: null},
+  modelView: {show: "all", filter: "", scroll: new Map(), fallback: null, kept: new Set()},
   snapshot: {model_revision: "r1", models: {codex: [{slug: "model-a", display_name: "Model A", enabled: false}]}, speed_policy: {}},
   pendingModels: new Map(),
   modelQueue: Promise.resolve(),
@@ -43,10 +44,12 @@ const context = vm.createContext({
   notice: () => {},
 });
 vm.runInContext(source, context);
-vm.runInContext("renderModels = () => { renders += 1; }", context);
+context.anchors = anchors;
+vm.runInContext("renderModels = (anchorId) => { renders += 1; anchors.push(anchorId); }", context);
 context.renders = renders;
 
 const toggle = {
+  id: "model-codex-model-a",
   attrs: {"aria-checked": "false"},
   getAttribute(name) { return this.attrs[name] ?? null; },
   setAttribute(name, value) { this.attrs[name] = value; },
@@ -56,6 +59,8 @@ const toggle = {
   context.toggleModel("codex", "model-a", {display_name: "Model A"}, toggle);
   assert.equal(vm.runInContext("pendingModels.get('codex/model-a')", context), true);
   assert.equal(vm.runInContext("renders", context), 1, "the model view renders optimistically");
+  assert.equal(anchors[0], "model-codex-model-a", "the render keeps the switched row where it is on screen");
+  assert.ok(vm.runInContext("modelView.kept.has('codex/model-a')", context), "a filtered view keeps the switched row listed");
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls.length, 1);
   assert.equal(calls[0].body.revision, "r1");
@@ -72,6 +77,7 @@ const toggle = {
   assert.equal(vm.runInContext("snapshot.model_revision", context), "r3");
   assert.equal(vm.runInContext("pendingModels.size", context), 0);
   assert.ok(refreshes.length >= 2, "the settled operation refreshes status");
+  assert.deepEqual(anchors, ["model-codex-model-a", "model-codex-model-a"], "the settled render keeps the same row in place");
 
   context.snapshot.speed_policy = {editable: true, ultrafast_fallback: true};
   const fallback = context.setFallback(false);
@@ -83,7 +89,7 @@ const toggle = {
   await fallback;
   assert.equal(vm.runInContext("modelView.fallback", context), null);
   assert.equal(context.snapshot.speed_policy.ultrafast_fallback, true);
-  console.log("Browser models passed optimistic rendering and one-shot revision recovery");
+  console.log("Browser models passed optimistic rendering, keeping the switched row in place, and one-shot revision recovery");
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

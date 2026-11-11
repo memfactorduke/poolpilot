@@ -61,7 +61,8 @@ function saveModelPreferences() {
   catch {}
 }
 
-const modelView = {...loadModelPreferences(), scroll: new Map(), fallback: null};
+// `kept`: models switched under the On or Off filter stay listed until the filter changes, so a row never vanishes under the pointer.
+const modelView = {...loadModelPreferences(), scroll: new Map(), fallback: null, kept: new Set()};
 const activityCache = new Map();
 let resetArmed = null; // {id, until}: the reset button asks once more before it spends a credit
 let resetBusy = null;
@@ -1370,10 +1371,15 @@ function speedLegend(provider, models) {
     h("span", {class: "note", text: client}));
 }
 
-function renderModels() {
+// Re-renders keep the row being looked at (`anchorId`, else the focused control, else the first switch on screen)
+// at the same height on screen, so rows above it changing size or leaving the view don't move the page.
+function renderModels(anchorId = "") {
   if (!snapshot) return;
   const focusedId = document.activeElement && element("models").contains(document.activeElement)
     ? document.activeElement.id : "";
+  const anchor = element("models").hidden ? null : (anchorId && element(anchorId)) || (focusedId && element(focusedId))
+    || [...element("matrices").querySelectorAll("button.switch")].find((toggle) => toggle.getBoundingClientRect().bottom > 0);
+  const anchorTop = anchor?.id ? anchor.getBoundingClientRect().top : null;
   for (const wrap of element("matrices").querySelectorAll(".mx-wrap")) {
     const provider = wrap.closest(".mx-card")?.dataset.provider;
     if (provider) modelView.scroll.set(provider, {left: wrap.scrollLeft, top: wrap.scrollTop});
@@ -1387,7 +1393,7 @@ function renderModels() {
   element("catalog-time").textContent = catalogTime ? `catalog refreshed ${when(catalogTime)}` : "";
   element("model-show").replaceChildren(...[["all", `All ${all.length}`], ["on", `On ${on}`], ["off", `Off ${all.length - on}`]].map(([value, label]) =>
     h("button", {type: "button", id: `model-show-${value}`, "aria-pressed": String(modelView.show === value),
-      onclick: () => { modelView.show = value; saveModelPreferences(); renderModels(); }}, label)));
+      onclick: () => { modelView.show = value; modelView.kept.clear(); saveModelPreferences(); renderModels(); }}, label)));
   const term = modelView.filter.toLowerCase().trim();
   const cards = [];
   for (const provider of providerList) {
@@ -1397,8 +1403,9 @@ function renderModels() {
     for (const model of models) {
       const id = model.slug ?? model.id;
       const offering = columns.filter((account) => (account.models ?? []).includes(id));
-      if (modelView.show === "on" && !model.enabled) continue;
-      if (modelView.show === "off" && model.enabled) continue;
+      const kept = modelView.kept.has(`${provider}/${id}`);
+      if (modelView.show === "on" && !model.enabled && !kept) continue;
+      if (modelView.show === "off" && model.enabled && !kept) continue;
       if (term && ![id, model.display_name, provider, ...offering.map((account) => account.label)].join(" ").toLowerCase().includes(term)) continue;
       const ready = offering.filter((account) => accountState(account) === "ready").length;
       const entitled = ultrafastAccounts(provider, id);
@@ -1457,6 +1464,8 @@ function renderModels() {
     if (position) { wrap.scrollLeft = position.left; wrap.scrollTop = position.top; }
   }
   if (focusedId) element(focusedId)?.focus({preventScroll: true});
+  const moved = anchorTop === null ? null : element(anchor.id);
+  if (moved) window.scrollBy(0, moved.getBoundingClientRect().top - anchorTop);
 }
 
 function catalogModel(provider, id) {
@@ -1472,7 +1481,8 @@ function toggleModel(provider, id, model, toggle) {
   const entry = catalogModel(provider, id);
   if (entry) entry.enabled = enabled;
   pendingModels.set(key, enabled);
-  renderModels();
+  modelView.kept.add(key);
+  renderModels(toggle.id);
   modelQueue = modelQueue.then(async () => {
     let result = null;
     let failure = null;
@@ -1497,7 +1507,7 @@ function toggleModel(provider, id, model, toggle) {
         : `${failure?.message || "The model setting could not be saved."} Refresh and try again.`);
     }
     ++refreshGeneration; // drop a status read that left before this change
-    if (page === "models") renderModels();
+    if (page === "models") renderModels(toggle.id);
   });
   modelQueue.then(() => refresh(true));
 }
@@ -2211,7 +2221,7 @@ function selectPage(name) {
   }
   if (page !== "pool" && selectedAccount) closeInspector();
   if (page !== "traces") closeDetail();
-  if (changed) closeIssues();
+  if (changed) { closeIssues(); modelView.kept.clear(); }
   if (snapshot) renderPage();
   if (changed && previous) {
     const heading = element(`${page}-title`);
@@ -2404,6 +2414,7 @@ element("refresh").addEventListener("click", queueRefresh);
 element("model-filter").value = modelView.filter;
 element("model-filter").addEventListener("input", (event) => {
   modelView.filter = event.currentTarget.value;
+  modelView.kept.clear();
   saveModelPreferences();
   renderModels();
 });
