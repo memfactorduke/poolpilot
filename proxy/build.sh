@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+# The hub Mini runs macOS 26; without this, cgo stamps the build machine's version and dyld refuses to load it there.
+export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-26.0}
 project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 destination=${1:-"$project/build/proxy"}
 mkdir -p "$destination"
