@@ -38,7 +38,7 @@ Codex reauthentication passes the account's email and workspace to OpenAI sign-i
 
 Some ChatGPT plans give an account free usage resets, and Anthropic gives Claude plans free limit resets. A reset sets the account's weekly and 5-hour limits back to full right away. The hub checks each signed-in Codex and Claude account's banked resets every 10 minutes. It shows only the count and the soonest expiry; credit and grant IDs stay on the hub.
 
-For Claude, only full resets count: the ones that clear both the 5-hour and the weekly limit. Fable resets only return what Fable used to the weekly limit, so the hub leaves them for Claude Code and claude.ai. Anthropic offers resets only to Claude Code, so the hub reads and claims them with Claude Code's User-Agent (`CLAUDE_CLIENT_VERSION` in `dashboard.py`). If a claim fails with `ineligible: cli_version`, raise that version.
+For Claude, the resets that count are the ones that clear the weekly limit: full resets (5-hour and weekly) and weekly resets. Fable resets only return what Fable used, and session resets only clear the 5-hour window, which refills on its own; the hub leaves both for Claude Code and claude.ai. Anthropic offers resets only to Claude Code, so the hub reads and claims them with Claude Code's User-Agent (`CLAUDE_CLIENT_VERSION` in `dashboard.py`). If a claim fails with `ineligible: cli_version`, raise that version.
 
 In the web UI, a Codex or Claude account card with banked resets shows ↺ and the count. Select the account and choose **Use reset**, then **Confirm** within five seconds. In the menu, the count appears next to the account, and turns blue when the account is out. Click the account and choose **Use banked reset…**.
 

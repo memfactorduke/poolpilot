@@ -136,9 +136,10 @@ class ClaudeResetTest(unittest.TestCase):
             grant('fable', '2026-11-20T00:00:00Z', clears=('five_hour', 'seven_day_overage_included'),
                   gives_back_weekly=True),
             grant('session', '2026-11-20T00:00:00Z', clears=('five_hour',)),
+            grant('weekly', '2027-02-01T00:00:00Z', clears=('seven_day', 'seven_day_overage_included')),
             grant('paused', '2026-11-20T00:00:00Z', paused=True), grant('spent', '2026-11-20T00:00:00Z', left=0),
             grant('Bad ID!', '2026-11-20T00:00:00Z')]}})
-        self.assertEqual([item['id'] for item in grants], ['later', 'later', 'soon'])
+        self.assertEqual([item['id'] for item in grants], ['later', 'later', 'soon', 'weekly'])
         self.assertEqual(claude_grants({'cedar_ember': {'eligible': False, 'grants': [grant('a', None)]}}), [])
         self.assertEqual(claude_grants({'cedar_ember': None}), [])
 
@@ -161,6 +162,11 @@ class ClaudeResetTest(unittest.TestCase):
         self.assertEqual(proxy.cooldown_resets, ['idx'])
         self.assertEqual((result['reset'], result['available']), (True, 0))
         self.assertEqual(json.loads((self.state / 'resets.jsonl').read_text())['outcome'], 'reset')
+
+    def test_weekly_reset_says_only_the_week_came_back(self):
+        proxy = FakeClaude([grant('wk', '2026-12-10T22:00:00Z', clears=('seven_day',))], [(200, {'result': 'reset'})])
+        result = BankedResets(proxy, self.state).redeem('acct', 'Main', 'idx', None, 'claude')
+        self.assertEqual(result['message'], "Main's weekly limit is back to full.")
 
     def test_retry_reuses_the_claim_request_id(self):
         proxy = FakeClaude([grant('one', '2026-12-10T22:00:00Z')], [TimeoutError(), (200, {'result': 'reset'})])

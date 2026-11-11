@@ -59,10 +59,11 @@ def available_credits(data):
 
 
 def claude_grants(data):
-    """The Claude full resets the account holds, one entry per use, Anthropic's next pick first.
+    """The Claude resets the account holds that clear its weekly limit, one entry per use, Anthropic's next pick first.
 
-    Only grants that clear both the 5-hour and the weekly limit count. Fable resets (gives_back_weekly) only return
-    what Fable used, so they don't put the account back to full and the hub leaves them alone.
+    Full resets clear the 5-hour and weekly limits; weekly resets clear only the weekly one, which is the limit that
+    keeps an account out for days. Fable resets (gives_back_weekly) only return what Fable used, and session resets
+    only the 5-hour window, which refills on its own; the hub leaves both alone.
     """
     status = (data or {}).get("cedar_ember")
     if not isinstance(status, dict) or not status.get("eligible"):
@@ -70,11 +71,12 @@ def claude_grants(data):
     grants = [grant for grant in status.get("grants") or [] if isinstance(grant, dict)
               and isinstance(grant.get("id"), str) and CLAUDE_GRANT_ID.match(grant["id"])
               and not grant.get("paused") and not grant.get("gives_back_weekly")
-              and {"five_hour", "seven_day"} <= set(grant.get("clears") or [])
+              and "seven_day" in (grant.get("clears") or [])
               and isinstance(grant.get("resets_left"), int) and grant["resets_left"] > 0]
     first = status.get("next_grant_id")
     grants.sort(key=lambda grant: (grant["id"] != first, expiry_key(grant.get("ends_at"))))
-    return [{"id": grant["id"], "title": grant.get("label") or "Limit reset", "expires_at": grant.get("ends_at")}
+    return [{"id": grant["id"], "title": grant.get("label") or "Limit reset", "expires_at": grant.get("ends_at"),
+             "clears": list(grant["clears"])}
             for grant in grants for _ in range(grant["resets_left"])]
 
 
@@ -184,7 +186,8 @@ class BankedResets:
                 pass
             left = self.summary_for(identifier) or {}
             return {"reset": True, "available": left.get("available", 0), "next_expiry": left.get("next_expiry"),
-                    "message": f"{label} is back to full usage."}
+                    "message": f"{label} is back to full usage." if "five_hour" in credit.get("clears", ["five_hour"])
+                    else f"{label}'s weekly limit is back to full."}
 
     def record(self, label, credit_id, status, outcome):
         line = {"at": int(time.time()), "account": label, "credit": credit_id[-8:], "http": status, "outcome": outcome}
