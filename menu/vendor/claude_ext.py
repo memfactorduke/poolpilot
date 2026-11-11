@@ -750,7 +750,7 @@ class PoolUI:
     lane_provider_ids = ('sienna',)
     balancing_key = 'claude_balancing'
     seats_hint = 'In fill order. Balancing sets the order, the reserve and credits.'
-    size_hint = 'Its share of the headline. Pro 1×, Max 5×, Max 20×.'
+    size_hint = 'Its share of the headline. Pro 1×, Max 5×, Ultra 10×, Team 1.25×, Team Premium 6.25×.'
     welcome_suffix = ' It can pool Claude accounts for Claude Code too.'
     meter_tip_suffix = ' With the Claude pool, it shows one number per pool.'
     install_command = ('claude', 'install')
@@ -778,7 +778,7 @@ class PoolUI:
                 'a day, and moves only when that account reaches a limit.')
 
     reserve_footer = ('The reserve is used only when every other account is out; the menu bar turns red while it '
-                      'serves. Your biggest account, such as a Max 20× plan, makes a good reserve.')
+                      'serves. Your biggest account, such as an Ultra plan, makes a good reserve.')
 
     @staticmethod
     def lane_copy(pid: str) -> dict:
@@ -812,7 +812,7 @@ class PoolUI:
 
     @staticmethod
     def overview_footer(updated: str, weighs: str) -> str:
-        return f'{updated}. {weighs} each account by its size: Pro 1×, Max 5×, Max 20×.'
+        return f'{updated}. {weighs} each account by its size: Pro 1×, Max 5×, Ultra 10×, Team 1.25×, Team Premium 6.25×.'
 
     @staticmethod
     def seat_detail_views(seat, m) -> list:
@@ -1484,7 +1484,7 @@ def claude_details(pane, seat, m):
 
     rows = [
         st.form_row('Name', f'Pool login {seat.name}' if seat.name else None, field_),
-        st.form_row('Size', 'Its share of the headline. Pro 1×, Max 5×, Max 20×.', size),
+        st.form_row('Size', 'Its share of the headline. Pro 1×, Max 5×, Ultra 10×, Team 1.25×, Team Premium 6.25×.', size),
         pane.order_row(seat, m),
         st.form_row('In rotation', state_sub, rotation),
         pane.balancing_link('Usage credits', credits_summary(seat, m)),
