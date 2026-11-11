@@ -45,6 +45,13 @@ DISK_CHECK_SECONDS = 300
 DISK_WARN_FREE = 0.15
 DISK_CRITICAL_FREE = 0.05
 NOISE_SQL = "status = 499 OR (status = 404 AND model = '' AND provider = '')"
+ERROR_REASONS_KEPT = 5000
+# Failed traces whose message isn't in memory (a restart came between ingestion and the feed) are read back from
+# storage, at most this many per feed pass.
+STORED_REASON_READS = 10
+# Anthropic refuses a model to Claude Code builds older than the model's minimum version.
+VERSION_FLOOR = re.compile(r"Claude Code (\d+\.\d+\.\d+) does not support this model; "
+                           r"version (\d+\.\d+\.\d+) or newer is required")
 TIER_NAMES = {"priority": "Fast", "fast": "Fast", "ultrafast": "Ultrafast", "flex": "Flex"}
 EVENT_WINDOW = 7 * 86400
 # "Served as requested" windows, in days, and how long one ClickHouse read of them is reused.
@@ -408,6 +415,28 @@ def client_app(agent):
     return re.split(r"[/ (;]", agent, maxsplit=1)[0][:40] or "Other client"
 
 
+def version_floor_message(subject, client, user_agent, presented, required):
+    """Say who has to act when Anthropic refuses a model for the Claude Code version it was shown.
+
+    The proxy passes a recognized Claude Code app's own version through. Any other app is presented as the proxy's
+    built-in Claude Code baseline, so the refusal can name a version the client never ran."""
+    def parts(version):
+        return tuple(int(part) for part in version.split("."))
+    who = client or "a client"
+    lead = f"Anthropic refused {subject} for {who}: it needs Claude Code {required} or newer and was shown {presented}."
+    actual = re.match(r"claude-cli/(\d+\.\d+\.\d+)", user_agent or "")
+    if actual and parts(actual.group(1)) < parts(required):
+        return f"{lead} The client runs {actual.group(1)}: update Claude Code there."
+    if actual:
+        entry = re.search(r"\(external,\s*([^,)]+)", user_agent)
+        name = entry.group(1).strip() if entry else "unknown"
+        return (f"{lead} The client runs {actual.group(1)}, so the hub's proxy replaced its version because it doesn't "
+                f"recognize the app (entrypoint \"{name}\"). Fix on the hub: add \"{name}\" to "
+                f"claude-header-defaults.native-entrypoints, or upgrade CLIProxyAPI to a newer Claude baseline.")
+    return (f"{lead} The hub's proxy presents non-Claude Code clients as Claude Code {presented}. Fix on the hub: "
+            f"upgrade CLIProxyAPI to a newer Claude baseline.")
+
+
 def claude_plan(organization):
     """Name a Claude plan from its organization type and usage tier, as Claude Code reads them.
 
@@ -464,6 +493,7 @@ class Dashboard:
         self.live_burn_lock = Lock()
         self.open_turn_files = {}
         self.speed_failures = 0
+        self.error_reasons = {}
         self.tailnet_lock = Lock()
         self.tailnet_names = {}
         self.tailnet_checked = float("-inf")
@@ -780,8 +810,7 @@ class Dashboard:
                     except OSError as error:
                         print(f"Turn speed table unavailable: {type(error).__name__}", file=sys.stderr, flush=True)
                 imported, self.deferred_oversize_traces = traces.ingest_logs(
-                    self.db, self.logs, self.state, self.record_speeds if self.speeds_ready else None,
-                    self.chunk_index)
+                    self.db, self.logs, self.state, self.on_trace, self.chunk_index)
                 if imported:
                     self.last_import = int(time.time())
                 self.record_ingest(True)
@@ -790,6 +819,39 @@ class Dashboard:
                 print(f"Trace ingestion failed: {type(error).__name__}", file=sys.stderr, flush=True)
             self.check_storage_space()
             time.sleep(3)
+
+    def on_trace(self, trace, raw, modified_ns):
+        """Data derived from each trace as it's saved: per-turn speeds, and the provider's message for a failure."""
+        if self.speeds_ready:
+            self.record_speeds(trace, raw, modified_ns)
+        if trace["status"] >= 400:
+            try:
+                reason = traces.error_reason(raw)
+            except Exception:
+                reason = ""
+            if reason:
+                self.remember_reason(trace["trace_id"], reason)
+
+    def remember_reason(self, trace_id, reason):
+        if len(self.error_reasons) >= ERROR_REASONS_KEPT:
+            self.error_reasons.pop(next(iter(self.error_reasons)))
+        self.error_reasons[trace_id] = reason
+
+    def error_reason(self, trace_id, budget):
+        """A failed trace's provider message. Kept from ingestion, or read back from storage after a restart.
+
+        `budget` is a one-item list of stored reads still allowed in this feed pass, so a burst stays cheap."""
+        known = self.error_reasons.get(trace_id)
+        if known is not None or budget[0] <= 0:
+            return known or ""
+        budget[0] -= 1
+        try:
+            stored = self.trace(trace_id)
+            reason = traces.error_reason(stored["trace"].encode()) if stored else ""
+        except Exception:
+            reason = ""
+        self.remember_reason(trace_id, reason)
+        return reason
 
     def record_speeds(self, trace, raw, modified_ns):
         """Save a trace's per-turn speeds. A failure here never holds up the trace itself."""
@@ -1383,6 +1445,7 @@ class Dashboard:
                 SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096, optimize_read_in_order = 0, read_in_order_use_buffering = 0, optimize_distinct_in_order = 0, optimize_aggregation_in_order = 0""", {"since": int(since * 1000), "limit": limit})
         except (OSError, ValueError, KeyError):
             rows, traces_ok = [], False
+        reads = [STORED_REASON_READS]
         for row in rows:
             recorded = int(row["ingested_ms"]) / 1000
             cursor = max(cursor, recorded)
@@ -1399,10 +1462,18 @@ class Dashboard:
                     "url": f"{public}/#traces/{row['trace_id']}" if public else ""}
             where = f" on {label}" if label else ""
             source = f" ({client})" if client else ""
-            if status >= 400:
+            reason = self.error_reason(row["trace_id"], reads) if status >= 400 else ""
+            floor = VERSION_FLOOR.search(reason)
+            if floor:
+                items.append({**base, "kind": "client_version_rejected", "severity": "error", "reason": reason,
+                              "presented_version": floor.group(1), "required_version": floor.group(2),
+                              "message": version_floor_message(subject, client, row.get("user_agent", ""),
+                                                               floor.group(1), floor.group(2))})
+            elif status >= 400:
                 after = f" after falling back from Ultrafast to {served}" if fallback else ""
-                items.append({**base, "kind": "request_error", "severity": "error",
-                              "message": f"{subject} failed with HTTP {status}{after}{where}{source}."})
+                said = f' The provider said: "{reason}"' if reason else ""
+                items.append({**base, "kind": "request_error", "severity": "error", "reason": reason,
+                              "message": f"{subject} failed with HTTP {status}{after}{where}{source}.{said}"})
             else:
                 items.append({**base, "kind": "speed_fallback", "severity": "warning",
                               "requested_speed": "Ultrafast", "served_speed": served,

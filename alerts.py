@@ -32,6 +32,8 @@ def fingerprint(event):
     if kind == "request_error":
         parts = (event.get("provider", ""), event.get("account", ""), event.get("model", ""), str(event.get("status", "")))
         return "request_error:" + ":".join(parts)
+    if kind == "client_version_rejected":
+        return f"client_version_rejected:{event.get('provider', '')}:{event.get('model', '')}:{event.get('client', '')}"
     if kind == "speed_fallback":
         return "speed_fallback"
     if kind in ("sign_in_required", "sign_in_restored"):

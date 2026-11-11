@@ -144,7 +144,8 @@ The feed accepts the same Tailscale identity as the dashboard, or `Authorization
 ## Alerts for bots
 
 The hub turns the event feed into alerts once a minute. Each one is told once when it starts, then once a day until someone acknowledges it:
-- **Errors:** identical errors (same provider, account, model and status) collapse into one alert with a count.
+- **Errors:** identical errors (same provider, account, model and status) collapse into one alert with a count. The alert quotes the provider's own error message when the response carried one; the event has it as `reason`.
+- **Claude version refusals:** Anthropic refuses some models to Claude Code builds older than a minimum version. Those are `client_version_rejected` alerts, one per model and client, with `presented_version` and `required_version`. The message says who has to act. If the client really is too old, it says to update Claude Code there. If the client is new enough, the hub's proxy replaced its version: CLIProxyAPI passes through only the Claude Code entrypoints it recognizes and presents every other client as its built-in baseline. Then the fix is on the hub: add the app's entrypoint to `claude-header-defaults.native-entrypoints` in the proxy configuration, or upgrade CLIProxyAPI to a release with a newer baseline. The hub lists `t3-code`, the entrypoint T3 Code sends.
 - **Fallbacks:** Ultrafast-to-Fast fallbacks share a single alert.
 - **Standing issues:** sign-in required, account unavailable and outages alert only after they've lasted 10 minutes, or 2 minutes for outages. An issue that clears before anyone is told is dropped. One that clears after it was told, but before it was acknowledged, gets one "resolved" notice.
 - **After acknowledgement:** a problem that happens again is reported again, at most once a day.
