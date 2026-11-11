@@ -10,6 +10,8 @@ a total time only. `served_speed` is what the provider reported back (OpenAI's `
 
 from datetime import datetime, timezone
 import json
+import os
+from pathlib import Path
 import re
 
 import trace_chunks
@@ -261,6 +263,60 @@ def turn_rows(trace, raw, modified_ns, untimed=False):
             "cached_input_tokens": turn["cached"],
         })
     return rows
+
+
+# While a WebSocket session is open, the proxy spools each of its requests to its own file under the logs folder
+# and publishes the whole session as one trace only when the socket closes, which can be half an hour later.
+OPEN_TURN_FOLDER = "request-log-parts-websocket-timeline-"
+
+
+def _open_turn_files(logs_dir):
+    """Every spool file of an open WebSocket session. Sessions close mid-listing, so a vanished folder is skipped
+    (pathlib's glob raises on one)."""
+    try:
+        folders = [entry.path for entry in os.scandir(logs_dir) if entry.name.startswith(OPEN_TURN_FOLDER)]
+    except OSError:
+        return
+    for folder in folders:
+        try:
+            names = [entry.name for entry in os.scandir(folder)]
+        except OSError:
+            continue
+        yield from (Path(folder, name) for name in names if name.startswith("request-") and name.endswith(".tmp"))
+
+
+def turn_key(asked_ms, input_tokens, output_tokens):
+    """What identifies one turn both in an open session's spool file and, once published, in `turn_speeds`."""
+    return int(asked_ms), int(input_tokens), int(output_tokens)
+
+
+def open_turns(logs_dir, since, cache):
+    """Turns finished at or after `since` (Unix seconds) in WebSocket sessions that are still open.
+
+    Each is a dict with `key` (see `turn_key`), `done` (Unix seconds) and the token counts. `cache` maps a spool
+    file to its last parse so unchanged files aren't read again; files no longer listed drop out of it."""
+    seen, turns = set(), []
+    for path in _open_turn_files(logs_dir):
+        try:
+            meta = path.stat()
+            if meta.st_mtime < since:
+                continue
+            identity = (meta.st_size, meta.st_mtime_ns)
+            seen.add(path)
+            if path not in cache or cache[path][0] != identity:
+                cache[path] = (identity, _websocket_turns(path.read_bytes()))
+        except OSError:  # the session closed and the proxy removed its spool
+            continue
+        for turn in cache[path][1]:
+            if turn["asked"] is None or turn["done"] is None or turn["done"].timestamp() < since:
+                continue
+            asked_ms = int(turn["asked"].timestamp()) * 1000 + turn["asked"].microsecond // 1000
+            turns.append({"key": turn_key(asked_ms, turn["input"], turn["output"]), "done": turn["done"].timestamp(),
+                          "input_tokens": turn["input"], "cached_input_tokens": turn["cached"],
+                          "output_tokens": turn["output"], "reasoning_tokens": turn["reasoning"]})
+    for path in set(cache) - seen:
+        del cache[path]
+    return turns
 
 
 def insert(db, rows):

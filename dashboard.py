@@ -61,6 +61,11 @@ BURN_WINDOW_NAMES = {"1h": "hour", "24h": "24 hours", "7d": "7 days", "30d": "30
 BURN_CACHE_SECONDS = 120
 # A daily rate needs at least an hour of history, so a pool minutes old doesn't turn one turn into a huge figure.
 BURN_MIN_SECONDS = 3600
+# Live burn: tokens a second over the turns that finished in the last five minutes, reread at most this often.
+LIVE_BURN_SECONDS = 300
+LIVE_BURN_CACHE_SECONDS = 5
+# Turns still running this long are counted when they finish, so the live read looks back this far for their start.
+LIVE_BURN_LONGEST_TURN = 6 * 3600
 
 
 def percent_of(part, whole):
@@ -120,6 +125,28 @@ def burn_window(seconds, sums, turns, first_at, now):
     return {"seconds": seconds, "covered_seconds": covered, "since_setup": covered < seconds, "turns": turns,
             "tokens": tokens, "per_day": round(tokens * 86400 / covered), **sums,
             **{f"{kind}_per_day": round(sums[kind] * 86400 / covered) for kind in BURN_KINDS}}
+
+
+def live_window(stored, unpublished, seconds=LIVE_BURN_SECONDS):
+    """Tokens a second over the turns that finished in the last `seconds`.
+
+    `stored` are turns already in `turn_speeds`; `unpublished` are finished turns of WebSocket sessions still open
+    (see `speeds.open_turns`). A session's turns move from the second list to the first when it closes, so a turn
+    in both is counted once, by its `key`."""
+    known = {turn["key"] for turn in stored}
+    extra = [turn for turn in unpublished if turn["key"] not in known]
+    turns = [*stored, *extra]
+    sums = {kind: sum(int(turn[kind]) for turn in turns) for kind in BURN_KINDS}
+    tokens = sums["input_tokens"] + sums["output_tokens"]
+    window = {"seconds": seconds, "turns": len(turns), "open_session_turns": len(extra), "tokens": tokens,
+              "per_second": round(tokens / seconds, 1), **sums,
+              **{f"{kind}_per_second": round(sums[kind] / seconds, 1) for kind in BURN_KINDS}}
+    window["message"] = (
+        f"{window['per_second']:,.1f} tokens a second over the last {seconds // 60} minutes: "
+        f"{window['input_tokens_per_second']:,.1f} input ({window['cached_input_tokens_per_second']:,.1f} cached) and "
+        f"{window['output_tokens_per_second']:,.1f} output, from {len(turns):,} turns"
+        + (f", {len(extra):,} of them in sessions still open." if extra else "."))
+    return window
 
 
 def burn_message(key, window):
@@ -428,6 +455,9 @@ class Dashboard:
         self.speeds_ready = False
         self.speed_report_cache = (0.0, None)
         self.token_burn_cache = (0.0, None)
+        self.live_burn_cache = (0.0, None)
+        self.live_burn_lock = Lock()
+        self.open_turn_files = {}
         self.speed_failures = 0
         self.tailnet_lock = Lock()
         self.tailnet_names = {}
@@ -1244,6 +1274,34 @@ class Dashboard:
         self.token_burn_cache = (time.time(), result)
         return result
 
+    def optional_live_burn(self):
+        try:
+            return self.live_burn() if self.speeds_ready else None
+        except (OSError, ValueError, KeyError, IndexError):
+            return None
+
+    def live_burn(self):
+        """Tokens a second over the last five minutes, from every turn that finished in them (see `live_window`).
+
+        A WebSocket session's trace is published only when the socket closes, so its finished turns are also read
+        from the proxy's spool files while it is still open; otherwise Codex would show up minutes late."""
+        with self.live_burn_lock:
+            cached_at, cached = self.live_burn_cache
+            if cached is not None and time.time() - cached_at < LIVE_BURN_CACHE_SECONDS:
+                return cached
+            seconds = LIVE_BURN_SECONDS
+            stored = [{"key": speeds.turn_key(row["asked_ms"], row["input_tokens"], row["output_tokens"]), **row}
+                      for row in self.db.rows(f"""
+                SELECT toUnixTimestamp64Milli(started_at) AS asked_ms, {', '.join(BURN_KINDS)}
+                FROM {speeds.SPEED_TABLE} FINAL
+                WHERE started_at >= now() - INTERVAL {seconds + LIVE_BURN_LONGEST_TURN} SECOND
+                  AND started_at + toIntervalMillisecond(total_ms) >= now64(3) - INTERVAL {seconds} SECOND
+                SETTINGS max_threads = 1""")]
+            unpublished = speeds.open_turns(self.logs, time.time() - seconds, self.open_turn_files)
+            result = live_window(stored, unpublished, seconds)
+            self.live_burn_cache = (time.time(), result)
+            return result
+
     def open_issues(self, snapshot):
         """What is wrong right now, worst first, in sentences a person or a bot can relay as is."""
         issues = []
@@ -1490,7 +1548,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path.path == "/api/stats":
                 self.respond(200, {**self.app.stats(), "request_fidelity": self.app.request_fidelity(),
                                    "speeds": self.app.optional_speed_report(),
-                                   "token_burn": self.app.optional_token_burn()})
+                                   "token_burn": self.app.optional_token_burn(),
+                                   "live_burn": self.app.optional_live_burn()})
             elif path.path == "/api/routing":
                 self.respond(200, self.app.routing(parse_qs(path.query).get("window", ["1h"])[0]))
             elif re.fullmatch(r'/api/reauth/[A-Za-z0-9_-]{43}', path.path):
