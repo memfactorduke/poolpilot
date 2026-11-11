@@ -1,12 +1,14 @@
-"""Banked usage resets for Codex accounts.
+"""Banked usage resets for Codex and Claude accounts.
 
-ChatGPT gives some plans free "reset my usage limit" credits. Redeeming one puts the account's weekly and
-5-hour windows back to full. The hub reads each Codex account's credits on a slow cadence and redeems one
-when an operator asks. It only ever consumes a credit the account already has; it never buys one.
+ChatGPT gives some plans free "reset my usage limit" credits, and Anthropic gives Claude plans free limit resets
+("grants"). Redeeming one puts the account's weekly and 5-hour windows back to full. The hub reads each account's
+resets on a slow cadence and redeems one when an operator asks. It only ever uses a reset the account already has;
+it never buys one.
 """
 import datetime as dt
 import json
 import math
+import re
 from threading import Lock
 import time
 import uuid
@@ -15,12 +17,21 @@ from reauth import ReauthError
 
 CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
 CONSUME_URL = CREDITS_URL + "/consume"
+# Claude Code reads its resets from the usage endpoint and claims one per organization, under the program
+# Anthropic calls "cedar_ember".
+CLAUDE_STATUS_URL = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
+CLAUDE_CLAIM_URL = "https://api.anthropic.com/api/organizations/{organization}/reset_rate_limits"
+CLAUDE_PROGRAM = "cedar_ember"
+CLAUDE_GRANT_ID = re.compile(r"^[a-z0-9_-]{1,40}$")
 POLL_SECONDS = 600
 RETRY_SECONDS = 120  # a failed read is tried again this much sooner than a regular poll
 OUTCOMES = {
     "already_redeemed": "That reset was already used. Refresh and try again.",
+    "already_used": "That reset was already used. Refresh and try again.",
     "nothing_to_reset": "{label}'s usage doesn't need a reset right now, so the reset wasn't used.",
+    "not_limited": "{label}'s usage doesn't need a reset right now, so the reset wasn't used.",
     "no_credit": "{label} has no banked resets.",
+    "cooldown": "{label} used a reset a short while ago. Claude allows the next one later.",
 }
 
 
@@ -37,7 +48,7 @@ def expiry_key(value):
 
 
 def available_credits(data):
-    """The credits the account can redeem now, soonest to expire first."""
+    """The Codex credits the account can redeem now, soonest to expire first."""
     credits = [{"id": credit["id"], "title": credit.get("title") or "Usage reset",
                 "expires_at": credit.get("expires_at")}
                for credit in (data.get("credits") or []) if isinstance(credit, dict)
@@ -47,9 +58,30 @@ def available_credits(data):
     return credits
 
 
+def claude_grants(data):
+    """The Claude full resets the account holds, one entry per use, Anthropic's next pick first.
+
+    Only grants that clear both the 5-hour and the weekly limit count. Fable resets (gives_back_weekly) only return
+    what Fable used, so they don't put the account back to full and the hub leaves them alone.
+    """
+    status = (data or {}).get("cedar_ember")
+    if not isinstance(status, dict) or not status.get("eligible"):
+        return []
+    grants = [grant for grant in status.get("grants") or [] if isinstance(grant, dict)
+              and isinstance(grant.get("id"), str) and CLAUDE_GRANT_ID.match(grant["id"])
+              and not grant.get("paused") and not grant.get("gives_back_weekly")
+              and {"five_hour", "seven_day"} <= set(grant.get("clears") or [])
+              and isinstance(grant.get("resets_left"), int) and grant["resets_left"] > 0]
+    first = status.get("next_grant_id")
+    grants.sort(key=lambda grant: (grant["id"] != first, expiry_key(grant.get("ends_at"))))
+    return [{"id": grant["id"], "title": grant.get("label") or "Limit reset", "expires_at": grant.get("ends_at")}
+            for grant in grants for _ in range(grant["resets_left"])]
+
+
 def summary(credits):
     """What leaves the hub: a count and the soonest expiry. Credit IDs stay on the hub."""
-    return {"available": len(credits), "next_expiry": credits[0]["expires_at"] if credits else None}
+    expiries = sorted((credit["expires_at"] for credit in credits), key=expiry_key)
+    return {"available": len(credits), "next_expiry": expiries[0] if expiries else None}
 
 
 class BankedResets:
@@ -72,44 +104,73 @@ class BankedResets:
         with self.lock:
             self.cache[identifier] = (time.monotonic() if now is None else now, value)
 
-    def credits(self, auth_index, account_id):
+    def credits(self, auth_index, account_id, provider="codex"):
+        if provider == "claude":
+            status, data = self.proxy.claude_call(auth_index, "GET", CLAUDE_STATUS_URL)
+            if status != 200 or not isinstance(data, dict) or not isinstance(data.get("cedar_ember"), (dict, type(None))):
+                raise ValueError(f"Claude resets unavailable (HTTP {status})")
+            return claude_grants(data)
         status, data = self.proxy.codex_call(auth_index, account_id, "GET", CREDITS_URL)
         if status != 200 or not isinstance(data, dict):
             raise ValueError(f"Reset credits unavailable (HTTP {status})")
         return available_credits(data)
 
-    def poll(self, identifier, auth_index, account_id, now):
+    def poll(self, identifier, auth_index, account_id, now, provider="codex"):
         try:
-            self.remember(identifier, summary(self.credits(auth_index, account_id)), now)
+            self.remember(identifier, summary(self.credits(auth_index, account_id, provider)), now)
         except Exception:  # A failed read keeps the last count and retries soon.
             self.remember(identifier, self.summary_for(identifier), now - POLL_SECONDS + RETRY_SECONDS)
 
-    def redeem(self, identifier, label, auth_index, account_id):
-        """Redeem the soonest-expiring credit and clear the proxy's cooldown for the account."""
+    def consume(self, provider, auth_index, account_id, credit, request_id):
+        """Spend one reset: (HTTP status, outcome code or None, whether it was used)."""
+        if provider == "claude":  # account_id is the Claude organization here
+            status, data = self.proxy.claude_call(
+                auth_index, "POST", CLAUDE_CLAIM_URL.format(organization=account_id),
+                {"program": CLAUDE_PROGRAM, "grant_id": credit["id"], "request_id": request_id})
+            data = data if isinstance(data, dict) else {}
+            result = data.get("result")
+            if status == 429:
+                result = "rate_limited"
+            elif result == "ineligible" and data.get("reason"):
+                result = f"ineligible: {data['reason']}"
+            return status, result, status == 200 and result == "reset"
+        body = {"credit_id": credit["id"], "redeem_request_id": request_id}
+        status, data = self.proxy.codex_call(auth_index, account_id, "POST", CONSUME_URL, body)
+        outcome = data.get("code") if isinstance(data, dict) else None
+        return status, outcome, outcome == "reset" or (status == 200 and outcome is None)
+
+    def redeem(self, identifier, label, auth_index, account_id, provider="codex"):
+        """Redeem the account's next reset and clear the proxy's cooldown for the account."""
+        upstream = "Claude" if provider == "claude" else "ChatGPT"
         with self.redeem_lock:
             try:
-                credits = self.credits(auth_index, account_id)
+                credits = self.credits(auth_index, account_id, provider)
             except (OSError, ValueError) as error:
-                raise ReauthError(502, "ChatGPT didn't return this account's banked resets. Try again.") from error
+                raise ReauthError(502, f"{upstream} didn't return this account's banked resets. Try again.") from error
             self.remember(identifier, summary(credits))
             if not credits:
                 raise ReauthError(409, f"{label} has no banked resets.")
             credit = credits[0]
-            # The same redeem_request_id on retry, so a dropped connection can't spend two credits.
-            body = {"credit_id": credit["id"], "redeem_request_id": str(uuid.uuid4())}
+            if provider == "claude":
+                try:
+                    account_id = self.proxy.claude_profile(auth_index).get("uuid")
+                except (OSError, ValueError) as error:
+                    raise ReauthError(502, "Claude didn't return this account's organization. Try again.") from error
+                if not isinstance(account_id, str) or not account_id:
+                    raise ReauthError(502, "Claude didn't return this account's organization. Try again.")
+            # The same request ID on retry, so a dropped connection can't spend two resets.
+            request_id = str(uuid.uuid4())
             for attempt in (1, 2):
                 try:
-                    status, data = self.proxy.codex_call(auth_index, account_id, "POST", CONSUME_URL, body)
+                    status, outcome, used = self.consume(provider, auth_index, account_id, credit, request_id)
                     break
-                except OSError as error:
+                except (OSError, ValueError) as error:
                     if attempt == 2:
-                        raise ReauthError(504, "ChatGPT didn't answer. The reset may still apply; "
+                        raise ReauthError(504, f"{upstream} didn't answer. The reset may still apply; "
                                                "check the account again in a minute.") from error
-            outcome = data.get("code") if isinstance(data, dict) else None
-            used = outcome == "reset" or (status == 200 and outcome is None)
             self.record(label, credit["id"], status, outcome)
             try:
-                self.remember(identifier, summary(self.credits(auth_index, account_id)))
+                self.remember(identifier, summary(self.credits(auth_index, account_id, provider)))
             except (OSError, ValueError):
                 self.remember(identifier, summary(credits[1:] if used else credits))
             if not used:

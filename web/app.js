@@ -1119,7 +1119,7 @@ function renderInspector() {
           h("dt", {text: "Access token"}), h("dd", {}, state === "signin" ? h("span", {class: "bad-text", text: "Rejected by the provider"})
             : expiry ? h("span", {class: expiry < new Date() ? "bad-text" : ""}, `${expiry < new Date() ? "Expired" : "Expires"} ${when(expiry)} · `, poolTime(expiry)) : h("span", {class: "muted", text: "Unknown"})),
           canSignIn ? [h("dt", {text: "Sign-ins · 30 days"}), h("dd", {class: "num", text: String(account.auth?.reauth_count_30d ?? 0)})] : null,
-          account.provider === "codex" ? [h("dt", {text: "Banked resets"}), h("dd", {}, resetLine(account))] : null,
+          ["codex", "claude"].includes(account.provider) ? [h("dt", {text: "Banked resets"}), h("dd", {}, resetLine(account))] : null,
           h("dt", {text: "Models"}), h("dd", {}, `${offered.length} offered`, catalog.length ? h("span", {class: "muted", text: `· ${onCount} on in the catalog`}) : null)),
         offered.length ? h("div", {class: "modelchips"}, offered.slice(0, 24).map((model) => h("span", {class: enabled.get(model) === false ? "off" : "", text: model})),
           offered.length > 24 ? h("span", {text: `+${offered.length - 24}`}) : null) : null),
@@ -1188,7 +1188,7 @@ async function loadActivity(id, retry = false) {
 }
 
 function bankedResets(account) {
-  return account.provider === "codex" && account.resets?.available > 0 ? account.resets : null;
+  return ["codex", "claude"].includes(account.provider) && account.resets?.available > 0 ? account.resets : null;
 }
 
 function resetTitle(account) {

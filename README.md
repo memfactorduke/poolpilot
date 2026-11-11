@@ -36,11 +36,13 @@ Codex reauthentication passes the account's email and workspace to OpenAI sign-i
 
 ## Use a banked reset
 
-Some ChatGPT plans give an account free usage resets. A reset sets the account's weekly and 5-hour limits back to full right away. The hub checks each signed-in Codex account's banked resets every 10 minutes. It shows only the count and the soonest expiry; credit IDs stay on the hub.
+Some ChatGPT plans give an account free usage resets, and Anthropic gives Claude plans free limit resets. A reset sets the account's weekly and 5-hour limits back to full right away. The hub checks each signed-in Codex and Claude account's banked resets every 10 minutes. It shows only the count and the soonest expiry; credit and grant IDs stay on the hub.
 
-In the web UI, a Codex account card with banked resets shows ↺ and the count. Select the account and choose **Use reset**, then **Confirm** within five seconds. In the menu, the count appears next to the account, and turns blue when the account is out. Click the account and choose **Use banked reset…**.
+For Claude, only full resets count: the ones that clear both the 5-hour and the weekly limit. Fable resets only return what Fable used to the weekly limit, so the hub leaves them for Claude Code and claude.ai. Anthropic offers resets only to Claude Code, so the hub reads and claims them with Claude Code's User-Agent (`CLAUDE_CLIENT_VERSION` in `dashboard.py`). If a claim fails with `ineligible: cli_version`, raise that version.
 
-The hub redeems the credit that expires soonest. A retry after a dropped connection reuses the same redeem request ID, so one click can't spend two credits. After a successful reset, the hub clears the proxy's cooldown for the account and reads its quota again. When ChatGPT reports that the account doesn't need a reset, the credit is kept and the action says so. PoolPilot never buys a reset. Each attempt is logged to `resets.jsonl` in the dashboard state directory. `POST /api/accounts/<id>/reset` does the same for scripts on an authorized device.
+In the web UI, a Codex or Claude account card with banked resets shows ↺ and the count. Select the account and choose **Use reset**, then **Confirm** within five seconds. In the menu, the count appears next to the account, and turns blue when the account is out. Click the account and choose **Use banked reset…**.
+
+For Codex, the hub redeems the credit that expires soonest. For Claude, it claims the full reset Anthropic lists as next, or else the one that expires soonest. A retry after a dropped connection reuses the same request ID, so one click can't spend two resets. After a successful reset, the hub clears the proxy's cooldown for the account and reads its quota again. When ChatGPT or Claude reports that the account doesn't need a reset, or Claude is in its cooldown between resets, the reset is kept and the action says so. PoolPilot never buys a reset. Each attempt is logged to `resets.jsonl` in the dashboard state directory. `POST /api/accounts/<id>/reset` does the same for scripts on an authorized device.
 
 ## Sign-in history
 
