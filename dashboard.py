@@ -46,6 +46,9 @@ DISK_WARN_FREE = 0.15
 DISK_CRITICAL_FREE = 0.05
 NOISE_SQL = "status = 499 OR (status = 404 AND model = '' AND provider = '')"
 ERROR_REASONS_KEPT = 5000
+# Failed traces whose message isn't in memory (a restart came between ingestion and the feed) are read back from
+# storage, at most this many per feed pass.
+STORED_REASON_READS = 10
 # Anthropic refuses a model to Claude Code builds older than the model's minimum version.
 VERSION_FLOOR = re.compile(r"Claude Code (\d+\.\d+\.\d+) does not support this model; "
                            r"version (\d+\.\d+\.\d+) or newer is required")
@@ -822,10 +825,28 @@ class Dashboard:
             except Exception:
                 reason = ""
             if reason:
-                # Held in memory for the event feed; the alert watcher reads it within a minute.
-                if len(self.error_reasons) >= ERROR_REASONS_KEPT:
-                    self.error_reasons.pop(next(iter(self.error_reasons)))
-                self.error_reasons[trace["trace_id"]] = reason
+                self.remember_reason(trace["trace_id"], reason)
+
+    def remember_reason(self, trace_id, reason):
+        if len(self.error_reasons) >= ERROR_REASONS_KEPT:
+            self.error_reasons.pop(next(iter(self.error_reasons)))
+        self.error_reasons[trace_id] = reason
+
+    def error_reason(self, trace_id, budget):
+        """A failed trace's provider message. Kept from ingestion, or read back from storage after a restart.
+
+        `budget` is a one-item list of stored reads still allowed in this feed pass, so a burst stays cheap."""
+        known = self.error_reasons.get(trace_id)
+        if known is not None or budget[0] <= 0:
+            return known or ""
+        budget[0] -= 1
+        try:
+            stored = self.trace(trace_id)
+            reason = traces.error_reason(stored["trace"].encode()) if stored else ""
+        except Exception:
+            reason = ""
+        self.remember_reason(trace_id, reason)
+        return reason
 
     def record_speeds(self, trace, raw, modified_ns):
         """Save a trace's per-turn speeds. A failure here never holds up the trace itself."""
@@ -1419,6 +1440,7 @@ class Dashboard:
                 SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096, optimize_read_in_order = 0, read_in_order_use_buffering = 0, optimize_distinct_in_order = 0, optimize_aggregation_in_order = 0""", {"since": int(since * 1000), "limit": limit})
         except (OSError, ValueError, KeyError):
             rows, traces_ok = [], False
+        reads = [STORED_REASON_READS]
         for row in rows:
             recorded = int(row["ingested_ms"]) / 1000
             cursor = max(cursor, recorded)
@@ -1435,7 +1457,7 @@ class Dashboard:
                     "url": f"{public}/#traces/{row['trace_id']}" if public else ""}
             where = f" on {label}" if label else ""
             source = f" ({client})" if client else ""
-            reason = self.error_reasons.get(row["trace_id"], "") if status >= 400 else ""
+            reason = self.error_reason(row["trace_id"], reads) if status >= 400 else ""
             floor = VERSION_FLOOR.search(reason)
             if floor:
                 items.append({**base, "kind": "client_version_rejected", "severity": "error", "reason": reason,

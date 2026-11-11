@@ -60,6 +60,7 @@ def dashboard(rows=(), accounts=(), alerts=(), config=None):
     app.open_turn_files = {}
     app.logs = Path("/nonexistent/poolpilot-logs")
     app.error_reasons = {}
+    app.trace = lambda identifier: None
     return app
 
 
@@ -189,6 +190,22 @@ class EventsTest(unittest.TestCase):
         event = app.events(0)["events"][0]
         self.assertEqual((event["kind"], event["reason"]), ("request_error", "Rate limit reached."))
         self.assertTrue(event["message"].endswith('(Codex CLI on Studio). The provider said: "Rate limit reached."'))
+
+    def test_after_a_restart_the_reason_is_read_back_from_storage_within_a_budget(self):
+        import dashboard as module
+        rows = [{**trace(f"{index:064d}", status=400), "provider": "claude", "model": "claude-fable-5-2",
+                 "user_agent": "claude-cli/2.1.322 (external, mcp)"} for index in range(module.STORED_REASON_READS + 3)]
+        app = dashboard(rows)
+        reads = []
+        stored = ("=== RESPONSE ===\nStatus: 400\n\n" + json.dumps({"type": "error", "error": {"message": FLOOR}}))
+        app.trace = lambda identifier: reads.append(identifier) or {"trace": stored}
+        kinds = [event["kind"] for event in app.events(0)["events"]]
+        self.assertEqual(len(reads), module.STORED_REASON_READS)
+        self.assertEqual(kinds.count("client_version_rejected"), module.STORED_REASON_READS)
+        self.assertEqual(kinds.count("request_error"), 3)
+        app.events(0)
+        self.assertEqual(len(reads), module.STORED_REASON_READS + 3, "only the three still unknown are read")
+        self.assertEqual(len(app.error_reasons), module.STORED_REASON_READS + 3)
 
     def test_saved_failures_keep_their_reason_and_the_store_stays_bounded(self):
         app = dashboard()
