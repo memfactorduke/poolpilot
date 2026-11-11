@@ -1,6 +1,8 @@
+diff --git a/sdk/api/handlers/claude/code_handlers.go b/sdk/api/handlers/claude/code_handlers.go
+index 90c6a311..dd8e36ed 100644
 --- a/sdk/api/handlers/claude/code_handlers.go
 +++ b/sdk/api/handlers/claude/code_handlers.go
-@@ -159,7 +159,22 @@
+@@ -160,7 +160,22 @@ func rewriteClaudeDDModelInBody(rawJSON []byte) []byte {
  func (h *ClaudeCodeAPIHandler) ClaudeModels(c *gin.Context) {
  	cfg := h.CurrentConfig()
  	disableCloaking := cfg != nil && cfg.ClaudeCode.DisableCloakingModelList

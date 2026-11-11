@@ -1,7 +1,8 @@
 diff --git a/internal/api/handlers/management/auth_files_provider_oauth.go b/internal/api/handlers/management/auth_files_provider_oauth.go
+index 0d057981..93a76ab6 100644
 --- a/internal/api/handlers/management/auth_files_provider_oauth.go
 +++ b/internal/api/handlers/management/auth_files_provider_oauth.go
-@@ -239,7 +239,7 @@
+@@ -240,7 +240,7 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
  			Storage:  tokenStorage,
  			Metadata: metadata,
  		}
