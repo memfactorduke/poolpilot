@@ -1,6 +1,165 @@
+diff --git a/internal/api/middleware/request_logging.go b/internal/api/middleware/request_logging.go
+index 72c13855..f80b5ea7 100644
+--- a/internal/api/middleware/request_logging.go
++++ b/internal/api/middleware/request_logging.go
+@@ -460,11 +460,11 @@ func captureRequestInfoBody(c *gin.Context, info *RequestInfo) error {
+ 	if maxBytes <= 0 || maxBytes > maxDeferredErrorRequestBodyBytes {
+ 		maxBytes = maxDeferredErrorRequestBodyBytes
+ 	}
+-	info.Body = decodeCapturedRequestBodyForLogWithLimit(bodyBytes, c.Request.Header.Get("Content-Encoding"), maxBytes)
++	info.Body = decodeCapturedRequestBodyForLogWithLimit(bodyBytes, c.Request.Header.Get("Content-Encoding"), maxBytes, true)
+ 	return nil
+ }
+ 
+-func decodeCapturedRequestBodyForLogWithLimit(raw []byte, encoding string, limit int64) []byte {
++func decodeCapturedRequestBodyForLogWithLimit(raw []byte, encoding string, limit int64, preserveWireOnLimit ...bool) []byte {
+ 	if len(raw) == 0 || limit <= 0 {
+ 		return raw
+ 	}
+@@ -487,6 +487,10 @@ func decodeCapturedRequestBodyForLogWithLimit(raw []byte, encoding string, limit
+ 			}
+ 			body = decoded
+ 			if truncated {
++				// Preserve the entire wire body in full traces without inflating an oversized frame.
++				if len(preserveWireOnLimit) > 0 && preserveWireOnLimit[0] {
++					return raw
++				}
+ 				if len(body) > 0 && !bytes.HasSuffix(body, []byte("\n")) {
+ 					body = append(body, '\n')
+ 				}
+diff --git a/internal/api/middleware/request_logging_test.go b/internal/api/middleware/request_logging_test.go
+index f328c3c1..8d14de21 100644
+--- a/internal/api/middleware/request_logging_test.go
++++ b/internal/api/middleware/request_logging_test.go
+@@ -897,26 +897,17 @@ func captureOf(t *testing.T, body []byte, limit int64) (captured, restored []byt
+ 	return info.Body, restored
+ }
+ 
+-// A small zstd body that expands past the capture bound is decoded to at most the bound when no max-request-body-bytes is
+-// configured (the capture runs before authentication), or to the configured limit when that is smaller; the request body is
+-// restored for the handler either way. 40 MiB is enough to pass the 32 MiB bound without a heavy fixture.
++// Oversized zstd expansions remain bounded while the full wire body is retained for tracing.
+ func TestCaptureRequestInfoBoundsZstdExpansionWithoutAConfiguredLimit(t *testing.T) {
+ 	gin.SetMode(gin.TestMode)
+ 	bomb := streamingZstdBomb(t, 40<<20)
+ 	if int64(len(bomb)) > maxErrorOnlyCapturedRequestBodyBytes {
+ 		t.Fatalf("the probe body is %d bytes, over the 1 MiB capture bound", len(bomb))
+ 	}
+-	marker := int64(len("\n[DECOMPRESSED REQUEST BODY TRUNCATED]"))
+-	for _, c := range []struct{ limit, bound int64 }{{0, maxDeferredErrorRequestBodyBytes}, {-1, maxDeferredErrorRequestBodyBytes}, {1 << 40, maxDeferredErrorRequestBodyBytes}, {4096, 4096}} {
+-		captured, restored := captureOf(t, bomb, c.limit)
+-		if int64(len(captured)) > c.bound+marker || int64(len(captured)) < c.bound {
+-			t.Fatalf("limit %d: captured %d bytes, want the bound %d plus the marker", c.limit, len(captured), c.bound)
+-		}
+-		if !bytes.HasSuffix(captured, []byte("[DECOMPRESSED REQUEST BODY TRUNCATED]")) {
+-			t.Fatalf("limit %d: no truncation marker", c.limit)
+-		}
+-		if !bytes.Equal(restored, bomb) {
+-			t.Fatalf("limit %d: the request body was not restored for the handler (%d bytes)", c.limit, len(restored))
++	for _, limit := range []int64{0, -1, 1 << 40, 4096} {
++		captured, restored := captureOf(t, bomb, limit)
++		if !bytes.Equal(captured, bomb) || !bytes.Equal(restored, bomb) {
++			t.Fatalf("limit %d: full wire body was not preserved for tracing and the handler", limit)
+ 		}
+ 	}
+ }
+diff --git a/internal/logging/request_logger.go b/internal/logging/request_logger.go
+index cdc56790..cf46b873 100644
+--- a/internal/logging/request_logger.go
++++ b/internal/logging/request_logger.go
+@@ -73,7 +73,7 @@ type RequestLogger interface {
+ // StreamingLogWriter handles real-time logging of streaming response chunks.
+ // It provides methods for writing streaming response data asynchronously.
+ type StreamingLogWriter interface {
+-	// WriteChunkAsync writes a response chunk asynchronously (non-blocking).
++	// WriteChunkAsync queues a response chunk and may apply backpressure.
+ 	//
+ 	// Parameters:
+ 	//   - chunk: The response chunk to write
+diff --git a/internal/logging/request_logger_format.go b/internal/logging/request_logger_format.go
+index 6026bb9e..e2f6d6ca 100644
+--- a/internal/logging/request_logger_format.go
++++ b/internal/logging/request_logger_format.go
+@@ -88,6 +88,9 @@ func writeRequestInfoWithBody(
+ 	if _, errWrite := io.WriteString(w, "=== REQUEST INFO ===\n"); errWrite != nil {
+ 		return errWrite
+ 	}
++	if _, errWrite := io.WriteString(w, "PoolPilot Trace: atomic-v1\n"); errWrite != nil {
++		return errWrite
++	}
+ 	if _, errWrite := io.WriteString(w, fmt.Sprintf("Version: %s\n", buildinfo.Version)); errWrite != nil {
+ 		return errWrite
+ 	}
+@@ -380,7 +383,7 @@ func writeResponseSection(w io.Writer, statusCode int, statusWritten bool, respo
+ 	if responseHeaders != nil {
+ 		for key, values := range responseHeaders {
+ 			for _, value := range values {
+-				if _, errWrite := io.WriteString(w, fmt.Sprintf("%s: %s\n", key, value)); errWrite != nil {
++				if _, errWrite := io.WriteString(w, fmt.Sprintf("%s: %s\n", key, util.MaskSensitiveHeaderValue(key, value))); errWrite != nil {
+ 					return errWrite
+ 				}
+ 			}
+diff --git a/internal/logging/request_logger_streaming.go b/internal/logging/request_logger_streaming.go
+index 15c67163..6065b1f4 100644
+--- a/internal/logging/request_logger_streaming.go
++++ b/internal/logging/request_logger_streaming.go
+@@ -2,7 +2,6 @@ package logging
+ 
+ import (
+ 	"bytes"
+-	"fmt"
+ 	"net/http"
+ 	"os"
+ 	"strings"
+@@ -83,7 +82,7 @@ type FileStreamingLogWriter struct {
+ 	apiResponseTimestamp time.Time
+ }
+ 
+-// WriteChunkAsync writes a response chunk asynchronously (non-blocking).
++// WriteChunkAsync queues a response chunk, applying backpressure if disk falls behind.
+ //
+ // Parameters:
+ //   - chunk: The response chunk to write
+@@ -96,12 +95,7 @@ func (w *FileStreamingLogWriter) WriteChunkAsync(chunk []byte) {
+ 	chunkCopy := make([]byte, len(chunk))
+ 	copy(chunkCopy, chunk)
+ 
+-	// Non-blocking send
+-	select {
+-	case w.chunkChan <- chunkCopy:
+-	default:
+-		// Channel is full, skip this chunk to avoid blocking
+-	}
++	w.chunkChan <- chunkCopy
+ }
+ 
+ // WriteStatus buffers the response status and headers for later writing.
+@@ -240,19 +234,7 @@ func (w *FileStreamingLogWriter) Close() error {
+ 		w.logFilename = "error-" + w.logFilename
+ 	}
+ 
+-	logFile, _, errOpen := createUniqueLogFile(w.logsDir, w.logFilename)
+-	if errOpen != nil {
+-		w.cleanupTempFiles()
+-		return fmt.Errorf("failed to create log file: %w", errOpen)
+-	}
+-
+-	writeErr := w.writeFinalLog(logFile)
+-	if errClose := logFile.Close(); errClose != nil {
+-		log.WithError(errClose).Warn("failed to close request log file")
+-		if writeErr == nil {
+-			writeErr = errClose
+-		}
+-	}
++	writeErr := publishRequestLog(w.logsDir, w.logFilename, w.writeFinalLog)
+ 
+ 	w.cleanupTempFiles()
+ 	return writeErr
+diff --git a/internal/logging/request_logger_writer.go b/internal/logging/request_logger_writer.go
+index 8d6c446d..a12009aa 100644
 --- a/internal/logging/request_logger_writer.go
 +++ b/internal/logging/request_logger_writer.go
-@@ -133,42 +133,32 @@
+@@ -133,42 +133,32 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
  		responseToWrite = response
  	}
  
@@ -69,7 +228,7 @@
  	}
  
  	if force && !l.enabled {
-@@ -265,7 +255,7 @@
+@@ -265,7 +255,7 @@ func (l *FileRequestLogger) generateErrorFilename(url string, requestID ...strin
  //   - error: An error if directory creation fails, nil otherwise
  func (l *FileRequestLogger) ensureLogsDir() error {
  	if _, err := os.Stat(l.logsDir); os.IsNotExist(err) {
@@ -78,7 +237,7 @@
  	}
  	return nil
  }
-@@ -315,8 +305,44 @@
+@@ -315,8 +305,44 @@ func (l *FileRequestLogger) generateFilename(url string, requestID ...string) st
  // createUniqueLogFile atomically opens a unique log file within dir. If a file with filename already exists,
  // it avoids overwriting by injecting an incrementing sequence number before the trailing request ID component.
  func createUniqueLogFile(dir, filename string) (*os.File, string, error) {
@@ -125,7 +284,7 @@
  	}
  	ext := filepath.Ext(filename)
  	base := strings.TrimSuffix(filename, ext)
-@@ -328,27 +354,19 @@
+@@ -328,27 +354,19 @@ func createUniqueLogFile(dir, filename string) (*os.File, string, error) {
  		idPart = base[idx+1:]
  	}
  
@@ -144,143 +303,30 @@
 -		logCandidate, errCandidate := os.OpenFile(candidatePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
 -		if errCandidate == nil {
 -			return logCandidate, candidatePath, nil
--		}
--		if !os.IsExist(errCandidate) {
--			return nil, "", errCandidate
--		}
--	}
--	return nil, "", fmt.Errorf("too many conflicting log files for %s", filename)
 +	for seq := 0; seq <= 1000; seq++ {
 +		candidate := filename
 +		if seq > 0 {
 +			candidate = fmt.Sprintf("%s_%d-%s%s", prefix, seq, idPart, ext)
-+		}
+ 		}
+-		if !os.IsExist(errCandidate) {
+-			return nil, "", errCandidate
 +		target := filepath.Join(dir, candidate)
 +		if err := claim(target); err == nil {
 +			return target, nil
 +		} else if !os.IsExist(err) {
 +			return "", err
-+		}
-+	}
+ 		}
+ 	}
+-	return nil, "", fmt.Errorf("too many conflicting log files for %s", filename)
 +	return "", fmt.Errorf("too many conflicting log files for %s", filename)
  }
  
  // sanitizeForFilename replaces characters that are not safe for filenames.
---- a/internal/logging/request_logger_streaming.go
-+++ b/internal/logging/request_logger_streaming.go
-@@ -3,6 +3,5 @@
- import (
- 	"bytes"
--	"fmt"
- 	"os"
- 	"time"
- 
-@@ -77,7 +77,7 @@
- 	apiResponseTimestamp time.Time
- }
- 
--// WriteChunkAsync writes a response chunk asynchronously (non-blocking).
-+// WriteChunkAsync queues a response chunk, applying backpressure if disk falls behind.
- //
- // Parameters:
- //   - chunk: The response chunk to write
-@@ -90,12 +90,7 @@
- 	chunkCopy := make([]byte, len(chunk))
- 	copy(chunkCopy, chunk)
- 
--	// Non-blocking send
--	select {
--	case w.chunkChan <- chunkCopy:
--	default:
--		// Channel is full, skip this chunk to avoid blocking
--	}
-+	w.chunkChan <- chunkCopy
- }
- 
- // WriteStatus buffers the response status and headers for later writing.
-@@ -222,19 +217,7 @@
- 		return nil
- 	}
- 
--	logFile, _, errOpen := createUniqueLogFile(w.logsDir, w.logFilename)
--	if errOpen != nil {
--		w.cleanupTempFiles()
--		return fmt.Errorf("failed to create log file: %w", errOpen)
--	}
--
--	writeErr := w.writeFinalLog(logFile)
--	if errClose := logFile.Close(); errClose != nil {
--		log.WithError(errClose).Warn("failed to close request log file")
--		if writeErr == nil {
--			writeErr = errClose
--		}
--	}
-+	writeErr := publishRequestLog(w.logsDir, w.logFilename, w.writeFinalLog)
- 
- 	w.cleanupTempFiles()
- 	return writeErr
---- a/internal/logging/request_logger_format.go
-+++ b/internal/logging/request_logger_format.go
-@@ -88,6 +88,9 @@
- 	if _, errWrite := io.WriteString(w, "=== REQUEST INFO ===\n"); errWrite != nil {
- 		return errWrite
- 	}
-+	if _, errWrite := io.WriteString(w, "PoolPilot Trace: atomic-v1\n"); errWrite != nil {
-+		return errWrite
-+	}
- 	if _, errWrite := io.WriteString(w, fmt.Sprintf("Version: %s\n", buildinfo.Version)); errWrite != nil {
- 		return errWrite
- 	}
-@@ -380,7 +383,7 @@
- 	if responseHeaders != nil {
- 		for key, values := range responseHeaders {
- 			for _, value := range values {
--				if _, errWrite := io.WriteString(w, fmt.Sprintf("%s: %s\n", key, value)); errWrite != nil {
-+				if _, errWrite := io.WriteString(w, fmt.Sprintf("%s: %s\n", key, util.MaskSensitiveHeaderValue(key, value))); errWrite != nil {
- 					return errWrite
- 				}
- 			}
---- a/internal/logging/request_logger.go
-+++ b/internal/logging/request_logger.go
-@@ -72,7 +72,7 @@
- // StreamingLogWriter handles real-time logging of streaming response chunks.
- // It provides methods for writing streaming response data asynchronously.
- type StreamingLogWriter interface {
--	// WriteChunkAsync writes a response chunk asynchronously (non-blocking).
-+	// WriteChunkAsync queues a response chunk and may apply backpressure.
- 	//
- 	// Parameters:
- 	//   - chunk: The response chunk to write
---- a/internal/api/middleware/request_logging.go
-+++ b/internal/api/middleware/request_logging.go
-@@ -454,11 +454,11 @@
- 	if maxBytes <= 0 || maxBytes > maxDeferredErrorRequestBodyBytes {
- 		maxBytes = maxDeferredErrorRequestBodyBytes
- 	}
--	info.Body = decodeCapturedRequestBodyForLogWithLimit(bodyBytes, c.Request.Header.Get("Content-Encoding"), maxBytes)
-+	info.Body = decodeCapturedRequestBodyForLogWithLimit(bodyBytes, c.Request.Header.Get("Content-Encoding"), maxBytes, true)
- 	return nil
- }
- 
--func decodeCapturedRequestBodyForLogWithLimit(raw []byte, encoding string, limit int64) []byte {
-+func decodeCapturedRequestBodyForLogWithLimit(raw []byte, encoding string, limit int64, preserveWireOnLimit ...bool) []byte {
- 	if len(raw) == 0 || limit <= 0 {
- 		return raw
- 	}
-@@ -481,6 +481,10 @@
- 			}
- 			body = decoded
- 			if truncated {
-+				// Preserve the entire wire body in full traces without inflating an oversized frame.
-+				if len(preserveWireOnLimit) > 0 && preserveWireOnLimit[0] {
-+					return raw
-+				}
- 				if len(body) > 0 && !bytes.HasSuffix(body, []byte("\n")) {
- 					body = append(body, '\n')
- 				}
+diff --git a/internal/util/provider.go b/internal/util/provider.go
+index e29e5c1e..5bcc4804 100644
 --- a/internal/util/provider.go
 +++ b/internal/util/provider.go
-@@ -227,6 +227,8 @@
+@@ -227,6 +227,8 @@ func MaskAuthorizationHeader(value string) string {
  func MaskSensitiveHeaderValue(key, value string) string {
  	lowerKey := strings.ToLower(strings.TrimSpace(key))
  	switch {
@@ -289,37 +335,3 @@
  	case strings.Contains(lowerKey, "authorization"):
  		return MaskAuthorizationHeader(value)
  	case strings.Contains(lowerKey, "api-key"),
---- a/internal/api/middleware/request_logging_test.go
-+++ b/internal/api/middleware/request_logging_test.go
-@@ -836,26 +836,17 @@
- 	return info.Body, restored
- }
- 
--// A small zstd body that expands past the capture bound is decoded to at most the bound when no max-request-body-bytes is
--// configured (the capture runs before authentication), or to the configured limit when that is smaller; the request body is
--// restored for the handler either way. 40 MiB is enough to pass the 32 MiB bound without a heavy fixture.
-+// Oversized zstd expansions remain bounded while the full wire body is retained for tracing.
- func TestCaptureRequestInfoBoundsZstdExpansionWithoutAConfiguredLimit(t *testing.T) {
- 	gin.SetMode(gin.TestMode)
- 	bomb := streamingZstdBomb(t, 40<<20)
- 	if int64(len(bomb)) > maxErrorOnlyCapturedRequestBodyBytes {
- 		t.Fatalf("the probe body is %d bytes, over the 1 MiB capture bound", len(bomb))
- 	}
--	marker := int64(len("\n[DECOMPRESSED REQUEST BODY TRUNCATED]"))
--	for _, c := range []struct{ limit, bound int64 }{{0, maxDeferredErrorRequestBodyBytes}, {-1, maxDeferredErrorRequestBodyBytes}, {1 << 40, maxDeferredErrorRequestBodyBytes}, {4096, 4096}} {
--		captured, restored := captureOf(t, bomb, c.limit)
--		if int64(len(captured)) > c.bound+marker || int64(len(captured)) < c.bound {
--			t.Fatalf("limit %d: captured %d bytes, want the bound %d plus the marker", c.limit, len(captured), c.bound)
--		}
--		if !bytes.HasSuffix(captured, []byte("[DECOMPRESSED REQUEST BODY TRUNCATED]")) {
--			t.Fatalf("limit %d: no truncation marker", c.limit)
--		}
--		if !bytes.Equal(restored, bomb) {
--			t.Fatalf("limit %d: the request body was not restored for the handler (%d bytes)", c.limit, len(restored))
-+	for _, limit := range []int64{0, -1, 1 << 40, 4096} {
-+		captured, restored := captureOf(t, bomb, limit)
-+		if !bytes.Equal(captured, bomb) || !bytes.Equal(restored, bomb) {
-+			t.Fatalf("limit %d: full wire body was not preserved for tracing and the handler", limit)
- 		}
- 	}
- }
