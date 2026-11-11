@@ -8,7 +8,7 @@ from collections import deque
 from pathlib import Path
 from threading import Lock
 
-from dashboard import FALLBACK_SQL, NOISE_SQL, Dashboard, burn_window, is_fallback
+from dashboard import FALLBACK_SQL, NOISE_SQL, Dashboard, burn_window, is_fallback, live_window
 
 
 class FakeDB:
@@ -55,6 +55,10 @@ def dashboard(rows=(), accounts=(), alerts=(), config=None):
     app.speeds_ready = False
     app.speed_report_cache = (0.0, None)
     app.token_burn_cache = (0.0, None)
+    app.live_burn_cache = (0.0, None)
+    app.live_burn_lock = Lock()
+    app.open_turn_files = {}
+    app.logs = Path("/nonexistent/poolpilot-logs")
     return app
 
 
@@ -351,6 +355,50 @@ class TokenBurnTest(unittest.TestCase):
         app.db = Down([])
         app.speeds_ready = True
         self.assertIsNone(app.optional_token_burn())
+
+
+class LiveBurnTest(unittest.TestCase):
+    def turn(self, asked_ms, used, output, cached=0, reasoning=0):
+        return {"key": (asked_ms, used, output), "input_tokens": used, "cached_input_tokens": cached,
+                "output_tokens": output, "reasoning_tokens": reasoning}
+
+    def test_tokens_a_second_count_a_turn_in_both_sources_once(self):
+        stored = [self.turn(1000, 60000, 300, cached=50000, reasoning=100), self.turn(2000, 30000, 600)]
+        unpublished = [self.turn(2000, 30000, 600), self.turn(3000, 1000, 100)]
+        window = live_window(stored, unpublished, 300)
+        self.assertEqual((window["turns"], window["open_session_turns"], window["tokens"]), (3, 1, 92000))
+        self.assertEqual((window["per_second"], window["input_tokens_per_second"],
+                          window["cached_input_tokens_per_second"], window["output_tokens_per_second"]),
+                         (306.7, 303.3, 166.7, 3.3))
+        self.assertEqual(window["message"], "306.7 tokens a second over the last 5 minutes: 303.3 input (166.7 cached) "
+                                            "and 3.3 output, from 3 turns, 1 of them in sessions still open.")
+
+    def test_an_idle_pool_is_a_zero_rate(self):
+        window = live_window([], [], 300)
+        self.assertEqual((window["per_second"], window["turns"]), (0.0, 0))
+        self.assertEqual(window["message"], "0.0 tokens a second over the last 5 minutes: 0.0 input (0.0 cached) "
+                                            "and 0.0 output, from 0 turns.")
+
+    def test_reads_stored_turns_by_finish_time_and_caches_briefly(self):
+        app = dashboard([{"asked_ms": 1000, "input_tokens": 3000, "cached_input_tokens": 0, "output_tokens": 0,
+                          "reasoning_tokens": 0}])
+        self.assertIsNone(app.optional_live_burn(), "turn table not created yet")
+        app.speeds_ready = True
+        self.assertEqual(app.live_burn()["per_second"], 10.0)
+        sql = app.db.calls[0][0]
+        self.assertIn("FINAL", sql)
+        self.assertIn("started_at + toIntervalMillisecond(total_ms) >= now64(3) - INTERVAL 300 SECOND", sql)
+        app.live_burn()
+        self.assertEqual(len(app.db.calls), 1, "cached")
+
+    def test_unavailable_storage_means_no_live_rate(self):
+        class Down(FakeDB):
+            def rows(self, sql, params=None):
+                raise OSError("connection refused")
+        app = dashboard()
+        app.db = Down([])
+        app.speeds_ready = True
+        self.assertIsNone(app.optional_live_burn())
 
 
 if __name__ == "__main__":

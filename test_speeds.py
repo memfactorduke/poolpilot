@@ -1,4 +1,8 @@
 import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
 import unittest
 from datetime import datetime, timezone
 
@@ -146,6 +150,48 @@ class BackfillTest(unittest.TestCase):
         self.assertEqual(db.asked, [f"['{cc}','{aa}']"], "bb already has input; one batch for the rest")
         self.assertEqual(seen, {cc: (0, True), aa: ((started_ms + 10000) * 1_000_000, False)},
                          "a new trace is saved untimed; a recorded HTTP turn keeps the finish time it was saved with")
+
+
+class OpenTurnsTest(unittest.TestCase):
+    def setUp(self):
+        self.logs = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.logs)
+
+    def spool(self, name, *events):
+        path = self.logs / "request-log-parts-websocket-timeline-1" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("".join(events))
+        return path
+
+    def test_reads_finished_turns_of_open_sessions_with_the_key_the_stored_turn_will_have(self):
+        create = {"type": "response.create", "model": "gpt-6.1-sol"}
+        self.spool("request-1.tmp", event("23.000", "request", create),
+                   event("36.000", "response", completed(300, 200, "default", 50000, 48000)))
+        running = self.spool("request-2.tmp", event("37.000", "request", create),
+                             event("38.000", "response", {"type": "response.output_item.added"}))
+        stale = self.spool("request-3.tmp", event("10.000", "request", create),
+                           event("12.000", "response", completed(5, 0, "default", 10)))
+        os.utime(stale, (0, 0))
+        since = datetime(2026, 11, 5, 2, 44, 30, tzinfo=timezone.utc).timestamp()
+        cache = {}
+        turns = speeds.open_turns(self.logs, since, cache)
+        self.assertEqual(len(turns), 1)
+        asked_ms = int(datetime(2026, 11, 5, 2, 44, 23, tzinfo=timezone.utc).timestamp() * 1000)
+        self.assertEqual(turns[0]["key"], speeds.turn_key(asked_ms, 50000, 300))
+        self.assertEqual((turns[0]["input_tokens"], turns[0]["cached_input_tokens"], turns[0]["output_tokens"],
+                          turns[0]["reasoning_tokens"]), (50000, 48000, 300, 200))
+        self.assertEqual(set(cache), {self.logs / "request-log-parts-websocket-timeline-1" / "request-1.tmp", running},
+                         "an old spool isn't parsed")
+
+        raw = websocket_trace()
+        stored = speeds.turn_rows(traces._row("v1-responses-x.log", raw, 0), raw, 0)[0]
+        stored_ms = int(datetime.strptime(stored["started_at"] + "000+0000", "%Y-%m-%d %H:%M:%S.%f%z").timestamp() * 1000)
+        self.assertEqual(speeds.turn_key(stored_ms, stored["input_tokens"], stored["output_tokens"]), turns[0]["key"],
+                         "the same turn, once published, matches")
+
+        running.unlink()
+        speeds.open_turns(self.logs, since, cache)
+        self.assertNotIn(running, cache, "a closed session's spool drops out of the cache")
 
 
 if __name__ == "__main__":

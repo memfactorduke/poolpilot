@@ -1830,6 +1830,25 @@ function setupSpan(seconds) {
   return `${Number((seconds / 86400).toFixed(1))} days`;
 }
 
+// Tokens a second (input plus output) over the turns that finished in the last five minutes, from /api/stats.
+function rateCount(value) {
+  const number = Number(value || 0);
+  return number < 100 ? number.toFixed(number < 10 ? 1 : 0) : compactCount(Math.round(number));
+}
+
+function liveTile(live) {
+  if (!live) return h("div", {class: "stat live"}, h("div", {class: "k", text: "Live · 5 min"}), h("div", {class: "v muted", text: "—"}),
+    h("div", {class: "d", text: "Unavailable right now"}));
+  const cached = live.input_tokens ? Math.round(100 * live.cached_input_tokens / live.input_tokens) : 0;
+  return h("div", {class: "stat live", title: live.message},
+    h("div", {class: "k"}, h("span", {class: `sdot ${live.turns ? "ok pulse" : ""}`.trim()}), `Live · ${live.seconds / 60} min`),
+    h("div", {class: "v num"}, rateCount(live.per_second), h("small", {text: "tokens/s"})),
+    h("div", {class: "d", text: live.turns
+      ? `In ${rateCount(live.input_tokens_per_second)}/s (${cached}% cached) · out ${rateCount(live.output_tokens_per_second)}/s`
+      : "Idle"}),
+    h("div", {class: "d", text: live.turns ? `${compactCount(live.tokens)} in ${plural(live.turns, "turn")}` : "No turns finished"}));
+}
+
 function renderBurn() {
   const target = element("burn-stats");
   const meta = element("burn-meta");
@@ -1842,12 +1861,12 @@ function renderBurn() {
       : "Token counts are unavailable right now.");
     return;
   }
-  meta.textContent = "Average tokens a day, input plus output.";
+  meta.textContent = "Input plus output: live tokens a second, and average tokens a day.";
   if (burn.first_at === null) {
     note("No tokens recorded yet. Averages start with the first completed request.");
     return;
   }
-  target.replaceChildren(...BURN_WINDOWS.map(([key, label]) => {
+  target.replaceChildren(liveTile(stats.live_burn), ...BURN_WINDOWS.map(([key, label]) => {
     const window = burn.windows[key];
     const basis = window.since_setup ? `since setup, ${setupSpan(window.covered_seconds)}` : key === "1h" ? "hour × 24" : "";
     const cached = window.input_tokens ? Math.round(100 * window.cached_input_tokens / window.input_tokens) : 0;
