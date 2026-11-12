@@ -189,5 +189,14 @@ class ClaudeResetTest(unittest.TestCase):
             self.assertEqual(resets.summary_for('acct')['available'], 1)
 
 
+
+class UsageFailureTest(unittest.TestCase):
+    def test_reason_names_status_error_type_and_retry_after(self):
+        from dashboard import usage_failure
+        self.assertEqual(usage_failure({"status_code": 429, "body": '{"type":"error","error":{"type":"rate_limit_error","message":"x"}}',
+                                        "header": {"Retry-After": ["0"]}}), "HTTP 429 (rate_limit_error) retry-after 0")
+        self.assertEqual(usage_failure({"status_code": 401, "body": "not json"}), "HTTP 401")
+
+
 if __name__ == '__main__':
     unittest.main()

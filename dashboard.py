@@ -27,7 +27,7 @@ from reauth import Reauth, ReauthError
 from model_policy import ModelPolicy, excluded
 from auth_history import AuthHistory
 from alerts import Alerts
-from resets import BankedResets
+from resets import CLAUDE_STATUS_URL, BankedResets, claude_grants, summary as reset_summary
 import drain
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -36,6 +36,8 @@ RESERVE_PRIORITY = drain.RESERVE_PRIORITY
 # Claude quota is read this often for the account at the front of the drain queue, so it steps back before
 # its session runs out, and every five minutes for the rest.
 DRAIN_HEAD_QUOTA_SECONDS = 120
+QUOTA_SECONDS = 300
+QUOTA_RETRY_SECONDS = 60  # a failed usage read is tried again after this, doubling while it keeps failing
 # An Ultrafast request that an account served at another speed: the plugin's graceful fallback.
 FALLBACK_SQL = "requested_tier = 'ultrafast' AND effective_tier != 'ultrafast' AND account != ''"
 # Errors that aren't worth an alert: the client hung up (499), or something probed a path that isn't an API
@@ -347,6 +349,11 @@ class Proxy:
         return organization
 
     def quota(self, provider, auth_index, account_id):
+        """One account's usage windows and the provider's whole reply. Raises UsageReadError when it refuses.
+
+        For Claude this is the same read the banked-reset status comes from (cedar_ember), so one request
+        per account covers both: Anthropic answers 429 to an account whose usage is read too often.
+        """
         headers = {"Authorization": "Bearer $TOKEN$", "Accept": "application/json"}
         if provider == "codex":
             url = "https://chatgpt.com/backend-api/wham/usage"
@@ -354,15 +361,16 @@ class Proxy:
                 headers["ChatGPT-Account-ID"] = account_id
             headers["User-Agent"] = "codex_cli_rs/0.166.0"
         elif provider == "claude":
-            url = "https://api.anthropic.com/api/oauth/usage"
-            headers["Anthropic-Beta"] = "oauth-2025-04-20"
+            url = CLAUDE_STATUS_URL
+            headers.update({"Anthropic-Beta": "oauth-2025-04-20", "Content-Type": "application/json",
+                            "User-Agent": f"claude-cli/{CLAUDE_CLIENT_VERSION} (external, cli)"})
         else:
-            return {}
+            return {}, {}
         response = self.manage("/requests/api-call", "POST", {
             "auth_index": auth_index, "method": "GET", "url": url, "header": headers,
         }, timeout=16)
         if response.get("status_code") != 200:
-            return {}
+            raise UsageReadError(usage_failure(response))
         body = json.loads(response["body"])
         if provider == "codex":
             limit = body.get("rate_limit") or {}
@@ -379,7 +387,25 @@ class Proxy:
                        ("Opus", "seven_day_opus"), ("Sonnet", "seven_day_sonnet")))
         return {name: {"used": window.get("used_percent", window.get("utilization")),
                        "reset": window.get("reset_at", window.get("resets_at"))}
-                for name, window in fields if isinstance(window, dict)}
+                for name, window in fields if isinstance(window, dict)}, body
+
+
+class UsageReadError(Exception):
+    pass
+
+
+def usage_failure(response):
+    """A refused usage read in a few words: HTTP status, the provider's error type, any Retry-After."""
+    try:
+        error = json.loads(response.get("body") or "{}").get("error")
+    except (ValueError, AttributeError):
+        error = None
+    kind = error.get("type") if isinstance(error, dict) else error if isinstance(error, str) else None
+    headers = {key.lower(): value for key, value in (response.get("header") or {}).items()}
+    retry = headers.get("retry-after")
+    retry = retry[0] if isinstance(retry, list) and retry else retry
+    return " ".join(part for part in (f"HTTP {response.get('status_code')}", kind and f"({str(kind)[:60]})",
+                                      retry and f"retry-after {retry}") if part)
 
 
 ROUTING_WINDOWS = {"1h": (3600, 60), "24h": (86400, 1800)}
@@ -625,6 +651,7 @@ class Dashboard:
 
     def collect(self):
         quota_cache = {}
+        quota_retry = {}  # account -> (consecutive failed usage reads, monotonic time to try again)
         native_cache = {}
         plan_cache = {}
         while True:
@@ -667,10 +694,13 @@ class Dashboard:
                     # Cooling accounts keep refreshing usage so their reset time stays accurate.
                     signed_in = provider in ("codex", "claude") and file.get("auth_index") and enabled and not requires_sign_in
                     upstream_id = (file.get("id_token") or {}).get("chatgpt_account_id") or seat.get("account_id")
-                    interval = DRAIN_HEAD_QUOTA_SECONDS if identifier in self.drain_head else 300
-                    if signed_in and (now - old[0] >= interval or identifier in stale):
+                    interval = DRAIN_HEAD_QUOTA_SECONDS if identifier in self.drain_head else QUOTA_SECONDS
+                    failed, retry_at = quota_retry.get(identifier, (0, float("-inf")))
+                    due = now >= retry_at if failed else now - old[0] >= interval
+                    if signed_in and (due or identifier in stale):
                         quota_jobs.append((identifier, provider, file["auth_index"], upstream_id))
-                    if signed_in and (self.resets.due(identifier, now) or identifier in stale):
+                    # A Claude account's resets come with its usage read; only Codex keeps a separate poll.
+                    if signed_in and provider == "codex" and (self.resets.due(identifier, now) or identifier in stale):
                         reset_jobs.append((identifier, file["auth_index"], upstream_id, provider))
                     priority = int(file.get("priority") or 0)
                     names[identifier] = file["name"]
@@ -723,16 +753,34 @@ class Dashboard:
                     def fetch(job):
                         identifier, provider, auth_index, upstream_id = job
                         try:
-                            return identifier, self.proxy.quota(provider, auth_index, upstream_id)
-                        except Exception:
-                            return identifier, {}
+                            return job, self.proxy.quota(provider, auth_index, upstream_id), None
+                        except Exception as error:
+                            return job, ({}, None), error
                     with ThreadPoolExecutor(max_workers=3) as pool:
-                        for identifier, quota in pool.map(fetch, quota_jobs):
-                            old = quota_cache.get(identifier, (0, {}))
-                            quota_cache[identifier] = (now, quota or old[1])
+                        for job, (quota, body), error in pool.map(fetch, quota_jobs):
+                            identifier, provider = job[0], job[1]
+                            old = quota_cache.get(identifier, (float("-inf"), {}))
+                            if quota:
+                                quota_cache[identifier] = (now, quota)
+                                quota_retry.pop(identifier, None)
+                            else:
+                                # Keep the last numbers and try again soon, backing off while it keeps failing,
+                                # so one refusal doesn't blank the account (or its drain place) for a whole interval.
+                                failed = quota_retry.get(identifier, (0, 0))[0] + 1
+                                wait = min(QUOTA_SECONDS, QUOTA_RETRY_SECONDS * 2 ** (failed - 1))
+                                quota_retry[identifier] = (failed, now + wait)
+                                quota_cache[identifier] = (old[0], old[1])
+                                reason = str(error) if isinstance(error, UsageReadError) else type(error).__name__ if error else "no usage windows"
+                                print(f"Usage read failed: {provider} {job[2]} {reason}; retry in {wait}s",
+                                      file=sys.stderr, flush=True)
+                            if (provider == "claude" and isinstance(body, dict) and "cedar_ember" in body
+                                    and isinstance(body["cedar_ember"], (dict, type(None)))):
+                                self.resets.remember(identifier, reset_summary(claude_grants(body)), now)
                     with self.lock:
                         for row in rows:
                             row["quota"] = quota_cache.get(row["id"], (0, {}))[1]
+                            if row["provider"] == "claude":
+                                row["resets"] = self.resets.summary_for(row["id"])
                 if reset_jobs:
                     with ThreadPoolExecutor(max_workers=3) as pool:
                         list(pool.map(lambda job: self.resets.poll(*job[:3], now, job[3]), reset_jobs))
