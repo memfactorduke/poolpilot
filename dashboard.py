@@ -23,6 +23,7 @@ from urllib.error import HTTPError
 import speeds
 import trace_chunks
 import traces
+import usage_source
 from reauth import Reauth, ReauthError
 from model_policy import ModelPolicy, excluded
 from auth_history import AuthHistory
@@ -1569,8 +1570,24 @@ class Handler(BaseHTTPRequestHandler):
         supplied = self.headers.get("Authorization", "")
         return bool(key) and hmac.compare_digest(supplied.encode(), f"Bearer {key}".encode())
 
+    def usage_source(self, path):
+        """T3 Code's usage page reads the pool here; see usage_source.py."""
+        if not usage_source.key_ok(self.app.config, self.client_address[0], self.headers.get("Authorization", "")):
+            self.respond(401, {"error": "Present the usage-source key at the hub's public URL."})
+            return
+        try:
+            self.respond(*usage_source.handle(self.app, self.command, path,
+                                              lambda: self.read_body(require_content_type=False)))
+        except ReauthError as error:
+            self.respond(error.status, {"error": str(error)})
+        except (OSError, KeyError, ValueError):
+            self.respond(503, {"error": "Account usage is temporarily unavailable."})
+
     def do_GET(self):
         path = urlsplit(self.path)
+        if path.path.startswith("/t3/"):
+            self.usage_source(path.path)
+            return
         if path.path == "/health" and self.client_address[0] == "127.0.0.1":
             self.respond(200, {"ok": True})
             return
@@ -1660,6 +1677,9 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def do_POST(self):
+        if urlsplit(self.path).path.startswith("/t3/"):
+            self.usage_source(urlsplit(self.path).path)
+            return
         if self.path in ("/api/alerts/claim", "/api/alerts/ack") and self.events_key_ok():
             try:
                 body = self.read_body(require_content_type=False)

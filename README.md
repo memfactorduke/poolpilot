@@ -42,6 +42,16 @@ In the web UI, a Codex account card with banked resets shows ↺ and the count. 
 
 The hub redeems the credit that expires soonest. A retry after a dropped connection reuses the same redeem request ID, so one click can't spend two credits. After a successful reset, the hub clears the proxy's cooldown for the account and reads its quota again. When ChatGPT reports that the account doesn't need a reset, the credit is kept and the action says so. PoolPilot never buys a reset. Each attempt is logged to `resets.jsonl` in the dashboard state directory. `POST /api/accounts/<id>/reset` does the same for scripts on an authorized device.
 
+## T3 Code usage page
+
+T3 Code's usage page can show every pool account with its quota bars and banked Codex resets. In T3 Code, open Settings → Providers, add a usage limit source of type CLI Proxy, and enter:
+- **URL:** the dashboard's public URL followed by `/t3`, for example `https://YOUR-HUB.YOUR-TAILNET.ts.net:8319/t3`
+- **Management key:** the contents of the file `usage_source_key_file` names in the hub configuration
+
+T3 Code speaks the CLIProxyAPI management API. The hub answers only the two calls T3 makes, `auth-files` and `api-call`, from the usage it already reads every five minutes. T3 never reaches OpenAI or Anthropic through it, and no account token or credit ID leaves the hub. Accounts appear under their PoolPilot names. An account that needs a new sign-in shows as unreadable. Claude banked resets don't show, because T3 reads resets only for Codex accounts.
+
+**Use reset** on a Codex account in T3 redeems through the hub, exactly like the web UI's button. If the account's reset count changed since T3 last read it, the click is refused instead of spending another reset. The usage-source key therefore grants reset redemption as well as reads. Keep it out of client machines' shared key files. Without `usage_source_key_file`, the `/t3/` paths answer 401.
+
 ## Sign-in history
 
 The **Sign-ins** page records account sign-in attempts, successful reauthentications, cancellations, expired sign-in windows, and sessions interrupted by a dashboard restart. The hub checks active sessions even when the browser closes. Account cards show the last successful sign-in and a rolling 30-day reauthentication count.
