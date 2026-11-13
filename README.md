@@ -163,6 +163,14 @@ These endpoints accept the dashboard's Tailscale identity or the `events_key_fil
 
 Session affinity binds a provider, session identity, and model to an account. The deployed hub uses a sliding one-hour TTL. Healthy bindings retain their account. The default `any` rebind policy can select another account after a credential-attributed failure. Actual upstream WebSocket continuations are also credential-pinned. A model change, expired binding, failed account, or client that omits a stable session ID can produce a different selection.
 
+### Claude drain order
+
+Claude accounts aren't shared evenly. Quota an account still has when its week resets is lost, so new conversations go to the account whose weekly limit resets soonest. Each inventory pass, `drain.py` sets every Claude credential's proxy priority from its quota. The account first in line gets 100, the next 99, and so on. The proxy keeps a running conversation on its bound account, so a new order moves only new conversations, and prompt caches stay where they are.
+
+An account whose five-hour session is 90% used steps back until that session resets, so it leaves the queue before a request fails at the limit. An account with its week used up steps back the same way. A reserve account joins the queue in the last 48 hours before its weekly reset, while more than 30% of its week is left. Otherwise it takes work only when every regular account is out. The account first in line has its quota read every two minutes, the others every five.
+
+The reserve setting is saved in `reserve-accounts.json` in the dashboard state directory, because Claude priorities change on every pass. On first start, an account with a negative priority becomes a reserve account. Codex accounts keep priority 0, or −100 in reserve, and share requests round-robin. The web inspector shows each Claude account's place in line under **Drain order**.
+
 ## Verification
 
 ```sh
