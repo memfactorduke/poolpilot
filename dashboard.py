@@ -187,6 +187,8 @@ def is_fallback(row):
 
 
 CODEX_CLIENT_VERSION = "0.166.0"
+# Anthropic only offers Claude limit resets to Claude Code, which it recognizes by this User-Agent.
+CLAUDE_CLIENT_VERSION = "2.1.322"
 # ChatGPT plans whose subscription includes Ultrafast, matching the Codex app's own plan picker.
 ULTRAFAST_PLANS = {"promax"}
 ULTRAFAST_TIER = {"id": "ultrafast", "name": "Ultrafast",
@@ -343,6 +345,21 @@ class Proxy:
         call = {"auth_index": auth_index, "method": method, "url": url, "header": headers}
         if body is not None:
             headers["Content-Type"] = "application/json"
+            call["data"] = json.dumps(body)
+        response = self.manage("/requests/api-call", "POST", call, timeout=30)
+        try:
+            data = json.loads(response.get("body") or "{}")
+        except ValueError:
+            data = None
+        return response.get("status_code"), data
+
+    def claude_call(self, auth_index, method, url, body=None):
+        """Call api.anthropic.com as one Claude account, the way Claude Code does; the proxy substitutes the token."""
+        headers = {"Authorization": "Bearer $TOKEN$", "Accept": "application/json", "Content-Type": "application/json",
+                   "Anthropic-Beta": "oauth-2025-04-20",
+                   "User-Agent": f"claude-cli/{CLAUDE_CLIENT_VERSION} (external, cli)"}
+        call = {"auth_index": auth_index, "method": method, "url": url, "header": headers}
+        if body is not None:
             call["data"] = json.dumps(body)
         response = self.manage("/requests/api-call", "POST", call, timeout=30)
         try:
@@ -718,8 +735,8 @@ class Dashboard:
                     interval = DRAIN_HEAD_QUOTA_SECONDS if identifier in self.drain_head else 300
                     if signed_in and (now - old[0] >= interval or identifier in stale):
                         quota_jobs.append((identifier, provider, file["auth_index"], upstream_id))
-                    if signed_in and provider == "codex" and (self.resets.due(identifier, now) or identifier in stale):
-                        reset_jobs.append((identifier, file["auth_index"], upstream_id))
+                    if signed_in and (self.resets.due(identifier, now) or identifier in stale):
+                        reset_jobs.append((identifier, file["auth_index"], upstream_id, provider))
                     priority = int(file.get("priority") or 0)
                     names[identifier] = file["name"]
                     claims = file.get('id_token') or {}
@@ -749,7 +766,7 @@ class Dashboard:
                                                      for tier in tiers if tier.get('id') == 'ultrafast'},
                                  "models": model_ids,
                                  "quota": old[1],
-                                 "resets": self.resets.summary_for(identifier) if provider == "codex" else None,
+                                 "resets": self.resets.summary_for(identifier) if provider in ("codex", "claude") else None,
                                  'requires_sign_in': requires_sign_in,
                                  'access_token_expires_at': file.get('access_token_expires_at'),
                                  'last_refresh': file.get('last_refresh'),
@@ -783,10 +800,10 @@ class Dashboard:
                             row["quota"] = quota_cache.get(row["id"], (0, {}))[1]
                 if reset_jobs:
                     with ThreadPoolExecutor(max_workers=3) as pool:
-                        list(pool.map(lambda job: self.resets.poll(*job, now), reset_jobs))
+                        list(pool.map(lambda job: self.resets.poll(*job[:3], now, job[3]), reset_jobs))
                     with self.lock:
                         for row in rows:
-                            if row["provider"] == "codex":
+                            if row["provider"] in ("codex", "claude"):
                                 row["resets"] = self.resets.summary_for(row["id"])
                 self.apply_drain_order(rows, names)
             except Exception as error:  # The thread must survive any bad pass and retry.
@@ -1074,16 +1091,17 @@ class Dashboard:
         raise KeyError(identifier)
 
     def use_reset(self, identifier):
-        """Redeem one of a Codex account's banked usage resets, then read its quota again."""
+        """Redeem one of a Codex or Claude account's banked usage resets, then read its quota again."""
         record = self.resolve_account(identifier)
         label = record["label"]
-        if (record.get("provider") or record.get("type")) != "codex":
-            raise ReauthError(400, "Only Codex accounts have banked resets.")
+        provider = record.get("provider") or record.get("type")
+        if provider not in ("codex", "claude"):
+            raise ReauthError(400, "Only Codex and Claude accounts have banked resets.")
         if record.get("requires_sign_in") or not record.get("auth_index"):
             raise ReauthError(409, f"Sign in to {label} again before using a reset.")
         upstream_id = ((record.get("id_token") or {}).get("chatgpt_account_id")
                        or self.labels.get(record["name"], {}).get("account_id"))
-        result = self.resets.redeem(identifier, label, record["auth_index"], upstream_id)
+        result = self.resets.redeem(identifier, label, record["auth_index"], upstream_id, provider)
         with self.lock:
             self.quota_stale.add(identifier)
             for row in self.snapshot["accounts"]:
