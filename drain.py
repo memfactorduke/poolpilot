@@ -9,10 +9,17 @@ An account whose five-hour session is nearly spent drops behind the others until
 switch happens before a request fails at the limit. A reserve account joins the queue only in the last
 RESERVE_WINDOW_HOURS before its weekly reset, and only while more than RESERVE_FLOOR percent of its week is
 left; the rest of the time it takes traffic only when every other account is out.
+
+An account past one of its limits whose plan has extra usage switched on doesn't stop: Anthropic keeps answering and
+bills each request. Such an account is the very last resort. It takes traffic only while no other account can, and
+only until its extra usage this month reaches the cap set for it in `claude_paid_caps` (none means $0). The rest of
+the time the hub holds it out of rotation (`pause`), because a priority alone would still let the proxy keep a
+running conversation on it.
 """
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import re
 from pathlib import Path
 from threading import Lock
 
@@ -22,6 +29,8 @@ RESERVE_WINDOW_HOURS = 48
 RESERVE_PRIORITY = -100
 QUEUE_PRIORITY = 100  # first in line; each later account gets one less
 HELD_PRIORITY = 50  # accounts stepped back for a spent session or week
+PAID_PRIORITY = -200  # an account that would bill extra usage: after the reserve, once nothing free is left
+PASSING_COOLDOWN = timedelta(minutes=2)  # a proxy cooldown this short is a passing error, not an account that's out
 
 
 def parse_time(value):
@@ -49,6 +58,63 @@ def window(quota, name, now):
     return used, reset
 
 
+def paid_usage(body):
+    """The extra-usage block of a Claude usage read in dollars: {"enabled", "used", "limit"}, or None.
+
+    `enabled` means a request over the plan's limits is billed rather than refused. Anthropic counts cents (more
+    precisely, `decimal_places` digits), month to date; a null limit is no limit.
+    """
+    block = (body or {}).get("extra_usage") if isinstance(body, dict) else None
+    if not isinstance(block, dict):
+        return None
+    places = block.get("decimal_places")
+    scale = 10 ** (places if isinstance(places, int) and 0 <= places <= 6 else 2)
+
+    def dollars(value):
+        return value / scale if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    used, limit = dollars(block.get("used_credits")) or 0.0, dollars(block.get("monthly_limit"))
+    enabled = (block.get("is_enabled") is True and not block.get("disabled_reason")
+               and not block.get("spend_limit_reached") and (limit is None or used < limit))
+    return {"enabled": enabled, "used": used, "limit": limit}
+
+
+_RESPONSE = b"\n=== API RESPONSE "
+_OVERAGE_IN_USE = re.compile(rb"^Anthropic-Ratelimit-Unified-Overage-In-Use:\s*true\s*$", re.I | re.M)
+_OVERAGE_SHARE = re.compile(rb"^Anthropic-Ratelimit-Unified-Overage-Utilization:\s*([0-9.]+)\s*$", re.I | re.M)
+
+
+def billed(raw):
+    """Whether a Claude trace's upstream reply was billed as extra usage, and Anthropic's share of the monthly limit
+    used (0-1, None when not given). Only the reply headers are read, never a body that might quote them."""
+    raw = raw.encode("utf-8", "replace") if isinstance(raw, str) else raw
+    start = raw.rfind(_RESPONSE)
+    if start < 0 and not raw.startswith(_RESPONSE[1:]):
+        return False, None
+    start = max(start, 0)
+    end = raw.find(b"\nBody:", start)
+    headers = raw[start:end if end >= 0 else start + 16384]
+    if not _OVERAGE_IN_USE.search(headers):
+        return False, None
+    share = _OVERAGE_SHARE.search(headers)
+    try:
+        return True, float(share.group(1)) if share else None
+    except ValueError:
+        return True, None
+
+
+def cooling(account, now):
+    """True while the proxy rests the account for longer than a passing error."""
+    if account.get("available", True):
+        return False
+    until = parse_time(account.get("cooldown_until"))
+    return until is None or until - now > PASSING_COOLDOWN
+
+
+def clock(moment):
+    return moment.astimezone().strftime("%-I:%M %p").lower()
+
+
 def hours(delta):
     total = max(0, int(delta.total_seconds() // 3600))
     days, rest = divmod(total, 24)
@@ -56,13 +122,20 @@ def hours(delta):
 
 
 def plan(accounts, now=None):
-    """Return {account id: {"priority", "position", "note"}} for signed-in, enabled Claude accounts.
+    """Return {account id: {"priority", "position", "note", "pause", "out_until"}} for signed-in, enabled Claude accounts.
 
-    `position` counts from 1 for the queue and is None for accounts outside it.
+    `position` counts from 1 for the queue and is None for accounts outside it. `pause` asks the hub to hold the
+    account out of rotation altogether. `out_until` is when a limit that stops the account clears (ISO time; None
+    when it isn't stopped or the time is unknown).
+
+    An account's `paid` entry, when present, is {"enabled", "used", "cap", "billing"}: whether Anthropic would bill
+    it past its limits, dollars of extra usage this month, the hub's cap, and whether a response was just billed.
     """
     now = now or datetime.now(timezone.utc)
     far = now + timedelta(days=3650)
-    queue, held, standby = [], [], []
+    queue, held, standby, paid = [], [], [], []
+    free = False  # some account other than a paid one can still answer
+    out = {}  # account id -> when the limit that stops it clears, for accounts past a limit
     for account in accounts:
         if account.get("provider") != "claude" or not account.get("enabled") or account.get("requires_sign_in"):
             continue
@@ -70,6 +143,17 @@ def plan(accounts, now=None):
         weekly_used, weekly_reset = window(quota, "Weekly", now)
         session_used, session_reset = window(quota, "Session", now)
         due = weekly_reset or far
+        week_out = weekly_used is not None and weekly_used >= 100
+        session_out = session_used is not None and session_used >= 100
+        bill = account.get("paid") or {}
+        if week_out or session_out:
+            clears = [moment for moment, spent in ((weekly_reset, week_out), (session_reset, session_out)) if spent]
+            out[account["id"]] = None if None in clears else max(clears)
+        if bill.get("enabled") and (week_out or session_out or bill.get("billing")):
+            paid.append((account, bill))
+            continue
+        if not (week_out or session_out) and not cooling(account, now):
+            free = True
         if account.get("reserve"):
             if weekly_used is None:
                 standby.append((account, "Reserve · quota unknown"))
@@ -102,6 +186,26 @@ def plan(accounts, now=None):
         result[account["id"]] = {"priority": max(1, HELD_PRIORITY - rank), "position": None, "note": note}
     for account, note in standby:
         result[account["id"]] = {"priority": RESERVE_PRIORITY, "position": None, "note": note}
+    for account, bill in paid:
+        cap = float(bill.get("cap") or 0)
+        used = float(bill.get("used") or 0)
+        back = out.get(account["id"])
+        until = f" · back at {clock(back)}" if back else ""
+        if used >= cap:
+            note = (f"Held out · extra usage at its ${cap:.0f} cap (${used:.2f} this month){until}" if cap
+                    else f"Held out · past its limit, and its paid-usage cap is $0{until}")
+            result[account["id"]] = {"priority": PAID_PRIORITY, "position": None, "note": note, "pause": True}
+        elif free:
+            result[account["id"]] = {"priority": PAID_PRIORITY, "position": None, "pause": True,
+                                     "note": f"Held out · paid extra usage waits until every account is out{until}"}
+        else:
+            result[account["id"]] = {"priority": PAID_PRIORITY, "position": None, "pause": False,
+                                     "note": f"Paid last resort · ${used:.2f} of ${cap:.0f} this month"}
+    for identifier, step in result.items():
+        step.setdefault("pause", False)
+        serving = step["priority"] == PAID_PRIORITY and not step["pause"]
+        back = None if serving else out.get(identifier)
+        step["out_until"] = back.isoformat() if back else None
     return result
 
 
@@ -146,3 +250,35 @@ class ReserveFlags:
             output.flush()
             os.fsync(output.fileno())
         temporary.replace(self.path)
+
+
+class HeldOut:
+    """Credentials the hub switched off in the proxy so they can't bill extra usage, kept across restarts.
+
+    Only these are switched back on by the hub; a credential someone else switched off stays off.
+    """
+
+    def __init__(self, state_dir):
+        self.path = Path(state_dir) / "held-out-accounts.json"
+        self.lock = Lock()
+        try:
+            loaded = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            loaded = []
+        self.names = {name for name in loaded if isinstance(name, str)} if isinstance(loaded, list) else set()
+
+    def __contains__(self, name):
+        with self.lock:
+            return name in self.names
+
+    def set(self, name, held):
+        with self.lock:
+            if held == (name in self.names):
+                return
+            (self.names.add if held else self.names.discard)(name)
+            temporary = self.path.with_name(self.path.name + ".tmp")
+            with open(temporary, "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
+                json.dump(sorted(self.names), output, indent=2)
+                output.flush()
+                os.fsync(output.fileno())
+            temporary.replace(self.path)

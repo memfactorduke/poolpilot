@@ -21,5 +21,6 @@
   "device_names": {},
   "ultrafast_models": ["gpt-6-astra", "gpt-6.1-sol"],
   "tier_policy_path": "/absolute/private/poolpilot/tier-policy.json",
-  "events_key_file": "/absolute/private/poolpilot/events-key"
+  "events_key_file": "/absolute/private/poolpilot/events-key",
+  "claude_paid_caps": {"ai": 100, "data": 100}
 }

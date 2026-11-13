@@ -2,6 +2,7 @@
 """Private account, model, and trace dashboard for a local CLIProxyAPI instance."""
 import argparse
 from collections import deque
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -272,6 +273,38 @@ class ClickHouse:
                     if b"MEMORY_LIMIT_EXCEEDED" not in error.read(8192):
                         raise
                 time.sleep(delay)
+
+
+def paid_cap(config, label, name):
+    """Dollars of extra usage a Claude account may bill each month as the last resort; 0 unless configured.
+
+    `claude_paid_caps` in the config maps an account's label or email to its cap, e.g. {"ai": 100}.
+    """
+    caps = {str(key).casefold(): value for key, value in (config.get("claude_paid_caps") or {}).items()}
+    email = re.sub(r"^claude-[0-9a-f]+-|\.json$", "", name)
+    for key in (label, email, name):
+        value = caps.get(str(key).casefold())
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return float(value)
+    return 0.0
+
+
+def claude_out_message(accounts):
+    """Why Claude has nobody to answer, and when the first account is back."""
+    now = datetime.now(timezone.utc)
+    back = []
+    for account in accounts:
+        times = [drain.parse_time((account.get("drain") or {}).get("out_until"))]
+        if not account.get("available") and account.get("status") != "Held out":
+            times.append(drain.parse_time(account.get("cooldown_until")))
+        known = [moment for moment in times if moment]
+        if known and max(known) > now:
+            back.append((max(known), account["label"]))
+    if not back:
+        return "Claude has no working account. Requests wait up to 5 hours for one to come back, then fail."
+    moment, label = min(back)
+    return (f"Claude has no working account until {drain.clock(moment)}, when {label} is back. Requests wait for it "
+            "instead of failing; a banked reset brings an account back sooner.")
 
 
 class Proxy:
@@ -560,6 +593,10 @@ class Dashboard:
         self.resets = BankedResets(self.proxy, self.state)
         self.reserve_flags = drain.ReserveFlags(self.state)
         self.drain_head = set()  # Claude accounts at the front of the drain queue
+        self.held_out = drain.HeldOut(self.state)  # credentials switched off so they can't bill extra usage
+        self.paid_reads = {}  # Claude account id -> (time read, its extra-usage figures; see drain.paid_usage)
+        self.billing_seen = {}  # credential name -> (time a reply was billed as extra usage, share of the limit used)
+        self.paid_serving = set()  # credentials allowed to bill right now, as the very last resort
         self.quota_stale = set()  # accounts whose quota and resets are read again on the next pass
         self.inventory_changed = Event()
         # Inventory passes begun and finished. A change made before pass N begins shows in /api/status once
@@ -747,9 +784,10 @@ class Dashboard:
                         continue
                     seat = self.labels.get(file["name"], {})
                     provider = file.get("provider") or file.get("type") or "unknown"
-                    enabled = not bool(file.get("disabled"))
+                    held_out = file["name"] in self.held_out
+                    enabled = not bool(file.get("disabled")) or held_out
                     requires_sign_in = bool(file.get("requires_sign_in"))
-                    available = enabled and not bool(file.get("unavailable")) and not requires_sign_in
+                    available = enabled and not held_out and not bool(file.get("unavailable")) and not requires_sign_in
                     # The proxy marks a rate-limited or backing-off credential unavailable with status
                     # "error"; only requires_sign_in means the account needs a new sign-in.
                     cooling = enabled and not requires_sign_in and bool(file.get("unavailable"))
@@ -787,8 +825,8 @@ class Dashboard:
                                  'plan': plan, 'weight': weight, 'capacity_known': weight is not None,
                                  "provider": provider, "enabled": enabled, "available": available,
                                  "reserve": self.reserve_flags.get(file["name"], priority), "priority": priority,
-                                 "status": ("Sign-in required" if requires_sign_in else "Cooling down" if cooling
-                                            else file.get("status", "unknown")),
+                                 "status": ("Sign-in required" if requires_sign_in else "Held out" if held_out
+                                            else "Cooling down" if cooling else file.get("status", "unknown")),
                                  "cooldown_until": file.get("next_retry_after") if cooling else None,
                                  "ultrafast": bool(ultra_models), "ultrafast_models": ultra_models,
                                  "ultrafast_source": ultra_source,
@@ -838,6 +876,9 @@ class Dashboard:
                                 reason = str(error) if isinstance(error, UsageReadError) else type(error).__name__ if error else "no usage windows"
                                 print(f"Usage read failed: {provider} {job[2]} {reason}; retry in {wait}s",
                                       file=sys.stderr, flush=True)
+                            figures = drain.paid_usage(body) if provider == "claude" else None
+                            if figures is not None:
+                                self.paid_reads[identifier] = (time.time(), figures)
                             if (provider == "claude" and isinstance(body, dict) and "cedar_ember" in body
                                     and isinstance(body["cedar_ember"], (dict, type(None)))):
                                 self.resets.remember(identifier, reset_summary(claude_grants(body)), now)
@@ -862,11 +903,44 @@ class Dashboard:
                 self.passes_done = current
             self.inventory_changed.wait(15)
 
+    def paid_state(self, identifier, name, label):
+        """An account's extra usage for drain.plan: Anthropic's figures, the cap set for it, and whether a reply was
+        billed since they were read (then the live share of Anthropic's limit stands in for the read's total)."""
+        read = self.paid_reads.get(identifier)
+        if read is None:
+            return None
+        read_at, figures = read
+        seen_at, share = self.billing_seen.get(name, (0, None))
+        billing = seen_at > read_at
+        used = figures["used"]
+        if billing and share is not None and figures["limit"]:
+            used = max(used, share * figures["limit"])
+        return {**figures, "used": round(used, 2), "cap": paid_cap(self.config, label, name), "billing": billing}
+
     def apply_drain_order(self, rows, names):
-        """Publish the Claude drain order as credential priorities; see drain.py."""
+        """Publish the Claude drain order as credential priorities and switch out accounts that would bill extra
+        usage when they shouldn't; see drain.py."""
         with self.lock:
+            for row in rows:
+                if row["provider"] == "claude":
+                    row["paid"] = self.paid_state(row["id"], names[row["id"]], row["label"])
             accounts = [dict(row) for row in rows]
         order = drain.plan(accounts)
+        for row in accounts:
+            if row["provider"] != "claude":
+                continue
+            name, step = names[row["id"]], order.get(row["id"])
+            hold = bool(step and step["pause"])
+            if hold == (name in self.held_out):
+                continue
+            try:
+                self.proxy.manage("/credentials/status", "PATCH", {"name": name, "disabled": hold})
+            except (OSError, ValueError) as error:
+                print(f"Hold-out update failed for {row['label']}: {type(error).__name__}", file=sys.stderr, flush=True)
+                continue
+            self.held_out.set(name, hold)
+            print(f"{'Held out' if hold else 'Back in rotation'}: {row['label']}"
+                  f"{' · ' + step['note'] if step else ''}", file=sys.stderr, flush=True)
         for row in accounts:
             step = order.get(row["id"])
             if step is None or step["priority"] == row["priority"]:
@@ -880,8 +954,13 @@ class Dashboard:
             for row in rows:
                 step = order.get(row["id"])
                 if step is not None:
-                    row.update(priority=step["priority"], drain={"position": step["position"], "note": step["note"]})
+                    row.update(priority=step["priority"], drain={"position": step["position"], "note": step["note"],
+                                                                  "out_until": step["out_until"]})
+                    if step["pause"]:
+                        row.update(available=False, status="Held out")
             self.drain_head = {identifier for identifier, step in order.items() if step["position"] == 1}
+            self.paid_serving = {names[identifier] for identifier, step in order.items()
+                                 if step["priority"] == drain.PAID_PRIORITY and not step["pause"]}
 
     def refresh_catalog(self):
         while True:
@@ -917,7 +996,7 @@ class Dashboard:
             time.sleep(3)
 
     def on_trace(self, trace, raw, modified_ns):
-        """Data derived from each trace as it's saved: per-turn speeds, and the provider's message for a failure."""
+        """Data derived from each trace as it's saved: per-turn speeds, the provider's message for a failure, and extra-usage billing."""
         if self.speeds_ready:
             self.record_speeds(trace, raw, modified_ns)
         if trace["status"] >= 400:
@@ -927,6 +1006,7 @@ class Dashboard:
                 reason = ""
             if reason:
                 self.remember_reason(trace["trace_id"], reason)
+        self.note_billing(trace, raw)
 
     def remember_reason(self, trace_id, reason):
         if len(self.error_reasons) >= ERROR_REASONS_KEPT:
@@ -948,6 +1028,21 @@ class Dashboard:
             reason = ""
         self.remember_reason(trace_id, reason)
         return reason
+
+    def note_billing(self, trace, raw):
+        """A Claude reply billed as extra usage counts at once, not at the account's next usage read: unless the
+        account is the allowed last resort, the next pass starts now and switches it out."""
+        try:
+            if trace.get("provider") != "claude" or not trace.get("account"):
+                return
+            was_billed, share = drain.billed(raw)
+            if not was_billed:
+                return
+            self.billing_seen[trace["account"]] = (time.time(), share)
+            if trace["account"] not in self.paid_serving:
+                self.inventory_changed.set()
+        except Exception as error:  # never hold up the trace
+            print(f"Billing check failed: {type(error).__name__}", file=sys.stderr, flush=True)
 
     def record_speeds(self, trace, raw, modified_ns):
         """Save a trace's per-turn speeds. A failure here never holds up the trace itself."""
@@ -1493,10 +1588,12 @@ class Dashboard:
         accounts = [account for account in snapshot.get("accounts", []) if account.get("enabled")]
         for provider in sorted({account["provider"] for account in accounts}):
             members = [account for account in accounts if account["provider"] == provider]
-            if not any(account.get("available") for account in members):
+            if not any(account.get("available") and not (account.get("drain") or {}).get("out_until")
+                       for account in members):
                 name = provider.title()
-                issues.append({"kind": "provider_down", "severity": "error", "provider": provider,
-                               "message": f"{name} has no working account, so {name} requests are failing."})
+                message = (claude_out_message(members) if provider == "claude"
+                           else f"{name} has no working account, so {name} requests are failing.")
+                issues.append({"kind": "provider_down", "severity": "error", "provider": provider, "message": message})
         for account in accounts:
             who = f"{account['label']} ({account['provider'].title()})"
             details = {"provider": account["provider"], "account": account["label"], "account_id": account["id"]}

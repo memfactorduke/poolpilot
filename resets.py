@@ -20,7 +20,8 @@ CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
 CONSUME_URL = CREDITS_URL + "/consume"
 # Claude Code reads its resets from the usage endpoint and claims one per organization, under the program
 # Anthropic calls "cedar_ember".
-CLAUDE_STATUS_URL = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
+# Without skip_spend the read also carries extra-usage spend, which routing needs (drain.paid_usage).
+CLAUDE_STATUS_URL = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1"
 CLAUDE_CLAIM_URL = "https://api.anthropic.com/api/organizations/{organization}/reset_rate_limits"
 CLAUDE_PROGRAM = "cedar_ember"
 CLAUDE_GRANT_ID = re.compile(r"^[a-z0-9_-]{1,40}$")
