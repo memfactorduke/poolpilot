@@ -62,7 +62,13 @@ class FakeProxy:
 
     def quota(self, provider, auth_index, account_id):
         self.quota_calls.append(auth_index)
-        return getattr(self, 'quotas', {}).get(auth_index, {'Session': {'used': 100.0, 'reset': '2026-11-04T22:20:00+00:00'}})
+        quota = getattr(self, 'quotas', {}).get(auth_index, {'Session': {'used': 100.0, 'reset': '2026-11-04T22:20:00+00:00'}})
+        if isinstance(quota, Exception):
+            raise quota
+        return quota, getattr(self, 'bodies', {}).get(auth_index, {})
+
+    def claude_call(self, auth_index, method, url, body=None):
+        raise AssertionError('Claude resets must come from the usage read, not a second request')
 
 
 class Policy:
@@ -168,6 +174,28 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(rows['A']['resets'], {'available': 1, 'next_expiry': '2026-11-20T00:00:00Z'})
         self.assertIsNone(rows['C']['resets'])
         self.assertEqual(app.proxy.reset_calls, ['x'])
+
+    def test_claude_resets_come_from_the_usage_read(self):
+        grant = {'id': 'grant_1', 'clears': ['five_hour', 'seven_day'], 'resets_left': 2, 'ends_at': '2026-12-10T22:00:00Z'}
+        app, rows = collect_once([claude_file('team.json', 'a')], {'a': {'organization_type': 'claude_team'}},
+                                 {'team.json': {'label': 'Team'}})
+        self.assertIsNone(rows['Team']['resets'])  # a reply without reset status leaves the count unknown
+        app.proxy.bodies = {'a': {'cedar_ember': {'eligible': True, 'grants': [grant], 'next_grant_id': 'grant_1'}}}
+        rows = run_pass(app)
+        self.assertEqual(rows['Team']['resets'], {'available': 2, 'next_expiry': '2026-12-10T22:00:00Z'})
+        self.assertEqual(app.proxy.quota_calls, ['a', 'a'])
+
+    def test_a_refused_usage_read_is_logged_and_keeps_the_account_listed(self):
+        import io
+        from contextlib import redirect_stderr
+        from dashboard import UsageReadError
+        log = io.StringIO()
+        with redirect_stderr(log):
+            _, rows = collect_once([claude_file('busy.json', 'a')], {'a': {'organization_type': 'claude_team'}},
+                                   {'busy.json': {'label': 'Busy'}},
+                                   {'a': UsageReadError('HTTP 429 (rate_limit_error) retry-after 0')})
+        self.assertEqual(rows['Busy']['quota'], {})
+        self.assertIn('Usage read failed: claude a HTTP 429 (rate_limit_error) retry-after 0; retry in 60s', log.getvalue())
 
     def test_pass_counters_advance_once_the_pass_is_done(self):
         app, _ = collect_once([claude_file('a.json', 'a')], {'a': {'organization_type': 'claude_pro'}})

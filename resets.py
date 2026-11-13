@@ -10,6 +10,7 @@ import json
 import math
 import re
 from threading import Lock
+import sys
 import time
 import uuid
 
@@ -120,7 +121,9 @@ class BankedResets:
     def poll(self, identifier, auth_index, account_id, now, provider="codex"):
         try:
             self.remember(identifier, summary(self.credits(auth_index, account_id, provider)), now)
-        except Exception:  # A failed read keeps the last count and retries soon.
+        except Exception as error:  # A failed read keeps the last count and retries soon.
+            print(f"Reset read failed: {provider} {auth_index} {type(error).__name__}: {str(error)[:80]}",
+                  file=sys.stderr, flush=True)
             self.remember(identifier, self.summary_for(identifier), now - POLL_SECONDS + RETRY_SECONDS)
 
     def consume(self, provider, auth_index, account_id, credit, request_id):
