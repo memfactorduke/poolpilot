@@ -36,11 +36,13 @@ Codex reauthentication passes the account's email and workspace to OpenAI sign-i
 
 ## Use a banked reset
 
-Some ChatGPT plans give an account free usage resets. A reset sets the account's weekly and 5-hour limits back to full right away. The hub checks each signed-in Codex account's banked resets every 10 minutes. It shows only the count and the soonest expiry; credit IDs stay on the hub.
+Some ChatGPT plans give an account free usage resets, and Anthropic gives Claude plans free limit resets. A reset sets the account's weekly and 5-hour limits back to full right away. The hub checks each signed-in Codex and Claude account's banked resets every 10 minutes. It shows only the count and the soonest expiry; credit and grant IDs stay on the hub.
 
-In the web UI, a Codex account card with banked resets shows ↺ and the count. Select the account and choose **Use reset**, then **Confirm** within five seconds. In the menu, the count appears next to the account, and turns blue when the account is out. Click the account and choose **Use banked reset…**.
+For Claude, the resets that count are the ones that clear the weekly limit: full resets (5-hour and weekly) and weekly resets. Fable resets only return what Fable used, and session resets only clear the 5-hour window, which refills on its own; the hub leaves both for Claude Code and claude.ai. Anthropic offers resets only to Claude Code, so the hub reads and claims them with Claude Code's User-Agent (`CLAUDE_CLIENT_VERSION` in `dashboard.py`). If a claim fails with `ineligible: cli_version`, raise that version.
 
-The hub redeems the credit that expires soonest. A retry after a dropped connection reuses the same redeem request ID, so one click can't spend two credits. After a successful reset, the hub clears the proxy's cooldown for the account and reads its quota again. When ChatGPT reports that the account doesn't need a reset, the credit is kept and the action says so. PoolPilot never buys a reset. Each attempt is logged to `resets.jsonl` in the dashboard state directory. `POST /api/accounts/<id>/reset` does the same for scripts on an authorized device.
+In the web UI, a Codex or Claude account card with banked resets shows ↺ and the count. Select the account and choose **Use reset**, then **Confirm** within five seconds. In the menu, the count appears next to the account, and turns blue when the account is out. Click the account and choose **Use banked reset…**.
+
+For Codex, the hub redeems the credit that expires soonest. For Claude, it claims the full reset Anthropic lists as next, or else the one that expires soonest. A retry after a dropped connection reuses the same request ID, so one click can't spend two resets. After a successful reset, the hub clears the proxy's cooldown for the account and reads its quota again. When ChatGPT or Claude reports that the account doesn't need a reset, or Claude is in its cooldown between resets, the reset is kept and the action says so. PoolPilot never buys a reset. Each attempt is logged to `resets.jsonl` in the dashboard state directory. `POST /api/accounts/<id>/reset` does the same for scripts on an authorized device.
 
 ## Sign-in history
 
@@ -162,6 +164,22 @@ These endpoints accept the dashboard's Tailscale identity or the `events_key_fil
 ## Routing
 
 Session affinity binds a provider, session identity, and model to an account. The deployed hub uses a sliding one-hour TTL. Healthy bindings retain their account. The default `any` rebind policy can select another account after a credential-attributed failure. Actual upstream WebSocket continuations are also credential-pinned. A model change, expired binding, failed account, or client that omits a stable session ID can produce a different selection.
+
+### Claude drain order
+
+Claude accounts aren't shared evenly. Quota an account still has when its week resets is lost, so new conversations go to the account whose weekly limit resets soonest. Each inventory pass, `drain.py` sets every Claude credential's proxy priority from its quota. The account first in line gets 100, the next 99, and so on. The proxy keeps a running conversation on its bound account, so a new order moves only new conversations, and prompt caches stay where they are.
+
+An account whose five-hour session is 90% used steps back until that session resets, so it leaves the queue before a request fails at the limit. An account with its week used up steps back the same way. A reserve account joins the queue in the last 48 hours before its weekly reset, while more than 30% of its week is left. Otherwise it takes work only when every regular account is out. The account first in line has its quota read every two minutes, the others every five.
+
+The reserve setting is saved in `reserve-accounts.json` in the dashboard state directory, because Claude priorities change on every pass. On first start, an account with a negative priority becomes a reserve account. Codex accounts keep priority 0, or −100 in reserve, and share requests round-robin. The web inspector shows each Claude account's place in line under **Drain order**.
+
+### When Claude runs dry
+
+An account past its 5-hour or weekly limit doesn't always stop. If extra usage is on for its plan, Anthropic keeps answering and bills each request. The proxy can't see that, and it keeps a running conversation on the account it started on. In November 2026 that quietly spent ai's whole $500 extra-usage limit and data's $100 while other accounts still had room.
+
+The hub now treats extra usage as the very last resort. Each usage read includes the account's extra-usage spend for the month. An account that would be billed is switched off in the proxy (`held-out-accounts.json` in the state directory) while any other Claude account can still answer, including a reserve account. It's also switched off once its spend reaches its cap. `claude_paid_caps` in `dashboard.json` maps an account's label or email to dollars a month, for example `{"ai": 100, "data": 100}`. An account without a cap is never billed. A trace whose reply was billed starts a pass at once, so an account isn't billed until its next usage read. The web inspector shows the reason under **Drain order**.
+
+When no account can answer, the proxy holds requests until the first account is back, up to 5 hours, instead of failing them. That's `routing.retry` in the proxy config (`request-retry: 1`, `max-retry-interval: 18000`). The `provider_down` alert says which account is back first, and when. The hub never spends a banked reset by itself.
 
 ## Verification
 

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 from reauth import ReauthError
-from resets import CONSUME_URL, CREDITS_URL, BankedResets, available_credits
+from resets import CLAUDE_STATUS_URL, CONSUME_URL, CREDITS_URL, BankedResets, available_credits, claude_grants
 
 
 class FakeProxy:
@@ -93,6 +93,109 @@ class ResetTest(unittest.TestCase):
         self.assertEqual(resets.summary_for('acct')['available'], 1)
         self.assertFalse(resets.due('acct', 2000.0 + 119))
         self.assertTrue(resets.due('acct', 2000.0 + 120))
+
+
+def grant(identifier, ends, left=1, clears=('five_hour', 'seven_day', 'seven_day_overage_included'), **fields):
+    return {'id': identifier, 'label': identifier, 'resets_total': left, 'resets_left': left, 'ends_at': ends,
+            'clears': list(clears), 'paused': False, 'usable_now': True, 'gives_back_weekly': False, **fields}
+
+
+class FakeClaude(FakeProxy):
+    """api.anthropic.com as Claude Code sees it: grants in the usage read, claims per organization."""
+
+    def __init__(self, grants, claims, next_grant=None):
+        super().__init__([], claims)
+        self.grants, self.next_grant = grants, next_grant
+
+    def claude_profile(self, auth_index):
+        return {'uuid': 'org-1', 'organization_type': 'claude_team'}
+
+    def claude_call(self, auth_index, method, url, body=None):
+        self.calls.append((method, url, body))
+        if url == CLAUDE_STATUS_URL:
+            return 200, {'five_hour': {}, 'cedar_ember': {'eligible': True, 'grants': self.grants,
+                                                          'next_grant_id': self.next_grant}}
+        assert url == 'https://api.anthropic.com/api/organizations/org-1/reset_rate_limits', url
+        result = self.consume.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        if result[1].get('result') == 'reset':
+            for item in self.grants:
+                if item['id'] == body['grant_id']:
+                    item['resets_left'] -= 1
+        return result
+
+
+class ClaudeResetTest(unittest.TestCase):
+    def setUp(self):
+        self.state = Path(tempfile.mkdtemp())
+
+    def test_only_full_resets_count_and_anthropics_pick_goes_first(self):
+        grants = claude_grants({'cedar_ember': {'eligible': True, 'next_grant_id': 'later', 'grants': [
+            grant('soon', '2026-12-01T00:00:00Z'), grant('later', '2027-01-01T00:00:00Z', left=2),
+            grant('fable', '2026-11-20T00:00:00Z', clears=('five_hour', 'seven_day_overage_included'),
+                  gives_back_weekly=True),
+            grant('session', '2026-11-20T00:00:00Z', clears=('five_hour',)),
+            grant('weekly', '2027-02-01T00:00:00Z', clears=('seven_day', 'seven_day_overage_included')),
+            grant('paused', '2026-11-20T00:00:00Z', paused=True), grant('spent', '2026-11-20T00:00:00Z', left=0),
+            grant('Bad ID!', '2026-11-20T00:00:00Z')]}})
+        self.assertEqual([item['id'] for item in grants], ['later', 'later', 'soon', 'weekly'])
+        self.assertEqual(claude_grants({'cedar_ember': {'eligible': False, 'grants': [grant('a', None)]}}), [])
+        self.assertEqual(claude_grants({'cedar_ember': None}), [])
+
+    def test_poll_counts_full_resets_with_soonest_expiry(self):
+        proxy = FakeClaude([grant('later', '2027-01-01T00:00:00Z'), grant('soon', '2026-12-10T22:00:00Z')], [],
+                           next_grant='later')
+        resets = BankedResets(proxy, self.state)
+        resets.poll('acct', 'idx', None, 1000.0, 'claude')
+        self.assertEqual(resets.summary_for('acct'), {'available': 2, 'next_expiry': '2026-12-10T22:00:00Z'})
+
+    def test_redeem_claims_the_next_grant_for_the_organization(self):
+        proxy = FakeClaude([grant('full-reset-2611', '2026-12-10T22:00:00Z'),
+                            grant('fable', '2027-03-09T00:00:00Z', gives_back_weekly=True)],
+                           [(200, {'result': 'reset', 'resets_left': 0})], next_grant='full-reset-2611')
+        resets = BankedResets(proxy, self.state)
+        result = resets.redeem('acct', 'Data', 'idx', None, 'claude')
+        claim = [call for call in proxy.calls if call[0] == 'POST']
+        self.assertEqual(claim[0][2]['program'], 'cedar_ember')
+        self.assertEqual(claim[0][2]['grant_id'], 'full-reset-2611')
+        self.assertEqual(proxy.cooldown_resets, ['idx'])
+        self.assertEqual((result['reset'], result['available']), (True, 0))
+        self.assertEqual(json.loads((self.state / 'resets.jsonl').read_text())['outcome'], 'reset')
+
+    def test_weekly_reset_says_only_the_week_came_back(self):
+        proxy = FakeClaude([grant('wk', '2026-12-10T22:00:00Z', clears=('seven_day',))], [(200, {'result': 'reset'})])
+        result = BankedResets(proxy, self.state).redeem('acct', 'Main', 'idx', None, 'claude')
+        self.assertEqual(result['message'], "Main's weekly limit is back to full.")
+
+    def test_retry_reuses_the_claim_request_id(self):
+        proxy = FakeClaude([grant('one', '2026-12-10T22:00:00Z')], [TimeoutError(), (200, {'result': 'reset'})])
+        BankedResets(proxy, self.state).redeem('acct', 'Data', 'idx', None, 'claude')
+        bodies = [call[2] for call in proxy.calls if call[0] == 'POST']
+        self.assertEqual(len(bodies), 2)
+        self.assertEqual(bodies[0]['request_id'], bodies[1]['request_id'])
+
+    def test_refusals_keep_the_grant(self):
+        for answer, status, text in (({'result': 'not_limited'}, 409, "doesn't need a reset"),
+                                     ({'result': 'cooldown'}, 409, 'allows the next one later'),
+                                     ({'result': 'ineligible', 'reason': 'surface'}, 502, 'ineligible: surface')):
+            proxy = FakeClaude([grant('one', '2026-12-10T22:00:00Z')], [(200, answer)])
+            resets = BankedResets(proxy, self.state)
+            with self.assertRaises(ReauthError) as raised:
+                resets.redeem('acct', 'Data', 'idx', None, 'claude')
+            self.assertEqual(raised.exception.status, status)
+            self.assertIn(text, str(raised.exception))
+            self.assertEqual(proxy.cooldown_resets, [])
+            self.assertEqual(resets.summary_for('acct')['available'], 1)
+
+
+
+class UsageFailureTest(unittest.TestCase):
+    def test_reason_names_status_error_type_and_retry_after(self):
+        from dashboard import usage_failure
+        self.assertEqual(usage_failure({"status_code": 429, "body": '{"type":"error","error":{"type":"rate_limit_error","message":"x"}}',
+                                        "header": {"Retry-After": ["0"]}}), "HTTP 429 (rate_limit_error) retry-after 0")
+        self.assertEqual(usage_failure({"status_code": 401, "body": "not json"}), "HTTP 401")
 
 
 if __name__ == '__main__':
