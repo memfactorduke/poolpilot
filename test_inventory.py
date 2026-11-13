@@ -1,11 +1,12 @@
 import json
-from threading import Lock
+from threading import Event, Lock
 import unittest
 
 from pathlib import Path
 import tempfile
 
 from dashboard import Dashboard, claude_plan
+import drain
 from resets import BankedResets
 
 
@@ -40,6 +41,12 @@ class FakeProxy:
         if path == '/credentials/fields' and method == 'PATCH':
             self.patches.append(body)
             return {}
+        if path == '/credentials/status' and method == 'PATCH':
+            self.statuses = getattr(self, 'statuses', []) + [body]
+            for file in self.files:
+                if file['name'] == body['name']:
+                    file['disabled'] = body['disabled']
+            return {}
         raise AssertionError(path)
 
     def inventory(self, provider):
@@ -61,7 +68,13 @@ class FakeProxy:
 
     def quota(self, provider, auth_index, account_id):
         self.quota_calls.append(auth_index)
-        return {'Session': {'used': 100.0, 'reset': '2026-11-04T22:20:00+00:00'}}
+        quota = getattr(self, 'quotas', {}).get(auth_index, {'Session': {'used': 100.0, 'reset': '2026-11-04T22:20:00+00:00'}})
+        if isinstance(quota, Exception):
+            raise quota
+        return quota, getattr(self, 'bodies', {}).get(auth_index, {})
+
+    def claude_call(self, auth_index, method, url, body=None):
+        raise AssertionError('Claude resets must come from the usage read, not a second request')
 
 
 class Policy:
@@ -74,7 +87,7 @@ class History:
         pass
 
 
-def collect_once(files, profiles=None, labels=None):
+def collect_once(files, profiles=None, labels=None, quotas=None, bodies=None, config=None):
     app = Dashboard.__new__(Dashboard)
     app.proxy = FakeProxy(files, profiles or {})
     app.policy = Policy()
@@ -91,6 +104,15 @@ def collect_once(files, profiles=None, labels=None):
     app.passes_done = 0
     app.pending_fields = {}
     app.resets = BankedResets(app.proxy, Path(tempfile.mkdtemp()))
+    app.reserve_flags = drain.ReserveFlags(tempfile.mkdtemp())
+    app.drain_head = set()
+    app.held_out = drain.HeldOut(tempfile.mkdtemp())
+    app.paid_reads = {}
+    app.billing_seen = {}
+    app.paid_serving = set()
+    app.proxy.quotas = quotas or {}
+    app.proxy.bodies = bodies or {}
+    app.config = config or {}
     return app, run_pass(app)
 
 
@@ -165,6 +187,28 @@ class InventoryTest(unittest.TestCase):
         self.assertIsNone(rows['C']['resets'])
         self.assertEqual(app.proxy.reset_calls, ['x'])
 
+    def test_claude_resets_come_from_the_usage_read(self):
+        grant = {'id': 'grant_1', 'clears': ['five_hour', 'seven_day'], 'resets_left': 2, 'ends_at': '2026-12-10T22:00:00Z'}
+        app, rows = collect_once([claude_file('team.json', 'a')], {'a': {'organization_type': 'claude_team'}},
+                                 {'team.json': {'label': 'Team'}})
+        self.assertIsNone(rows['Team']['resets'])  # a reply without reset status leaves the count unknown
+        app.proxy.bodies = {'a': {'cedar_ember': {'eligible': True, 'grants': [grant], 'next_grant_id': 'grant_1'}}}
+        rows = run_pass(app)
+        self.assertEqual(rows['Team']['resets'], {'available': 2, 'next_expiry': '2026-12-10T22:00:00Z'})
+        self.assertEqual(app.proxy.quota_calls, ['a', 'a'])
+
+    def test_a_refused_usage_read_is_logged_and_keeps_the_account_listed(self):
+        import io
+        from contextlib import redirect_stderr
+        from dashboard import UsageReadError
+        log = io.StringIO()
+        with redirect_stderr(log):
+            _, rows = collect_once([claude_file('busy.json', 'a')], {'a': {'organization_type': 'claude_team'}},
+                                   {'busy.json': {'label': 'Busy'}},
+                                   {'a': UsageReadError('HTTP 429 (rate_limit_error) retry-after 0')})
+        self.assertEqual(rows['Busy']['quota'], {})
+        self.assertIn('Usage read failed: claude a HTTP 429 (rate_limit_error) retry-after 0; retry in 60s', log.getvalue())
+
     def test_pass_counters_advance_once_the_pass_is_done(self):
         app, _ = collect_once([claude_file('a.json', 'a')], {'a': {'organization_type': 'claude_pro'}})
         self.assertEqual((app.passes_started, app.passes_done), (1, 1))
@@ -176,8 +220,11 @@ class InventoryTest(unittest.TestCase):
     def test_reserve_shows_at_once_and_a_stale_pass_does_not_undo_it(self):
         app, rows = collect_once([claude_file('a.json', 'a')], {'a': {'organization_type': 'claude_pro'}},
                                  {'a.json': {'label': 'A'}})
+        self.assertEqual(app.proxy.patches, [{'name': 'a.json', 'priority': 100}])  # first in the drain queue
+        app.proxy.files[0]['priority'] = 100
+        app.proxy.patches.clear()
         result = app.reserve(rows['A']['id'], True)
-        self.assertEqual(app.proxy.patches, [{'name': 'a.json', 'priority': -100}])
+        self.assertEqual(app.proxy.patches, [])  # the pass it wakes moves the priority
         self.assertEqual((result['reserve'], result['settle']), (True, 2))
         self.assertTrue(app.snapshot['accounts'][0]['reserve'])
         self.assertTrue(app.inventory_changed.woken)
@@ -185,11 +232,76 @@ class InventoryTest(unittest.TestCase):
         app.passes_started = 0
         self.assertTrue(run_pass(app)['A']['reserve'])
         # The pass the move asked for reads the proxy as it is and drops the hold.
-        app.proxy.files[0]['priority'] = -100
         self.assertTrue(run_pass(app)['A']['reserve'])
         self.assertEqual(app.pending_fields, {})
+        self.assertEqual(app.proxy.patches[-1], {'name': 'a.json', 'priority': -100})
+        # The choice is kept apart from the priority, which the Claude drain order rewrites.
         app.proxy.files[0]['priority'] = 0
+        self.assertTrue(run_pass(app)['A']['reserve'])
+        app.reserve(rows['A']['id'], False)
         self.assertFalse(run_pass(app)['A']['reserve'])
+
+    def test_codex_reserve_still_moves_the_priority(self):
+        app, rows = collect_once([{'name': 'c.json', 'id': 'c.json', 'provider': 'codex', 'status': 'active'}],
+                                 labels={'c.json': {'label': 'C'}})
+        app.reserve(rows['C']['id'], True)
+        self.assertEqual(app.proxy.patches, [{'name': 'c.json', 'priority': -100}])
+
+    def test_existing_reserve_priority_becomes_the_saved_choice(self):
+        files = [claude_file('main.json', 'm', priority=-100), claude_file('team.json', 't')]
+        _, rows = collect_once(files, labels={'main.json': {'label': 'Main'}, 'team.json': {'label': 'Team'}})
+        self.assertEqual((rows['Main']['reserve'], rows['Team']['reserve']), (True, False))
+
+    def test_an_account_that_would_bill_is_held_out_until_it_is_the_last_one(self):
+        soon, later = '2099-01-01T00:00:00+00:00', '2099-01-03T00:00:00+00:00'
+        files = [claude_file('fourboxes.json', 'f'), claude_file('claude-54663085-ai@example.com.json', 'a')]
+        quotas = {'f': {'Session': {'used': 10.0, 'reset': soon}, 'Weekly': {'used': 50.0, 'reset': later}},
+                  'a': {'Session': {'used': 100.0, 'reset': soon}, 'Weekly': {'used': 14.0, 'reset': later}}}
+        bodies = {'a': {'extra_usage': {'is_enabled': True, 'monthly_limit': 50000, 'used_credits': 2000,
+                                        'decimal_places': 2}}}
+        labels = {'fourboxes.json': {'label': 'FourBoxes'}, 'claude-54663085-ai@example.com.json': {'label': 'ai'}}
+        app, rows = collect_once(files, labels=labels, quotas=quotas, bodies=bodies,
+                                 config={'claude_paid_caps': {'ai@example.com': 100}})
+        self.assertEqual(app.proxy.statuses, [{'name': 'claude-54663085-ai@example.com.json', 'disabled': True}])
+        self.assertEqual((rows['ai']['enabled'], rows['ai']['available'], rows['ai']['status']), (True, False, 'Held out'))
+        self.assertEqual(rows['ai']['paid'], {'enabled': True, 'used': 20.0, 'limit': 500.0, 'cap': 100.0,
+                                              'billing': False})
+        # FourBoxes runs out too: ai comes back as the paid last resort.
+        quotas['f']['Session']['used'] = 100.0
+        app.quota_stale = {rows['FourBoxes']['id'], rows['ai']['id']}
+        rows = run_pass(app)
+        self.assertEqual(app.proxy.statuses[-1], {'name': 'claude-54663085-ai@example.com.json', 'disabled': False})
+        self.assertTrue(rows['ai']['drain']['note'].startswith('Paid last resort · $20.00 of $100'))
+        self.assertEqual(rows['FourBoxes']['drain']['out_until'], soon)
+
+    def test_a_billed_reply_wakes_the_next_pass(self):
+        app, _ = collect_once([])
+        trace = (b"=== API RESPONSE 1 ===\nStatus: 200\nHeaders:\nAnthropic-Ratelimit-Unified-Overage-In-Use: true\n"
+                 b"Anthropic-Ratelimit-Unified-Overage-Utilization: 0.5\nBody:\n")
+        app.speeds_ready = False
+        app.inventory_changed = Event()
+        app.on_trace({'provider': 'claude', 'account': 'ai.json', 'status': 200, 'trace_id': 't'}, trace, 0)
+        self.assertTrue(app.inventory_changed.is_set())
+        self.assertEqual(app.billing_seen['ai.json'][1], 0.5)
+
+    def test_claude_drain_order_becomes_priorities(self):
+        soon, later = '2099-01-01T00:00:00+00:00', '2099-01-03T00:00:00+00:00'
+        files = [claude_file('late.json', 'l'), claude_file('soon.json', 's'), claude_file('main.json', 'm', priority=-100)]
+        quotas = {'l': {'Session': {'used': 10.0, 'reset': soon}, 'Weekly': {'used': 50.0, 'reset': later}},
+                  's': {'Session': {'used': 10.0, 'reset': soon}, 'Weekly': {'used': 50.0, 'reset': soon}},
+                  'm': {'Weekly': {'used': 5.0, 'reset': later}}}
+        app, rows = collect_once(files, labels={'late.json': {'label': 'Late'}, 'soon.json': {'label': 'Soon'},
+                                                'main.json': {'label': 'Main'}}, quotas=quotas)
+        self.assertEqual(app.proxy.patches, [{'name': 'late.json', 'priority': 99}, {'name': 'soon.json', 'priority': 100}])
+        self.assertEqual((rows['Soon']['drain']['position'], rows['Late']['drain']['position']), (1, 2))
+        self.assertEqual(rows['Main']['priority'], -100)
+        self.assertEqual(app.drain_head, {rows['Soon']['id']})
+        # An unchanged order writes nothing.
+        for file in files[:2]:
+            file['priority'] = 100 if file['name'] == 'soon.json' else 99
+        app.proxy.patches.clear()
+        run_pass(app)
+        self.assertEqual(app.proxy.patches, [])
 
     def test_claude_plan_names(self):
         # An unknown Max tier stays unsized rather than guessing between Max and Ultra.

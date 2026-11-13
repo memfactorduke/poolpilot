@@ -92,7 +92,7 @@ def seat_record(row):
             'plan': plan, 'weight': weight, 'capacity_known': row.get('capacity_known', False),
             'week': week, 'short': short,
             'until': until,
-            # Banked usage resets (Codex): the core draws the ↺ count and offers one when the seat is out.
+            # Banked usage resets (Codex and Claude): the core draws the ↺ count and offers one when the seat is out.
             # A signed-out or disabled account can't use one, so it shows none.
             'resets': {'available': int((row.get('resets') or {}).get('available') or 0)
                        if state not in ('blocked', 'disabled') else 0,
@@ -436,7 +436,7 @@ class PoolController(mb.Controller):
 
         def work():
             try:
-                # Redeeming waits on chatgpt.com, which can take a while; the hub retries once.
+                # Redeeming waits on chatgpt.com or api.anthropic.com, which can take a while; the hub retries once.
                 result = request(f'api/accounts/{identifier}/reset', {}, timeout=90)
                 message = result.get('message') or f'{label} is back to full usage.'
             except HTTPError as error:

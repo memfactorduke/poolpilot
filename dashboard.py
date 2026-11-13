@@ -2,6 +2,7 @@
 """Private account, model, and trace dashboard for a local CLIProxyAPI instance."""
 import argparse
 from collections import deque
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,11 +29,17 @@ from reauth import Reauth, ReauthError
 from model_policy import ModelPolicy, excluded
 from auth_history import AuthHistory
 from alerts import Alerts
-from resets import BankedResets
+from resets import CLAUDE_STATUS_URL, BankedResets, claude_grants, summary as reset_summary
+import drain
 
 WEB = Path(__file__).resolve().parent / "web"
 MANAGEMENT = "/v8/management"
-RESERVE_PRIORITY = -100
+RESERVE_PRIORITY = drain.RESERVE_PRIORITY
+# Claude quota is read this often for the account at the front of the drain queue, so it steps back before
+# its session runs out, and every five minutes for the rest.
+DRAIN_HEAD_QUOTA_SECONDS = 120
+QUOTA_SECONDS = 300
+QUOTA_RETRY_SECONDS = 60  # a failed usage read is tried again after this, doubling while it keeps failing
 # An Ultrafast request that an account served at another speed: the plugin's graceful fallback.
 FALLBACK_SQL = "requested_tier = 'ultrafast' AND effective_tier != 'ultrafast' AND account != ''"
 # Errors that aren't worth an alert: the client hung up (499), or something probed a path that isn't an API
@@ -184,6 +191,8 @@ def is_fallback(row):
 
 
 CODEX_CLIENT_VERSION = "0.166.0"
+# Anthropic only offers Claude limit resets to Claude Code, which it recognizes by this User-Agent.
+CLAUDE_CLIENT_VERSION = "2.1.322"
 # ChatGPT plans whose subscription includes Ultrafast, matching the Codex app's own plan picker.
 ULTRAFAST_PLANS = {"promax"}
 ULTRAFAST_TIER = {"id": "ultrafast", "name": "Ultrafast",
@@ -267,6 +276,38 @@ class ClickHouse:
                 time.sleep(delay)
 
 
+def paid_cap(config, label, name):
+    """Dollars of extra usage a Claude account may bill each month as the last resort; 0 unless configured.
+
+    `claude_paid_caps` in the config maps an account's label or email to its cap, e.g. {"ai": 100}.
+    """
+    caps = {str(key).casefold(): value for key, value in (config.get("claude_paid_caps") or {}).items()}
+    email = re.sub(r"^claude-[0-9a-f]+-|\.json$", "", name)
+    for key in (label, email, name):
+        value = caps.get(str(key).casefold())
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return float(value)
+    return 0.0
+
+
+def claude_out_message(accounts):
+    """Why Claude has nobody to answer, and when the first account is back."""
+    now = datetime.now(timezone.utc)
+    back = []
+    for account in accounts:
+        times = [drain.parse_time((account.get("drain") or {}).get("out_until"))]
+        if not account.get("available") and account.get("status") != "Held out":
+            times.append(drain.parse_time(account.get("cooldown_until")))
+        known = [moment for moment in times if moment]
+        if known and max(known) > now:
+            back.append((max(known), account["label"]))
+    if not back:
+        return "Claude has no working account. Requests wait up to 5 hours for one to come back, then fail."
+    moment, label = min(back)
+    return (f"Claude has no working account until {drain.clock(moment)}, when {label} is back. Requests wait for it "
+            "instead of failing; a banked reset brings an account back sooner.")
+
+
 class Proxy:
     def __init__(self, config):
         self.url = config.get("url", "http://127.0.0.1:8317")
@@ -348,6 +389,21 @@ class Proxy:
             data = None
         return response.get("status_code"), data
 
+    def claude_call(self, auth_index, method, url, body=None):
+        """Call api.anthropic.com as one Claude account, the way Claude Code does; the proxy substitutes the token."""
+        headers = {"Authorization": "Bearer $TOKEN$", "Accept": "application/json", "Content-Type": "application/json",
+                   "Anthropic-Beta": "oauth-2025-04-20",
+                   "User-Agent": f"claude-cli/{CLAUDE_CLIENT_VERSION} (external, cli)"}
+        call = {"auth_index": auth_index, "method": method, "url": url, "header": headers}
+        if body is not None:
+            call["data"] = json.dumps(body)
+        response = self.manage("/requests/api-call", "POST", call, timeout=30)
+        try:
+            data = json.loads(response.get("body") or "{}")
+        except ValueError:
+            data = None
+        return response.get("status_code"), data
+
     def claude_profile(self, auth_index):
         """Read one Claude account's organization from the profile Claude Code itself uses."""
         response = self.manage("/requests/api-call", "POST", {
@@ -363,6 +419,11 @@ class Proxy:
         return organization
 
     def quota(self, provider, auth_index, account_id):
+        """One account's usage windows and the provider's whole reply. Raises UsageReadError when it refuses.
+
+        For Claude this is the same read the banked-reset status comes from (cedar_ember), so one request
+        per account covers both: Anthropic answers 429 to an account whose usage is read too often.
+        """
         headers = {"Authorization": "Bearer $TOKEN$", "Accept": "application/json"}
         if provider == "codex":
             url = "https://chatgpt.com/backend-api/wham/usage"
@@ -370,15 +431,16 @@ class Proxy:
                 headers["ChatGPT-Account-ID"] = account_id
             headers["User-Agent"] = "codex_cli_rs/0.166.0"
         elif provider == "claude":
-            url = "https://api.anthropic.com/api/oauth/usage"
-            headers["Anthropic-Beta"] = "oauth-2025-04-20"
+            url = CLAUDE_STATUS_URL
+            headers.update({"Anthropic-Beta": "oauth-2025-04-20", "Content-Type": "application/json",
+                            "User-Agent": f"claude-cli/{CLAUDE_CLIENT_VERSION} (external, cli)"})
         else:
-            return {}
+            return {}, {}
         response = self.manage("/requests/api-call", "POST", {
             "auth_index": auth_index, "method": "GET", "url": url, "header": headers,
         }, timeout=16)
         if response.get("status_code") != 200:
-            return {}
+            raise UsageReadError(usage_failure(response))
         body = json.loads(response["body"])
         if provider == "codex":
             limit = body.get("rate_limit") or {}
@@ -395,7 +457,25 @@ class Proxy:
                        ("Opus", "seven_day_opus"), ("Sonnet", "seven_day_sonnet")))
         return {name: {"used": window.get("used_percent", window.get("utilization")),
                        "reset": window.get("reset_at", window.get("resets_at"))}
-                for name, window in fields if isinstance(window, dict)}
+                for name, window in fields if isinstance(window, dict)}, body
+
+
+class UsageReadError(Exception):
+    pass
+
+
+def usage_failure(response):
+    """A refused usage read in a few words: HTTP status, the provider's error type, any Retry-After."""
+    try:
+        error = json.loads(response.get("body") or "{}").get("error")
+    except (ValueError, AttributeError):
+        error = None
+    kind = error.get("type") if isinstance(error, dict) else error if isinstance(error, str) else None
+    headers = {key.lower(): value for key, value in (response.get("header") or {}).items()}
+    retry = headers.get("retry-after")
+    retry = retry[0] if isinstance(retry, list) and retry else retry
+    return " ".join(part for part in (f"HTTP {response.get('status_code')}", kind and f"({str(kind)[:60]})",
+                                      retry and f"retry-after {retry}") if part)
 
 
 ROUTING_WINDOWS = {"1h": (3600, 60), "24h": (86400, 1800)}
@@ -512,6 +592,12 @@ class Dashboard:
         self.auth_history = AuthHistory(self.state)
         self.alerts = Alerts(self.state)
         self.resets = BankedResets(self.proxy, self.state)
+        self.reserve_flags = drain.ReserveFlags(self.state)
+        self.drain_head = set()  # Claude accounts at the front of the drain queue
+        self.held_out = drain.HeldOut(self.state)  # credentials switched off so they can't bill extra usage
+        self.paid_reads = {}  # Claude account id -> (time read, its extra-usage figures; see drain.paid_usage)
+        self.billing_seen = {}  # credential name -> (time a reply was billed as extra usage, share of the limit used)
+        self.paid_serving = set()  # credentials allowed to bill right now, as the very last resort
         self.quota_stale = set()  # accounts whose quota and resets are read again on the next pass
         self.inventory_changed = Event()
         # Inventory passes begun and finished. A change made before pass N begins shows in /api/status once
@@ -668,6 +754,7 @@ class Dashboard:
 
     def collect(self):
         quota_cache = {}
+        quota_retry = {}  # account -> (consecutive failed usage reads, monotonic time to try again)
         native_cache = {}
         plan_cache = {}
         while True:
@@ -684,6 +771,7 @@ class Dashboard:
                     for provider in ("codex", "claude")
                 }
                 rows = []
+                names = {}
                 quota_jobs = []
                 reset_jobs = []
                 ultrafast_ids = []
@@ -697,9 +785,10 @@ class Dashboard:
                         continue
                     seat = self.labels.get(file["name"], {})
                     provider = file.get("provider") or file.get("type") or "unknown"
-                    enabled = not bool(file.get("disabled"))
+                    held_out = file["name"] in self.held_out
+                    enabled = not bool(file.get("disabled")) or held_out
                     requires_sign_in = bool(file.get("requires_sign_in"))
-                    available = enabled and not bool(file.get("unavailable")) and not requires_sign_in
+                    available = enabled and not held_out and not bool(file.get("unavailable")) and not requires_sign_in
                     # The proxy marks a rate-limited or backing-off credential unavailable with status
                     # "error"; only requires_sign_in means the account needs a new sign-in.
                     cooling = enabled and not requires_sign_in and bool(file.get("unavailable"))
@@ -709,11 +798,16 @@ class Dashboard:
                     # Cooling accounts keep refreshing usage so their reset time stays accurate.
                     signed_in = provider in ("codex", "claude") and file.get("auth_index") and enabled and not requires_sign_in
                     upstream_id = (file.get("id_token") or {}).get("chatgpt_account_id") or seat.get("account_id")
-                    if signed_in and (now - old[0] >= 300 or identifier in stale):
+                    interval = DRAIN_HEAD_QUOTA_SECONDS if identifier in self.drain_head else QUOTA_SECONDS
+                    failed, retry_at = quota_retry.get(identifier, (0, float("-inf")))
+                    due = now >= retry_at if failed else now - old[0] >= interval
+                    if signed_in and (due or identifier in stale):
                         quota_jobs.append((identifier, provider, file["auth_index"], upstream_id))
+                    # A Claude account's resets come with its usage read; only Codex keeps a separate poll.
                     if signed_in and provider == "codex" and (self.resets.due(identifier, now) or identifier in stale):
-                        reset_jobs.append((identifier, file["auth_index"], upstream_id))
+                        reset_jobs.append((identifier, file["auth_index"], upstream_id, provider))
                     priority = int(file.get("priority") or 0)
+                    names[identifier] = file["name"]
                     claims = file.get('id_token') or {}
                     detected = plan_cache.get(identifier, (0, ''))[1] if provider == 'claude' else ''
                     plan = seat.get('plan') or claims.get('chatgpt_plan_type') or detected or file.get('plan_type') or ''
@@ -731,9 +825,9 @@ class Dashboard:
                     rows.append({"id": identifier, "label": seat.get("label", f"{provider.title()} {index}"),
                                  'plan': plan, 'weight': weight, 'capacity_known': weight is not None,
                                  "provider": provider, "enabled": enabled, "available": available,
-                                 "reserve": priority < 0, "priority": priority,
-                                 "status": ("Sign-in required" if requires_sign_in else "Cooling down" if cooling
-                                            else file.get("status", "unknown")),
+                                 "reserve": self.reserve_flags.get(file["name"], priority), "priority": priority,
+                                 "status": ("Sign-in required" if requires_sign_in else "Held out" if held_out
+                                            else "Cooling down" if cooling else file.get("status", "unknown")),
                                  "cooldown_until": file.get("next_retry_after") if cooling else None,
                                  "ultrafast": bool(ultra_models), "ultrafast_models": ultra_models,
                                  "ultrafast_source": ultra_source,
@@ -741,7 +835,7 @@ class Dashboard:
                                                      for tier in tiers if tier.get('id') == 'ultrafast'},
                                  "models": model_ids,
                                  "quota": old[1],
-                                 "resets": self.resets.summary_for(identifier) if provider == "codex" else None,
+                                 "resets": self.resets.summary_for(identifier) if provider in ("codex", "claude") else None,
                                  'requires_sign_in': requires_sign_in,
                                  'access_token_expires_at': file.get('access_token_expires_at'),
                                  'last_refresh': file.get('last_refresh'),
@@ -763,23 +857,45 @@ class Dashboard:
                     def fetch(job):
                         identifier, provider, auth_index, upstream_id = job
                         try:
-                            return identifier, self.proxy.quota(provider, auth_index, upstream_id)
-                        except Exception:
-                            return identifier, {}
+                            return job, self.proxy.quota(provider, auth_index, upstream_id), None
+                        except Exception as error:
+                            return job, ({}, None), error
                     with ThreadPoolExecutor(max_workers=3) as pool:
-                        for identifier, quota in pool.map(fetch, quota_jobs):
-                            old = quota_cache.get(identifier, (0, {}))
-                            quota_cache[identifier] = (now, quota or old[1])
+                        for job, (quota, body), error in pool.map(fetch, quota_jobs):
+                            identifier, provider = job[0], job[1]
+                            old = quota_cache.get(identifier, (float("-inf"), {}))
+                            if quota:
+                                quota_cache[identifier] = (now, quota)
+                                quota_retry.pop(identifier, None)
+                            else:
+                                # Keep the last numbers and try again soon, backing off while it keeps failing,
+                                # so one refusal doesn't blank the account (or its drain place) for a whole interval.
+                                failed = quota_retry.get(identifier, (0, 0))[0] + 1
+                                wait = min(QUOTA_SECONDS, QUOTA_RETRY_SECONDS * 2 ** (failed - 1))
+                                quota_retry[identifier] = (failed, now + wait)
+                                quota_cache[identifier] = (old[0], old[1])
+                                reason = str(error) if isinstance(error, UsageReadError) else type(error).__name__ if error else "no usage windows"
+                                print(f"Usage read failed: {provider} {job[2]} {reason}; retry in {wait}s",
+                                      file=sys.stderr, flush=True)
+                            figures = drain.paid_usage(body) if provider == "claude" else None
+                            if figures is not None:
+                                self.paid_reads[identifier] = (time.time(), figures)
+                            if (provider == "claude" and isinstance(body, dict) and "cedar_ember" in body
+                                    and isinstance(body["cedar_ember"], (dict, type(None)))):
+                                self.resets.remember(identifier, reset_summary(claude_grants(body)), now)
                     with self.lock:
                         for row in rows:
                             row["quota"] = quota_cache.get(row["id"], (0, {}))[1]
+                            if row["provider"] == "claude":
+                                row["resets"] = self.resets.summary_for(row["id"])
                 if reset_jobs:
                     with ThreadPoolExecutor(max_workers=3) as pool:
-                        list(pool.map(lambda job: self.resets.poll(*job, now), reset_jobs))
+                        list(pool.map(lambda job: self.resets.poll(*job[:3], now, job[3]), reset_jobs))
                     with self.lock:
                         for row in rows:
-                            if row["provider"] == "codex":
+                            if row["provider"] in ("codex", "claude"):
                                 row["resets"] = self.resets.summary_for(row["id"])
+                self.apply_drain_order(rows, names)
             except Exception as error:  # The thread must survive any bad pass and retry.
                 with self.lock:
                     self.snapshot = {**self.snapshot, "proxy_ok": False}
@@ -787,6 +903,65 @@ class Dashboard:
             with self.lock:
                 self.passes_done = current
             self.inventory_changed.wait(15)
+
+    def paid_state(self, identifier, name, label):
+        """An account's extra usage for drain.plan: Anthropic's figures, the cap set for it, and whether a reply was
+        billed since they were read (then the live share of Anthropic's limit stands in for the read's total)."""
+        read = self.paid_reads.get(identifier)
+        if read is None:
+            return None
+        read_at, figures = read
+        seen_at, share = self.billing_seen.get(name, (0, None))
+        billing = seen_at > read_at
+        used = figures["used"]
+        if billing and share is not None and figures["limit"]:
+            used = max(used, share * figures["limit"])
+        return {**figures, "used": round(used, 2), "cap": paid_cap(self.config, label, name), "billing": billing}
+
+    def apply_drain_order(self, rows, names):
+        """Publish the Claude drain order as credential priorities and switch out accounts that would bill extra
+        usage when they shouldn't; see drain.py."""
+        with self.lock:
+            for row in rows:
+                if row["provider"] == "claude":
+                    row["paid"] = self.paid_state(row["id"], names[row["id"]], row["label"])
+            accounts = [dict(row) for row in rows]
+        order = drain.plan(accounts)
+        for row in accounts:
+            if row["provider"] != "claude":
+                continue
+            name, step = names[row["id"]], order.get(row["id"])
+            hold = bool(step and step["pause"])
+            if hold == (name in self.held_out):
+                continue
+            try:
+                self.proxy.manage("/credentials/status", "PATCH", {"name": name, "disabled": hold})
+            except (OSError, ValueError) as error:
+                print(f"Hold-out update failed for {row['label']}: {type(error).__name__}", file=sys.stderr, flush=True)
+                continue
+            self.held_out.set(name, hold)
+            print(f"{'Held out' if hold else 'Back in rotation'}: {row['label']}"
+                  f"{' · ' + step['note'] if step else ''}", file=sys.stderr, flush=True)
+        for row in accounts:
+            step = order.get(row["id"])
+            if step is None or step["priority"] == row["priority"]:
+                continue
+            try:
+                self.proxy.manage("/credentials/fields", "PATCH", {"name": names[row["id"]], "priority": step["priority"]})
+            except (OSError, ValueError) as error:
+                print(f"Drain order update failed: {type(error).__name__}", file=sys.stderr, flush=True)
+                order.pop(row["id"])
+        with self.lock:
+            for row in rows:
+                step = order.get(row["id"])
+                if step is not None:
+                    row.update(priority=step["priority"], drain={"position": step["position"], "note": step["note"],
+                                                                  "out_until": step["out_until"]})
+                    if step["pause"]:
+                        row.update(available=False, status="Held out")
+            self.drain_head = {identifier for identifier, step in order.items() if step["position"] == 1}
+            self.paid_serving = {names[identifier] for identifier, step in order.items()
+                                 if step["priority"] == drain.PAID_PRIORITY and not step["pause"]}
 
     def refresh_catalog(self):
         while True:
@@ -822,7 +997,7 @@ class Dashboard:
             time.sleep(3)
 
     def on_trace(self, trace, raw, modified_ns):
-        """Data derived from each trace as it's saved: per-turn speeds, and the provider's message for a failure."""
+        """Data derived from each trace as it's saved: per-turn speeds, the provider's message for a failure, and extra-usage billing."""
         if self.speeds_ready:
             self.record_speeds(trace, raw, modified_ns)
         if trace["status"] >= 400:
@@ -832,6 +1007,7 @@ class Dashboard:
                 reason = ""
             if reason:
                 self.remember_reason(trace["trace_id"], reason)
+        self.note_billing(trace, raw)
 
     def remember_reason(self, trace_id, reason):
         if len(self.error_reasons) >= ERROR_REASONS_KEPT:
@@ -853,6 +1029,21 @@ class Dashboard:
             reason = ""
         self.remember_reason(trace_id, reason)
         return reason
+
+    def note_billing(self, trace, raw):
+        """A Claude reply billed as extra usage counts at once, not at the account's next usage read: unless the
+        account is the allowed last resort, the next pass starts now and switches it out."""
+        try:
+            if trace.get("provider") != "claude" or not trace.get("account"):
+                return
+            was_billed, share = drain.billed(raw)
+            if not was_billed:
+                return
+            self.billing_seen[trace["account"]] = (time.time(), share)
+            if trace["account"] not in self.paid_serving:
+                self.inventory_changed.set()
+        except Exception as error:  # never hold up the trace
+            print(f"Billing check failed: {type(error).__name__}", file=sys.stderr, flush=True)
 
     def record_speeds(self, trace, raw, modified_ns):
         """Save a trace's per-turn speeds. A failure here never holds up the trace itself."""
@@ -1025,10 +1216,14 @@ class Dashboard:
         files = self.proxy.manage("/credentials")["files"]
         for file in files:
             if file.get("name") and account_id(file) == identifier:
-                priority = RESERVE_PRIORITY if reserve else 0
-                self.proxy.manage("/credentials/fields", "PATCH", {"name": file["name"], "priority": priority})
+                self.reserve_flags.set(file["name"], reserve)
+                fields = {"reserve": reserve}
+                if (file.get("provider") or file.get("type")) != "claude":
+                    # Claude priorities follow the drain order, which the pass this wakes recomputes.
+                    priority = RESERVE_PRIORITY if reserve else 0
+                    self.proxy.manage("/credentials/fields", "PATCH", {"name": file["name"], "priority": priority})
+                    fields["priority"] = priority
                 # Show the move in /api/status now rather than after the next inventory pass.
-                fields = {"reserve": reserve, "priority": priority}
                 with self.lock:
                     target = self.passes_started + 1
                     self.pending_fields[identifier] = (target, fields)
@@ -1040,16 +1235,17 @@ class Dashboard:
         raise KeyError(identifier)
 
     def use_reset(self, identifier):
-        """Redeem one of a Codex account's banked usage resets, then read its quota again."""
+        """Redeem one of a Codex or Claude account's banked usage resets, then read its quota again."""
         record = self.resolve_account(identifier)
         label = record["label"]
-        if (record.get("provider") or record.get("type")) != "codex":
-            raise ReauthError(400, "Only Codex accounts have banked resets.")
+        provider = record.get("provider") or record.get("type")
+        if provider not in ("codex", "claude"):
+            raise ReauthError(400, "Only Codex and Claude accounts have banked resets.")
         if record.get("requires_sign_in") or not record.get("auth_index"):
             raise ReauthError(409, f"Sign in to {label} again before using a reset.")
         upstream_id = ((record.get("id_token") or {}).get("chatgpt_account_id")
                        or self.labels.get(record["name"], {}).get("account_id"))
-        result = self.resets.redeem(identifier, label, record["auth_index"], upstream_id)
+        result = self.resets.redeem(identifier, label, record["auth_index"], upstream_id, provider)
         with self.lock:
             self.quota_stale.add(identifier)
             for row in self.snapshot["accounts"]:
@@ -1393,10 +1589,12 @@ class Dashboard:
         accounts = [account for account in snapshot.get("accounts", []) if account.get("enabled")]
         for provider in sorted({account["provider"] for account in accounts}):
             members = [account for account in accounts if account["provider"] == provider]
-            if not any(account.get("available") for account in members):
+            if not any(account.get("available") and not (account.get("drain") or {}).get("out_until")
+                       for account in members):
                 name = provider.title()
-                issues.append({"kind": "provider_down", "severity": "error", "provider": provider,
-                               "message": f"{name} has no working account, so {name} requests are failing."})
+                message = (claude_out_message(members) if provider == "claude"
+                           else f"{name} has no working account, so {name} requests are failing.")
+                issues.append({"kind": "provider_down", "severity": "error", "provider": provider, "message": message})
         for account in accounts:
             who = f"{account['label']} ({account['provider'].title()})"
             details = {"provider": account["provider"], "account": account["label"], "account_id": account["id"]}

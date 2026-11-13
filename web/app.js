@@ -249,7 +249,9 @@ function providers() {
 }
 
 function sortAccounts(list) {
+  // Claude accounts show in drain order: the one whose week resets soonest takes new work first.
   return [...list].sort((a, b) => Number(a.reserve) - Number(b.reserve)
+    || (a.drain?.position ?? Infinity) - (b.drain?.position ?? Infinity)
     || (b.weight ?? -1) - (a.weight ?? -1) || a.label.localeCompare(b.label));
 }
 
@@ -714,7 +716,8 @@ function renderAccounts() {
     return h("div", {class: "group", dataset: {provider}},
       h("div", {class: "colcap"}, glyph(provider, "tiny"), providerInfo(provider).name, h("span", {class: "n", text: plural(list.length, "account")})),
       regular.map(accountNode),
-      reserve.length ? h("div", {class: "rsv"}, h("b", {text: "Reserve"}), "· only when regular accounts are out") : null,
+      reserve.length ? h("div", {class: "rsv"}, h("b", {text: "Reserve"}),
+        provider === "claude" ? "· in its last 2 days, or when regular accounts are out" : "· only when regular accounts are out") : null,
       reserve.map(accountNode));
   });
   element("accounts").replaceChildren(...(groups.length ? groups : [h("div", {class: "empty-col"}, h("b", {text: "No accounts yet"}), "Add a Codex or Claude account to start the pool.")]));
@@ -1067,7 +1070,9 @@ function renderInspector() {
     const back = exhaustedWindow(account);
     banner = callout("warn", "clock", `${windowTitle(back.name)} used up.`, `Back ${back.reset ? `${relative(back.reset)}, at ${when(back.reset)}` : "when the window resets"}. Other ${name} accounts take its requests meanwhile.${bankedResets(account) ? " A banked reset brings it back now." : ""}`);
   } else if (state === "reserve") {
-    banner = callout("plain", "archive", "Reserve account.", `Takes work only when every regular ${name} account is out of quota or signed out.`);
+    banner = callout("plain", "archive", "Reserve account.", account.provider === "claude"
+      ? "Joins the drain queue in the last 2 days before its weekly reset and keeps its last 30% for when every regular Claude account is out."
+      : `Takes work only when every regular ${name} account is out of quota or signed out.`);
   } else if (state === "off") {
     banner = callout("plain", "info", "Turned off.", "The proxy has this credential disabled.");
   } else if (usage) {
@@ -1109,12 +1114,13 @@ function renderInspector() {
       h("div", {class: "isec"}, h("h3", {text: "Quota windows"}), quota),
       h("div", {class: "isec"}, h("h3", {text: "Account"}),
         h("dl", {class: "kv"},
+          account.drain ? [h("dt", {text: "Drain order"}), h("dd", {text: account.drain.note})] : null,
           h("dt", {text: "Traffic"}), h("dd", {}, !currentTraffic() ? h("span", {class: "muted", text: "Unknown"}) : usage ? `${percent(share)} of ${name} requests` : "No requests"),
           canSignIn ? [h("dt", {text: "Last sign-in"}), h("dd", {}, lastSignIn ? [when(lastSignIn), " · ", poolTime(lastSignIn)] : h("span", {class: "muted", text: "Not recorded yet"}))] : null,
           h("dt", {text: "Access token"}), h("dd", {}, state === "signin" ? h("span", {class: "bad-text", text: "Rejected by the provider"})
             : expiry ? h("span", {class: expiry < new Date() ? "bad-text" : ""}, `${expiry < new Date() ? "Expired" : "Expires"} ${when(expiry)} · `, poolTime(expiry)) : h("span", {class: "muted", text: "Unknown"})),
           canSignIn ? [h("dt", {text: "Sign-ins · 30 days"}), h("dd", {class: "num", text: String(account.auth?.reauth_count_30d ?? 0)})] : null,
-          account.provider === "codex" ? [h("dt", {text: "Banked resets"}), h("dd", {}, resetLine(account))] : null,
+          ["codex", "claude"].includes(account.provider) ? [h("dt", {text: "Banked resets"}), h("dd", {}, resetLine(account))] : null,
           h("dt", {text: "Models"}), h("dd", {}, `${offered.length} offered`, catalog.length ? h("span", {class: "muted", text: `· ${onCount} on in the catalog`}) : null)),
         offered.length ? h("div", {class: "modelchips"}, offered.slice(0, 24).map((model) => h("span", {class: enabled.get(model) === false ? "off" : "", text: model})),
           offered.length > 24 ? h("span", {text: `+${offered.length - 24}`}) : null) : null),
@@ -1183,7 +1189,7 @@ async function loadActivity(id, retry = false) {
 }
 
 function bankedResets(account) {
-  return account.provider === "codex" && account.resets?.available > 0 ? account.resets : null;
+  return ["codex", "claude"].includes(account.provider) && account.resets?.available > 0 ? account.resets : null;
 }
 
 function resetTitle(account) {
