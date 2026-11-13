@@ -69,11 +69,114 @@ class DrainTest(unittest.TestCase):
                             {**claude('codex', (50, 1)), 'provider': 'codex'}], NOW)
         self.assertEqual(order, {})
 
+    def test_paid_extra_usage_is_the_very_last_resort(self):
+        # November 12, 18:17 local: ai's session spent, data's and Main's weeks spent, FourBoxes still answering.
+        billable = {'enabled': True, 'used': 20.0, 'cap': 100}
+        pool = [claude('fourboxes', (53, 100), (60, 2)), claude('ai', (14, 90), (100, 3), paid=billable),
+                claude('data', (100, 4), paid={**billable, 'used': 0.0}),
+                claude('main', (100, 15), reserve=True, paid={'enabled': False, 'used': 11.75, 'cap': 0})]
+        order = drain.plan(pool, NOW)
+        self.assertEqual(positions(order), ['fourboxes'])
+        for name in ('ai', 'data'):
+            self.assertTrue(order[name]['pause'])
+            self.assertEqual(order[name]['priority'], drain.PAID_PRIORITY)
+            self.assertIn('waits until every account is out', order[name]['note'])
+        self.assertEqual(order['ai']['out_until'], at(3))
+        # Main can't be billed (Anthropic refuses), so it stays where the reserve rules put it.
+        self.assertFalse(order['main']['pause'])
+        self.assertEqual(order['main']['priority'], drain.RESERVE_PRIORITY)
+        # FourBoxes runs out too: now ai and data answer, paid, below everything else.
+        pool[0] = claude('fourboxes', (53, 100), (100, 1.7), available=False, cooldown_until=at(1.7))
+        order = drain.plan(pool, NOW)
+        self.assertFalse(order['ai']['pause'])
+        self.assertFalse(order['data']['pause'])
+        self.assertIsNone(order['ai']['out_until'])
+        self.assertEqual(order['fourboxes']['out_until'], at(1.7))
+        self.assertIn('Paid last resort · $20.00 of $100', order['ai']['note'])
+
+    def test_paid_usage_stops_at_the_cap(self):
+        pool = [claude('ai', (14, 90), (100, 3), paid={'enabled': True, 'used': 100.38, 'cap': 100}),
+                claude('data', (100, 4), paid={'enabled': True, 'used': 3.0})]
+        order = drain.plan(pool, NOW)
+        self.assertTrue(order['ai']['pause'])
+        self.assertIn('at its $100 cap ($100.38 this month)', order['ai']['note'])
+        # No cap configured means none at all.
+        self.assertTrue(order['data']['pause'])
+        self.assertIn('cap is $0', order['data']['note'])
+
+    def test_a_billed_response_counts_before_the_next_usage_read(self):
+        # The usage read is minutes old and says 98%, but a response was just billed.
+        pool = [claude('fourboxes', (40, 100), (10, 2)),
+                claude('ai', (14, 90), (98, 3), paid={'enabled': True, 'used': 1.0, 'cap': 100, 'billing': True})]
+        order = drain.plan(pool, NOW)
+        self.assertTrue(order['ai']['pause'])
+        self.assertEqual(positions(order), ['fourboxes'])
+
+    def test_a_passing_cooldown_still_counts_as_free(self):
+        pool = [claude('fourboxes', (40, 100), (10, 2), available=False, cooldown_until=at(0.01)),
+                claude('ai', (14, 90), (100, 3), paid={'enabled': True, 'used': 1.0, 'cap': 100})]
+        self.assertTrue(drain.plan(pool, NOW)['ai']['pause'])
+        pool[0] = {**pool[0], 'cooldown_until': at(1)}
+        self.assertFalse(drain.plan(pool, NOW)['ai']['pause'])
+
+    def test_paid_usage_from_a_usage_read(self):
+        read = {'extra_usage': {'is_enabled': True, 'monthly_limit': 10000, 'used_credits': 2512.0,
+                                'decimal_places': 2, 'disabled_reason': None, 'spend_limit_reached': False}}
+        self.assertEqual(drain.paid_usage(read), {'enabled': True, 'used': 25.12, 'limit': 100.0})
+        spent = {'extra_usage': {**read['extra_usage'], 'used_credits': 10038.0}}
+        self.assertFalse(drain.paid_usage(spent)['enabled'])
+        no_credits = {'extra_usage': {**read['extra_usage'], 'is_enabled': False, 'disabled_reason': 'out_of_credits'}}
+        self.assertFalse(drain.paid_usage(no_credits)['enabled'])
+        unlimited = {'extra_usage': {**read['extra_usage'], 'monthly_limit': None}}
+        self.assertEqual(drain.paid_usage(unlimited), {'enabled': True, 'used': 25.12, 'limit': None})
+        self.assertIsNone(drain.paid_usage({'five_hour': {}}))
+        self.assertIsNone(drain.paid_usage(None))
+
     def test_reset_times_in_other_shapes(self):
         self.assertEqual(drain.parse_time('2026-11-09T14:00:00Z'), datetime(2026, 11, 9, 14, tzinfo=timezone.utc))
         self.assertEqual(drain.parse_time(0), datetime(1970, 1, 1, tzinfo=timezone.utc))
         self.assertIsNone(drain.parse_time('soon'))
         self.assertIsNone(drain.parse_time(True))
+
+
+class BilledTest(unittest.TestCase):
+    TRACE = (b"=== REQUEST BODY ===\n{\"text\": \"Anthropic-Ratelimit-Unified-Overage-In-Use: true\"}\n\n"
+             b"=== API RESPONSE 1 ===\nTimestamp: 2026-11-12T14:09:23-05:00\n\nStatus: 200\nHeaders:\n"
+             b"Anthropic-Ratelimit-Unified-7d-Utilization: 1.0\n%s\nBody:\nevent: message_start\n")
+
+    def test_reads_the_reply_headers_only(self):
+        billed = self.TRACE % (b"Anthropic-Ratelimit-Unified-Overage-In-Use: true\n"
+                               b"Anthropic-Ratelimit-Unified-Overage-Utilization: 0.48")
+        self.assertEqual(drain.billed(billed), (True, 0.48))
+        self.assertEqual(drain.billed(billed.decode()), (True, 0.48))
+        # The same words inside the request body are not a bill.
+        self.assertEqual(drain.billed(self.TRACE % b"Anthropic-Ratelimit-Unified-Overage-Status: allowed"), (False, None))
+        self.assertEqual(drain.billed(b"=== REQUEST INFO ===\n"), (False, None))
+
+
+class OutMessageTest(unittest.TestCase):
+    def test_says_when_the_first_account_is_back(self):
+        from dashboard import claude_out_message
+        soon = (datetime.now(timezone.utc) + timedelta(hours=1, minutes=43)).replace(second=0, microsecond=0)
+        later = soon + timedelta(hours=5)
+        accounts = [{'label': 'FourBoxes', 'available': False, 'status': 'Cooling down',
+                     'cooldown_until': soon.isoformat(), 'drain': {'out_until': soon.isoformat()}},
+                    {'label': 'data', 'available': False, 'status': 'Cooling down',
+                     'drain': {'out_until': later.isoformat()}}]
+        message = claude_out_message(accounts)
+        self.assertIn(f"until {drain.clock(soon)}, when FourBoxes is back", message)
+        self.assertIn('Requests wait for it instead of failing', message)
+        self.assertIn('wait up to 5 hours', claude_out_message([{'label': 'x', 'available': False}]))
+
+
+class HeldOutTest(unittest.TestCase):
+    def test_remembers_what_the_hub_switched_off(self):
+        with tempfile.TemporaryDirectory() as state:
+            held = drain.HeldOut(state)
+            held.set('claude-ai.json', True)
+            self.assertIn('claude-ai.json', drain.HeldOut(state))
+            held.set('claude-ai.json', False)
+            self.assertNotIn('claude-ai.json', drain.HeldOut(state))
 
 
 class ReserveFlagsTest(unittest.TestCase):

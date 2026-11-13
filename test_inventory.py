@@ -1,5 +1,5 @@
 import json
-from threading import Lock
+from threading import Event, Lock
 import unittest
 
 from pathlib import Path
@@ -41,6 +41,12 @@ class FakeProxy:
         if path == '/credentials/fields' and method == 'PATCH':
             self.patches.append(body)
             return {}
+        if path == '/credentials/status' and method == 'PATCH':
+            self.statuses = getattr(self, 'statuses', []) + [body]
+            for file in self.files:
+                if file['name'] == body['name']:
+                    file['disabled'] = body['disabled']
+            return {}
         raise AssertionError(path)
 
     def inventory(self, provider):
@@ -81,7 +87,7 @@ class History:
         pass
 
 
-def collect_once(files, profiles=None, labels=None, quotas=None):
+def collect_once(files, profiles=None, labels=None, quotas=None, bodies=None, config=None):
     app = Dashboard.__new__(Dashboard)
     app.proxy = FakeProxy(files, profiles or {})
     app.policy = Policy()
@@ -100,7 +106,13 @@ def collect_once(files, profiles=None, labels=None, quotas=None):
     app.resets = BankedResets(app.proxy, Path(tempfile.mkdtemp()))
     app.reserve_flags = drain.ReserveFlags(tempfile.mkdtemp())
     app.drain_head = set()
+    app.held_out = drain.HeldOut(tempfile.mkdtemp())
+    app.paid_reads = {}
+    app.billing_seen = {}
+    app.paid_serving = set()
     app.proxy.quotas = quotas or {}
+    app.proxy.bodies = bodies or {}
+    app.config = config or {}
     return app, run_pass(app)
 
 
@@ -236,6 +248,38 @@ class InventoryTest(unittest.TestCase):
         files = [claude_file('main.json', 'm', priority=-100), claude_file('team.json', 't')]
         _, rows = collect_once(files, labels={'main.json': {'label': 'Main'}, 'team.json': {'label': 'Team'}})
         self.assertEqual((rows['Main']['reserve'], rows['Team']['reserve']), (True, False))
+
+    def test_an_account_that_would_bill_is_held_out_until_it_is_the_last_one(self):
+        soon, later = '2099-01-01T00:00:00+00:00', '2099-01-03T00:00:00+00:00'
+        files = [claude_file('fourboxes.json', 'f'), claude_file('claude-54663085-ai@example.com.json', 'a')]
+        quotas = {'f': {'Session': {'used': 10.0, 'reset': soon}, 'Weekly': {'used': 50.0, 'reset': later}},
+                  'a': {'Session': {'used': 100.0, 'reset': soon}, 'Weekly': {'used': 14.0, 'reset': later}}}
+        bodies = {'a': {'extra_usage': {'is_enabled': True, 'monthly_limit': 50000, 'used_credits': 2000,
+                                        'decimal_places': 2}}}
+        labels = {'fourboxes.json': {'label': 'FourBoxes'}, 'claude-54663085-ai@example.com.json': {'label': 'ai'}}
+        app, rows = collect_once(files, labels=labels, quotas=quotas, bodies=bodies,
+                                 config={'claude_paid_caps': {'ai@example.com': 100}})
+        self.assertEqual(app.proxy.statuses, [{'name': 'claude-54663085-ai@example.com.json', 'disabled': True}])
+        self.assertEqual((rows['ai']['enabled'], rows['ai']['available'], rows['ai']['status']), (True, False, 'Held out'))
+        self.assertEqual(rows['ai']['paid'], {'enabled': True, 'used': 20.0, 'limit': 500.0, 'cap': 100.0,
+                                              'billing': False})
+        # FourBoxes runs out too: ai comes back as the paid last resort.
+        quotas['f']['Session']['used'] = 100.0
+        app.quota_stale = {rows['FourBoxes']['id'], rows['ai']['id']}
+        rows = run_pass(app)
+        self.assertEqual(app.proxy.statuses[-1], {'name': 'claude-54663085-ai@example.com.json', 'disabled': False})
+        self.assertTrue(rows['ai']['drain']['note'].startswith('Paid last resort · $20.00 of $100'))
+        self.assertEqual(rows['FourBoxes']['drain']['out_until'], soon)
+
+    def test_a_billed_reply_wakes_the_next_pass(self):
+        app, _ = collect_once([])
+        trace = (b"=== API RESPONSE 1 ===\nStatus: 200\nHeaders:\nAnthropic-Ratelimit-Unified-Overage-In-Use: true\n"
+                 b"Anthropic-Ratelimit-Unified-Overage-Utilization: 0.5\nBody:\n")
+        app.speeds_ready = False
+        app.inventory_changed = Event()
+        app.on_trace({'provider': 'claude', 'account': 'ai.json', 'status': 200, 'trace_id': 't'}, trace, 0)
+        self.assertTrue(app.inventory_changed.is_set())
+        self.assertEqual(app.billing_seen['ai.json'][1], 0.5)
 
     def test_claude_drain_order_becomes_priorities(self):
         soon, later = '2099-01-01T00:00:00+00:00', '2099-01-03T00:00:00+00:00'

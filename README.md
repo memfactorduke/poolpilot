@@ -172,6 +172,14 @@ An account whose five-hour session is 90% used steps back until that session res
 
 The reserve setting is saved in `reserve-accounts.json` in the dashboard state directory, because Claude priorities change on every pass. On first start, an account with a negative priority becomes a reserve account. Codex accounts keep priority 0, or −100 in reserve, and share requests round-robin. The web inspector shows each Claude account's place in line under **Drain order**.
 
+### When Claude runs dry
+
+An account past its 5-hour or weekly limit doesn't always stop. If extra usage is on for its plan, Anthropic keeps answering and bills each request. The proxy can't see that, and it keeps a running conversation on the account it started on. In November 2026 that quietly spent ai's whole $500 extra-usage limit and data's $100 while other accounts still had room.
+
+The hub now treats extra usage as the very last resort. Each usage read includes the account's extra-usage spend for the month. An account that would be billed is switched off in the proxy (`held-out-accounts.json` in the state directory) while any other Claude account can still answer, including a reserve account. It's also switched off once its spend reaches its cap. `claude_paid_caps` in `dashboard.json` maps an account's label or email to dollars a month, for example `{"ai": 100, "data": 100}`. An account without a cap is never billed. A trace whose reply was billed starts a pass at once, so an account isn't billed until its next usage read. The web inspector shows the reason under **Drain order**.
+
+When no account can answer, the proxy holds requests until the first account is back, up to 5 hours, instead of failing them. That's `routing.retry` in the proxy config (`request-retry: 1`, `max-retry-interval: 18000`). The `provider_down` alert says which account is back first, and when. The hub never spends a banked reset by itself.
+
 ## Verification
 
 ```sh
