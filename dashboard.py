@@ -839,7 +839,10 @@ class Dashboard:
                                  'requires_sign_in': requires_sign_in,
                                  'access_token_expires_at': file.get('access_token_expires_at'),
                                  'last_refresh': file.get('last_refresh'),
-                                 'sign_in_required_at': (file.get('renewal_event') or {}).get('occurred_at')})
+                                 'sign_in_required_at': (file.get('renewal_event') or {}).get('occurred_at'),
+                                 # Why the provider refused the last token refresh, kept with the sign-out event.
+                                 'refresh_error': file.get('refresh_error') if requires_sign_in else None,
+                                 'last_good_request_at': file.get('last_inference_verified_at')})
                 self.auth_history.observe(rows)
                 with self.lock:
                     # A pass that read the proxy before a change was made must not undo it on screen.
@@ -1682,7 +1685,8 @@ class Dashboard:
             for event in self.auth_history.alerts(since):
                 cursor = max(cursor, event["observed_at"])
                 who = f"{event['label']} ({(event['provider'] or '').title()})"
-                message = {"sign_in_required": f"{who} needs to sign in again.",
+                said = (event.get("detail") or {}).get("message")
+                message = {"sign_in_required": f"{who} needs to sign in again." + (f" The provider said: \"{said}\"" if said else ""),
                            "sign_in_restored": f"{who} is signed in again.",
                            "failed": f"A sign-in attempt for {who} failed."}[event["event"]]
                 items.append({"id": f"auth:{event['id']}", "at": event["occurred_at"], "recorded_at": event["observed_at"],

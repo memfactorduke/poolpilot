@@ -144,6 +144,55 @@ class AuthHistoryTest(unittest.TestCase):
         self.assertEqual(self.history.events(new_account['id'])[0]['action'], 'add')
         self.assertEqual(self.history.summary()[0][new_account['id']]['reauth_count_30d'], 0)
 
+    def test_sign_out_records_provider_cause_and_timing(self):
+        identifier = self.account['id']
+        self.history.observe([self.account], now=1000)
+        self.history.record('first', 'started', identifier, 'codex', 'Work', 'reauth', 'web')
+        self.history.record('first', 'completed', identifier, 'codex', 'Work', 'reauth', 'web')
+        signed_in = self.history.events(identifier)[0]['occurred_at']
+        body = ('token refresh failed with status 401: { "error": { "message": "Your session has ended. '
+                'Please log in again.", "type": "invalid_request_error", "param": null, '
+                '"code": "refresh_token_invalidated" } }')
+        # The proxy can raise the flag a pass before it reports why.
+        self.account.update(requires_sign_in=True, sign_in_required_at=signed_in + 600, last_good_request_at=signed_in + 598)
+        self.history.observe([self.account], now=signed_in + 610)
+        required = next(event for event in self.history.events(identifier) if event['event'] == 'sign_in_required')
+        self.assertIsNone(required['detail'])
+        self.account['refresh_error'] = {'code': 'refresh_token_invalidated', 'http_status': 401, 'message': body}
+        self.history.observe([self.account], now=signed_in + 620)
+        self.history.observe([self.account], now=signed_in + 630)
+        required = [event for event in self.history.events(identifier) if event['event'] == 'sign_in_required']
+        self.assertEqual(len(required), 1)
+        self.assertEqual(required[0]['detail'], {
+            'code': 'refresh_token_invalidated', 'http_status': 401,
+            'message': 'Your session has ended. Please log in again.',
+            'last_good_request_at': signed_in + 598, 'last_refresh_at': 900,
+            'signed_in_at': signed_in, 'previous_sign_out_at': None})
+
+        self.account.update(requires_sign_in=False, refresh_error=None, last_refresh=signed_in + 700)
+        self.history.observe([self.account], now=signed_in + 700)
+        self.account.update(requires_sign_in=True, sign_in_required_at=signed_in + 900,
+                            refresh_error={'code': 'unauthorized', 'http_status': 401, 'message': 'not json'})
+        self.history.observe([self.account], now=signed_in + 910)
+        latest = next(event for event in self.history.events(identifier) if event['event'] == 'sign_in_required')
+        self.assertEqual(latest['detail']['previous_sign_out_at'], signed_in + 600)
+        self.assertEqual(latest['detail']['message'], 'not json')
+        self.assertEqual(latest['detail']['last_refresh_at'], signed_in + 700)
+        alerts = self.history.alerts(0)
+        self.assertEqual(alerts[0]['detail']['code'], 'unauthorized')
+
+    def test_detail_column_is_added_to_an_existing_database(self):
+        import sqlite3
+        db = sqlite3.connect(self.history.path)
+        db.execute('ALTER TABLE events DROP COLUMN detail')
+        db.commit()
+        db.close()
+        reopened = AuthHistory(self.root)
+        self.account.update(requires_sign_in=True, sign_in_required_at=1500,
+                            refresh_error={'code': 'unauthorized', 'message': 'x'})
+        reopened.observe([self.account], now=1600)
+        self.assertEqual(reopened.events()[0]['detail']['code'], 'unauthorized')
+
     def test_failed_observation_rolls_back(self):
         with self.assertRaises(KeyError):
             self.history.observe([self.account, {'provider': 'codex'}], now=1000)
