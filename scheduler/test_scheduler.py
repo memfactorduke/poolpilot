@@ -56,8 +56,9 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(response["error"]["http_status"], 409)
         return {"reject": True}
 
-    def select(self, tier, candidates):
+    def select(self, tier, candidates, model=None):
         return self.call("scheduler.pick", {
+            **({"Model": model} if model else {}),
             "Options": {"Metadata": {"service_tier": tier}},
             "Candidates": [
                 {"ID": name, "Provider": provider, "Priority": priority, "Status": "active"}
@@ -65,8 +66,10 @@ class RoutingTest(unittest.TestCase):
             ],
         })
 
-    def intercept(self, body_tier, selected, initial_tier="auto", to_format="codex"):
+    def intercept(self, body_tier, selected, initial_tier="auto", to_format="codex", model=None):
         body = {} if body_tier is None else {"service_tier": body_tier}
+        if model:
+            body["model"] = model
         return self.call("request.intercept_after", {
             "ToFormat": to_format,
             "Metadata": {"service_tier": initial_tier, "selected_auth_id": selected},
@@ -153,6 +156,26 @@ class RoutingTest(unittest.TestCase):
                                                  "input": [{"role": "user", "content": "a/b"}]}).encode()).decode()})
         self.assertEqual(self.body(result), {"model": "gpt-6.1-sol", "service_tier": "priority", "stream": True,
                                              "input": [{"role": "user", "content": "a/b"}]})
+
+    def test_ultrafast_goes_only_to_credentials_entitled_for_the_model(self):
+        # A Pro seat whose catalog offers Ultrafast for gpt-6.2-sol only, ranked below the Pro Max seat.
+        self.policy.write_text(json.dumps({"ultrafast_auth_ids": ["promax", "pro"],
+                                           "ultrafast_models": {"pro": ["gpt-6.2-sol"]}}))
+        both = [("business", "codex", 0), ("pro", "codex", -100)]
+        self.assertEqual(self.select("ultrafast", both, "gpt-6.2-sol")["auth_id"], "pro")
+        self.assertEqual(self.select("ultrafast", both, "GPT-6.2-sol(high)")["auth_id"], "pro")
+        # Not entitled for this model: falls back to Fast on the native pick instead of a silent Standard.
+        self.assertEqual(self.select("ultrafast", both, "gpt-6.1-sol"), {"handled": False})
+        self.assertEqual(self.select("ultrafast", both + [("promax", "codex", 0)], "gpt-6.1-sol")["auth_id"], "promax")
+        self.assertEqual(self.select("ultrafast", both), {"auth_id": "pro", "handled": True})
+        self.assertEqual(self.intercept("ultrafast", "pro", model="gpt-6.2-sol"), {})
+        self.assertEqual(self.body(self.intercept("ultrafast", "pro", model="gpt-6.1-sol")),
+                         {"model": "gpt-6.1-sol", "service_tier": "priority"})
+        self.assertEqual(self.intercept("ultrafast", "promax", model="gpt-6.1-sol"), {})
+        self.policy.write_text(json.dumps({"ultrafast_auth_ids": ["pro"], "ultrafast_fallback": False,
+                                           "ultrafast_models": {"pro": ["gpt-6.2-sol"]}}))
+        self.assertTrue(self.select("ultrafast", both, "gpt-6.1-sol")["reject"])
+        self.assertEqual(self.intercept("ultrafast", "pro", model="gpt-6.1-sol")["StatusCode"], 409)
 
     def test_missing_policy_fails_closed_for_ultrafast(self):
         self.policy.unlink()

@@ -92,6 +92,7 @@ class ModelPolicyTest(unittest.TestCase):
         app.proxy = self.proxy
         app.policy = self.policy
         app.ultrafast_auth_ids = None
+        app.ultrafast_model_map = None
         app.speed_lock = Lock()
         app.snapshot = {'updated_at': updated_at, 'accounts': accounts}
         return app
@@ -135,7 +136,7 @@ class ModelPolicyTest(unittest.TestCase):
         self.assertNotIn('ultrafast', [tier['id'] for tier in models[0].get('service_tiers', [])])
 
     def test_catalog_capability_order_and_speed_metadata(self):
-        order = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
+        order = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
         upstream = [{'slug': slug, 'priority': 99 - i,
                      'service_tiers': [{'id': 'priority'}], 'context_window': 12345}
                     for i, slug in enumerate(reversed(order))]
@@ -219,6 +220,18 @@ class ModelPolicyTest(unittest.TestCase):
         unconfigured = self.app({}, [])
         unconfigured.publish_tier_policy(['x'])
         self.assertIsNone(unconfigured.ultrafast_auth_ids)
+
+    def test_tier_policy_names_the_models_each_credential_serves_at_ultrafast(self):
+        path = Path(self.temporary.name) / 'tier-policy.json'
+        app = self.app({'tier_policy_path': str(path)}, [])
+        models = {'promax': ['gpt-6.1-sol', 'gpt-6.2-sol'], 'pro': ['gpt-6.2-sol']}
+        app.publish_tier_policy(['promax', 'pro'], models)
+        self.assertEqual(json.loads(path.read_text())['ultrafast_models'], models)
+        # A model-map change alone republishes, so a seat that gains or loses a model is routed right.
+        app.publish_tier_policy(['promax', 'pro'], {'promax': ['gpt-6.1-sol'], 'pro': ['gpt-6.2-sol']})
+        self.assertEqual(json.loads(path.read_text())['ultrafast_models']['promax'], ['gpt-6.1-sol'])
+        app.publish_tier_policy([])
+        self.assertNotIn('ultrafast_models', json.loads(path.read_text()))
 
     def test_first_publish_clears_policy_left_by_an_earlier_run(self):
         path = Path(self.temporary.name) / 'tier-policy.json'
