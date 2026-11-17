@@ -98,6 +98,7 @@ def collect_once(files, profiles=None, labels=None, quotas=None, bodies=None, co
     app.auth_history = History()
     app.inventory_changed = OnePass()
     app.ultrafast_auth_ids = None
+    app.ultrafast_model_map = None
     app.speed_lock = Lock()
     app.quota_stale = set()
     app.passes_started = 0

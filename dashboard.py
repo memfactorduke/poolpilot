@@ -210,7 +210,8 @@ PLAN_WEIGHTS = {'plus': 1, 'team': 1, 'business': 1, 'prolite': 10, 'self_serve_
 # Team seats (support.claude.com "What is the Team plan?"): Standard 1.25x and Premium 6.25x Pro
 # per session. Anthropic gives no weekly multiple for Team, so the session one stands in.
 CLAUDE_WEIGHTS = {'pro': 1, 'max': 5, 'ultra': 10, 'team': 1.25, 'team_premium': 6.25}
-CAPABILITY_ORDER = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
+# Newest generation first, then Astra before Sol within a generation.
+CAPABILITY_ORDER = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
 
 
 def ultrafast_entitlement(seat, plan, native_tiers, account_models, configured_models):
@@ -589,6 +590,7 @@ class Dashboard:
                 self.catalogs = {}
         # None forces the first inventory pass to reconcile a policy file left by an earlier run.
         self.ultrafast_auth_ids = None
+        self.ultrafast_model_map = None
         self.auth_history = AuthHistory(self.state)
         self.alerts = Alerts(self.state)
         self.resets = BankedResets(self.proxy, self.state)
@@ -726,24 +728,27 @@ class Dashboard:
         path = self.config.get("tier_policy_path") or self.config.get("tier_policy_file")
         return Path(path) if path else None
 
-    def publish_tier_policy(self, auth_ids):
-        """Write the scheduler's Ultrafast credential list when the hub config names the policy file."""
+    def publish_tier_policy(self, auth_ids, models=None):
+        """Write the scheduler's Ultrafast credentials, and the models each may serve at Ultrafast,
+        when the hub config names the policy file."""
         with self.speed_lock:
-            self._publish_tier_policy(auth_ids)
+            self._publish_tier_policy(auth_ids, models or {})
 
-    def _publish_tier_policy(self, auth_ids):
+    def _publish_tier_policy(self, auth_ids, models):
         path = self.policy_path()
-        if not path or auth_ids == self.ultrafast_auth_ids:
+        if not path or (auth_ids, models) == (self.ultrafast_auth_ids, self.ultrafast_model_map):
             return
         try:
             current = json.loads(path.read_text()) if path.exists() else {}
         except ValueError:
             current = {}
         policy = {key: value for key, value in (current if isinstance(current, dict) else {}).items()
-                  if key not in ("ultrafast_auth_id", "ultrafast_auth_ids")}
+                  if key not in ("ultrafast_auth_id", "ultrafast_auth_ids", "ultrafast_models")}
         if auth_ids:
             # The single-ID key keeps an older scheduler build routing to the preferred credential.
             policy.update({"ultrafast_auth_ids": auth_ids, "ultrafast_auth_id": auth_ids[0]})
+        if models:
+            policy["ultrafast_models"] = models
         temporary = path.with_name(path.name + ".tmp")
         with open(temporary, "w", opener=lambda name, flags: os.open(name, flags, 0o600)) as output:
             json.dump(policy, output, indent=2)
@@ -751,6 +756,7 @@ class Dashboard:
             os.fsync(output.fileno())
         temporary.replace(path)
         self.ultrafast_auth_ids = auth_ids
+        self.ultrafast_model_map = models
 
     def collect(self):
         quota_cache = {}
@@ -775,6 +781,7 @@ class Dashboard:
                 quota_jobs = []
                 reset_jobs = []
                 ultrafast_ids = []
+                ultrafast_map = {}
                 now = time.monotonic()
                 with self.lock:
                     stale, self.quota_stale = self.quota_stale, set()
@@ -822,6 +829,7 @@ class Dashboard:
                             self.config.get("ultrafast_models", []))
                         if ultra_models and enabled:
                             ultrafast_ids.append((-priority, file.get("id") or file["name"]))
+                            ultrafast_map[file.get("id") or file["name"]] = ultra_models
                     rows.append({"id": identifier, "label": seat.get("label", f"{provider.title()} {index}"),
                                  'plan': plan, 'weight': weight, 'capacity_known': weight is not None,
                                  "provider": provider, "enabled": enabled, "available": available,
@@ -850,7 +858,7 @@ class Dashboard:
                     self.pending_fields = {key: value for key, value in self.pending_fields.items() if current < value[0]}
                     self.snapshot = {"accounts": rows, "models": models, "proxy_ok": True, "updated_at": int(time.time())}
                 try:
-                    self.publish_tier_policy([auth for _, auth in sorted(ultrafast_ids)])
+                    self.publish_tier_policy([auth for _, auth in sorted(ultrafast_ids)], ultrafast_map)
                 except OSError as error:
                     print(f"Tier policy update failed: {type(error).__name__}", file=sys.stderr, flush=True)
                 if quota_jobs:

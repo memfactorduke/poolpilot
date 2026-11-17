@@ -68,9 +68,19 @@ Choose **Add account** in the account pool, select Codex or Claude, and enter a 
 
 The **Models** page shows the full discovered inventory, including disabled entries. Each switch changes the proxy's persisted OAuth exclusions. Connected devices share this catalog through the inference API and the Codex desktop catalog endpoint. Running Codex app-servers refetch the catalog about every five minutes; restart the client to apply a change immediately. Existing conversations retain their selected model until a new request applies the hub's current routing configuration.
 
+The proxy lists and routes only the models in its own catalogs, which come from router-for-me/models and can trail an OpenAI release by days. GPT 6.2 Astra and Sol were missing from them on 2026-11-17 although every account's live catalog offered them. `proxy/catalog_overlay.py` builds both catalog files from the upstream ones plus one account's live `backend-api/codex/models` response, and the hub's proxy configuration points at them:
+
+```yaml
+models:
+    catalog: /absolute/path/to/catalog/models.json
+    codex-catalog: /absolute/path/to/catalog/codex_client_models.json
+```
+
+The proxy rereads those files every three hours and on a configuration reload. While they are set, upstream catalog updates don't arrive, so rebuild them after an OpenAI release, or remove the two settings once upstream lists the new models.
+
 Codex clients that use `model_catalog_url` have no bundled fallback catalog. An error or an empty response leaves the model picker empty until the next successful refresh. The hub therefore keeps the last catalog it built from a loaded inventory in `codex-catalog.json` inside the dashboard state directory. It serves that copy while the dashboard starts or the proxy is briefly unavailable.
 
-New installations enable the chat models in capability order: Astra, Sol, Terra, Luna. They disable GPT 6 Sol, the three GPT 5.6 chat models, and Claude Fable 5/5.1. Image generation and the internal review model retain their existing availability. Newly discovered entries follow the current exclusion rules, including the GPT 5.6 and Claude Fable family rules. Later restarts preserve operator changes. Concurrent configuration edits use the proxy's ETag and reject stale changes.
+New installations enable the chat models in capability order: GPT 6.2 Astra and Sol, then GPT 6 Astra, GPT 6.1 Sol, Terra and Luna. They disable GPT 6 Sol, the three GPT 5.6 chat models, and Claude Fable 5/5.1. Image generation and the internal review model retain their existing availability. Newly discovered entries follow the current exclusion rules, including the GPT 5.6 and Claude Fable family rules. Later restarts preserve operator changes. Concurrent configuration edits use the proxy's ETag and reject stale changes.
 
 Codex desktop requires an existing ChatGPT login to show its native Fast and Ultrafast controls. The managed provider preserves that login with `requires_openai_auth = true` and sends the separate PoolPilot inference key using `experimental_bearer_token`. Both catalog and inference requests use the PoolPilot key. The local ChatGPT token is never sent to the hub. Provider OAuth credentials remain on the hub. The client key is stored in the private Codex configuration as well as the private PoolPilot key file; keep both out of Git. Command authentication hides the desktop speed controls and must not be combined with this configuration.
 
