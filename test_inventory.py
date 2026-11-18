@@ -1,5 +1,5 @@
 import json
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 import unittest
 
 from pathlib import Path
@@ -108,6 +108,7 @@ def collect_once(files, profiles=None, labels=None, quotas=None, bodies=None, co
     app.reserve_flags = drain.ReserveFlags(tempfile.mkdtemp())
     app.drain_head = set()
     app.held_out = drain.HeldOut(tempfile.mkdtemp())
+    app.status_lock = Lock()
     app.paid_reads = {}
     app.billing_seen = {}
     app.paid_serving = set()
@@ -348,6 +349,35 @@ class InventoryTest(unittest.TestCase):
         rows = run_pass(app)
         self.assertEqual(app.proxy.statuses[-1], {'name': 'claude-54663085-ai@example.com.json', 'disabled': True})
         self.assertEqual((rows['ai']['paused'], rows['ai']['available']), (True, False))
+
+    def test_a_pause_that_lands_mid_drain_is_not_undone(self):
+        soon, later = '2099-01-01T00:00:00+00:00', '2099-01-03T00:00:00+00:00'
+        name = 'claude-54663085-ai@example.com.json'
+        files = [claude_file('fourboxes.json', 'f'), claude_file(name, 'a')]
+        quotas = {'f': {'Session': {'used': 10.0, 'reset': soon}, 'Weekly': {'used': 50.0, 'reset': later}},
+                  'a': {'Session': {'used': 100.0, 'reset': soon}, 'Weekly': {'used': 14.0, 'reset': later}}}
+        bodies = {'a': {'extra_usage': {'is_enabled': True, 'monthly_limit': 50000, 'used_credits': 2000,
+                                        'decimal_places': 2}}}
+        app, rows = collect_once(files, labels={'fourboxes.json': {'label': 'FourBoxes'}, name: {'label': 'ai'}},
+                                 quotas=quotas, bodies=bodies, config={'claude_paid_caps': {'ai@example.com': 100}})
+        self.assertIn(name, app.held_out)
+        # FourBoxes runs out, so this pass brings ai back. The operator pauses ai just as the drain switches it on.
+        quotas['f']['Session']['used'] = 100.0
+        app.quota_stale = {rows['FourBoxes']['id'], rows['ai']['id']}
+        manage = app.proxy.manage
+        pausing = []
+
+        def racing(path, method='GET', body=None, timeout=None):
+            if path == '/credentials/status' and body == {'name': name, 'disabled': False} and not pausing:
+                pausing.append(Thread(target=app.pause, args=(rows['ai']['id'], True)))
+                pausing[0].start()
+                pausing[0].join(0.3)
+            return manage(path, method, body, timeout)
+        app.proxy.manage = racing
+        run_pass(app)
+        pausing[0].join(5)
+        self.assertEqual(app.proxy.statuses[-1], {'name': name, 'disabled': True})
+        self.assertNotIn(name, app.held_out)
 
     def test_paused_account_keeps_its_quota_and_its_ultrafast_listing(self):
         path = Path(tempfile.mkdtemp()) / 'policy.json'

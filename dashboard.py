@@ -597,6 +597,7 @@ class Dashboard:
         self.reserve_flags = drain.ReserveFlags(self.state)
         self.drain_head = set()  # Claude accounts at the front of the drain queue
         self.held_out = drain.HeldOut(self.state)  # credentials switched off so they can't bill extra usage
+        self.status_lock = Lock()  # one switch of a credential's disabled flag at a time: Pause or the drain
         self.paid_reads = {}  # Claude account id -> (time read, its extra-usage figures; see drain.paid_usage)
         self.billing_seen = {}  # credential name -> (time a reply was billed as extra usage, share of the limit used)
         self.paid_serving = set()  # credentials allowed to bill right now, as the very last resort
@@ -942,14 +943,18 @@ class Dashboard:
                 continue
             name, step = names[row["id"]], order.get(row["id"])
             hold = bool(step and step["pause"])
-            if hold == (name in self.held_out):
-                continue
-            try:
-                self.proxy.manage("/credentials/status", "PATCH", {"name": name, "disabled": hold})
-            except (OSError, ValueError) as error:
-                print(f"Hold-out update failed for {row['label']}: {type(error).__name__}", file=sys.stderr, flush=True)
-                continue
-            self.held_out.set(name, hold)
+            with self.status_lock:
+                # This plan was read before any Pause still on its way to the next pass; that Pause wins.
+                with self.lock:
+                    paused = "paused" in self.pending_fields.get(row["id"], (0, {}))[1]
+                if paused or hold == (name in self.held_out):
+                    continue
+                try:
+                    self.proxy.manage("/credentials/status", "PATCH", {"name": name, "disabled": hold})
+                except (OSError, ValueError) as error:
+                    print(f"Hold-out update failed for {row['label']}: {type(error).__name__}", file=sys.stderr, flush=True)
+                    continue
+                self.held_out.set(name, hold)
             print(f"{'Held out' if hold else 'Back in rotation'}: {row['label']}"
                   f"{' · ' + step['note'] if step else ''}", file=sys.stderr, flush=True)
         for row in accounts:
@@ -1250,18 +1255,19 @@ class Dashboard:
             raise ValueError("paused must be boolean")
         for file in self.proxy.manage("/credentials")["files"]:
             if file.get("name") and account_id(file) == identifier:
-                self.proxy.manage("/credentials/status", "PATCH", {"name": file["name"], "disabled": paused})
-                # The operator owns the switch from here: the drain no longer holds the account out, so it never
-                # switches a paused account back on, and a resumed one joins the drain plan afresh.
-                self.held_out.set(file["name"], False)
                 fields = {"paused": paused, "enabled": not paused,
                           "available": not paused and not file.get("requires_sign_in") and not file.get("unavailable")}
-                with self.lock:
-                    target = self.passes_started + 1
-                    self.pending_fields[identifier] = (target, fields)
-                    for row in self.snapshot["accounts"]:
-                        if row["id"] == identifier:
-                            row.update(fields)
+                with self.status_lock:
+                    self.proxy.manage("/credentials/status", "PATCH", {"name": file["name"], "disabled": paused})
+                    # The operator owns the switch from here: the drain no longer holds the account out, so it never
+                    # switches a paused account back on, and a resumed one joins the drain plan afresh.
+                    self.held_out.set(file["name"], False)
+                    with self.lock:
+                        target = self.passes_started + 1
+                        self.pending_fields[identifier] = (target, fields)
+                        for row in self.snapshot["accounts"]:
+                            if row["id"] == identifier:
+                                row.update(fields)
                 self.inventory_changed.set()
                 return {"id": identifier, "paused": paused, "settle": target}
         raise KeyError(identifier)
