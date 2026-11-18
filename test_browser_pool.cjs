@@ -142,6 +142,9 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   run('findAccount("work").enabled = false');
   const outage = run('issues().find(item => item.title === "Codex is down.")');
   assert.match(outage.text, /All 2 of its accounts are paused/);
+  run('findAccount("work").requires_sign_in = true');
+  assert.equal(run('issues().find(item => item.title === "Codex is down.").action.label'), 'Inspect', 'A paused pool offers Inspect, not sign-in');
+  run('findAccount("work").requires_sign_in = false');
   run('findAccount("work").enabled = true; findAccount("other").enabled = true; openInspector("work")');
 
   context.renderPage = () => { context.renderedWindow = run('routingWindow'); context.renderedTraffic = run('currentTraffic()'); };

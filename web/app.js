@@ -440,7 +440,7 @@ function issues() {
       ? `Its only account, ${first.label}, ${failureCause(first)}. ${name} requests fail until it's fixed.`
       : !failing.length ? `All ${summary.all.length} of its accounts are paused. ${name} requests fail until you resume one.`
         : `None of its ${summary.all.length} accounts can take requests: ${summary.all.map((account) => `${account.label} ${failureCause(account)}`).join("; ")}.`;
-    list.push({tone: "bad", critical: ESSENTIAL_PROVIDERS.includes(provider), icon: "alert", title: `${name} is down.`, text, action: first.requires_sign_in ? signInAction(first) : inspectAction(first)});
+    list.push({tone: "bad", critical: ESSENTIAL_PROVIDERS.includes(provider), icon: "alert", title: `${name} is down.`, text, action: first.requires_sign_in && !isPaused(first) ? signInAction(first) : inspectAction(first)});
   }
   const needing = accounts().filter((account) => account.requires_sign_in && !isPaused(account) && !down.has(account.provider))
     .sort((a, b) => (signInSince(a) ?? 0) - (signInSince(b) ?? 0));
@@ -2330,6 +2330,10 @@ async function performRefresh(statusOnly, generation) {
     for (const [id, reserve] of pendingReserve) {
       const account = data.accounts?.find((item) => item.id === id);
       if (account) account.reserve = reserve;
+    }
+    for (const [id, paused] of pendingPause) {
+      const account = data.accounts?.find((item) => item.id === id);
+      if (account) account.enabled = !paused;
     }
     for (const [key, enabled] of pendingModels) {
       const [provider, id] = [key.slice(0, key.indexOf("/")), key.slice(key.indexOf("/") + 1)];

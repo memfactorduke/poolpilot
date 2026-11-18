@@ -1255,7 +1255,7 @@ class Dashboard:
                 # switches a paused account back on, and a resumed one joins the drain plan afresh.
                 self.held_out.set(file["name"], False)
                 fields = {"paused": paused, "enabled": not paused,
-                          "available": not paused and not file.get("requires_sign_in")}
+                          "available": not paused and not file.get("requires_sign_in") and not file.get("unavailable")}
                 with self.lock:
                     target = self.passes_started + 1
                     self.pending_fields[identifier] = (target, fields)
