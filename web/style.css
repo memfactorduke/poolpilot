@@ -98,7 +98,7 @@ button.pill:hover{border-color:var(--line-3)}
 .sdot.signin,.sdot.bad{background:var(--red);box-shadow:0 0 0 3px var(--red-soft)}
 .sdot.down{background:var(--red)}
 .sdot.reserve{background:transparent;border:1.5px solid var(--text-3)}
-.sdot.off{background:var(--line-3)}
+.sdot.off,.sdot.paused{background:var(--line-3)}
 .sdot.pulse{animation:pulse 2.4s var(--ease) infinite}
 .sdot.flat{box-shadow:none;width:6px;height:6px}
 @keyframes pulse{0%,100%{box-shadow:0 0 0 3px var(--green-soft)}50%{box-shadow:0 0 0 5px rgba(23,163,74,.04)}}
@@ -250,7 +250,7 @@ a.btn{cursor:pointer}
 .acct.reserve{background:color-mix(in srgb,var(--surface) 55%,transparent);border-style:dashed;box-shadow:none}
 .acct.signin,.acct.down{border-color:var(--red-line)}
 .acct.signin[aria-pressed=true],.acct.down[aria-pressed=true]{border-color:var(--red);box-shadow:0 0 0 3px var(--red-soft)}
-.acct.off{opacity:.6;border-style:dashed}
+.acct.paused{opacity:.6;border-style:dashed}
 .acct-top{display:flex;align-items:center;gap:7px;min-width:0}
 .acct-name{font-weight:600;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .acct-plan{margin-left:auto;font:11px var(--mono);color:var(--text-3);white-space:nowrap}
@@ -265,7 +265,7 @@ a.btn{cursor:pointer}
 .chip.reserve{background:var(--sunk);color:var(--text-2);box-shadow:inset 0 0 0 1px var(--line-2)}
 .chip.signin,.chip.down{background:var(--red-soft);color:var(--red-text);box-shadow:inset 0 0 0 1px var(--red-line)}
 .chip.ready{background:var(--green-soft);color:var(--green-text)}
-.chip.off{background:var(--sunk);color:var(--text-3)}
+.chip.paused{background:var(--sunk);color:var(--text-3)}
 .chip.acc{background:var(--accent-soft);color:var(--accent)}
 .mms{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:6px}
 .mms.one{grid-template-columns:1fr}
@@ -277,7 +277,7 @@ a.btn{cursor:pointer}
 .mm .v{font:500 10.5px var(--mono);color:var(--text);min-width:26px;text-align:right}
 .mm .v.low{color:var(--amber-text)}
 .mm.na .v{color:var(--text-4)}
-.acct.reserve .mm .b i,.acct.off .mm .b i{background:var(--text-4)}
+.acct.reserve .mm .b i,.acct.paused .mm .b i{background:var(--text-4)}
 .acct-alert{margin-top:6px;display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--red-text);height:15px;min-width:0}
 .acct-alert > span:first-of-type{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .acct-alert .muted{margin-left:auto;font:10.5px var(--mono);white-space:nowrap}

@@ -597,6 +597,7 @@ class Dashboard:
         self.reserve_flags = drain.ReserveFlags(self.state)
         self.drain_head = set()  # Claude accounts at the front of the drain queue
         self.held_out = drain.HeldOut(self.state)  # credentials switched off so they can't bill extra usage
+        self.status_lock = Lock()  # one switch of a credential's disabled flag at a time: Pause or the drain
         self.paid_reads = {}  # Claude account id -> (time read, its extra-usage figures; see drain.paid_usage)
         self.billing_seen = {}  # credential name -> (time a reply was billed as extra usage, share of the limit used)
         self.paid_serving = set()  # credentials allowed to bill right now, as the very last resort
@@ -802,8 +803,8 @@ class Dashboard:
                     record_models = self.proxy.manage("/credentials/models?" + urlencode({"name": file["name"]})).get("models", [])
                     identifier = account_id(file)
                     old = quota_cache.get(identifier, (float("-inf"), {}))
-                    # Cooling accounts keep refreshing usage so their reset time stays accurate.
-                    signed_in = provider in ("codex", "claude") and file.get("auth_index") and enabled and not requires_sign_in
+                    # Cooling and paused accounts keep refreshing usage so their reset time stays accurate.
+                    signed_in = provider in ("codex", "claude") and file.get("auth_index") and not requires_sign_in
                     upstream_id = (file.get("id_token") or {}).get("chatgpt_account_id") or seat.get("account_id")
                     interval = DRAIN_HEAD_QUOTA_SECONDS if identifier in self.drain_head else QUOTA_SECONDS
                     failed, retry_at = quota_retry.get(identifier, (0, float("-inf")))
@@ -827,12 +828,14 @@ class Dashboard:
                         ultra_models, ultra_source = ultrafast_entitlement(
                             seat, plan, native_cache.get(identifier, (0, {}))[1], model_ids,
                             self.config.get("ultrafast_models", []))
-                        if ultra_models and enabled:
+                        # A paused Ultrafast account stays listed: the scheduler skips it, and the listing
+                        # keeps Ultrafast requests falling back to Fast instead of being rejected.
+                        if ultra_models:
                             ultrafast_ids.append((-priority, file.get("id") or file["name"]))
                             ultrafast_map[file.get("id") or file["name"]] = ultra_models
                     rows.append({"id": identifier, "label": seat.get("label", f"{provider.title()} {index}"),
                                  'plan': plan, 'weight': weight, 'capacity_known': weight is not None,
-                                 "provider": provider, "enabled": enabled, "available": available,
+                                 "provider": provider, "enabled": enabled, "paused": not enabled, "available": available,
                                  "reserve": self.reserve_flags.get(file["name"], priority), "priority": priority,
                                  "status": ("Sign-in required" if requires_sign_in else "Held out" if held_out
                                             else "Cooling down" if cooling else file.get("status", "unknown")),
@@ -940,14 +943,18 @@ class Dashboard:
                 continue
             name, step = names[row["id"]], order.get(row["id"])
             hold = bool(step and step["pause"])
-            if hold == (name in self.held_out):
-                continue
-            try:
-                self.proxy.manage("/credentials/status", "PATCH", {"name": name, "disabled": hold})
-            except (OSError, ValueError) as error:
-                print(f"Hold-out update failed for {row['label']}: {type(error).__name__}", file=sys.stderr, flush=True)
-                continue
-            self.held_out.set(name, hold)
+            with self.status_lock:
+                # This plan was read before any Pause still on its way to the next pass; that Pause wins.
+                with self.lock:
+                    paused = "paused" in self.pending_fields.get(row["id"], (0, {}))[1]
+                if paused or hold == (name in self.held_out):
+                    continue
+                try:
+                    self.proxy.manage("/credentials/status", "PATCH", {"name": name, "disabled": hold})
+                except (OSError, ValueError) as error:
+                    print(f"Hold-out update failed for {row['label']}: {type(error).__name__}", file=sys.stderr, flush=True)
+                    continue
+                self.held_out.set(name, hold)
             print(f"{'Held out' if hold else 'Back in rotation'}: {row['label']}"
                   f"{' · ' + step['note'] if step else ''}", file=sys.stderr, flush=True)
         for row in accounts:
@@ -1234,12 +1241,35 @@ class Dashboard:
                 # Show the move in /api/status now rather than after the next inventory pass.
                 with self.lock:
                     target = self.passes_started + 1
-                    self.pending_fields[identifier] = (target, fields)
+                    self.pending_fields[identifier] = (target, {**self.pending_fields.get(identifier, (0, {}))[1], **fields})
                     for row in self.snapshot["accounts"]:
                         if row["id"] == identifier:
                             row.update(fields)
                 self.inventory_changed.set()
                 return {"id": identifier, **fields, "settle": target}
+        raise KeyError(identifier)
+
+    def pause(self, identifier, paused):
+        """Take an account out of routing entirely, or put it back. The proxy never selects a disabled credential."""
+        if not isinstance(paused, bool):
+            raise ValueError("paused must be boolean")
+        for file in self.proxy.manage("/credentials")["files"]:
+            if file.get("name") and account_id(file) == identifier:
+                fields = {"paused": paused, "enabled": not paused,
+                          "available": not paused and not file.get("requires_sign_in") and not file.get("unavailable")}
+                with self.status_lock:
+                    self.proxy.manage("/credentials/status", "PATCH", {"name": file["name"], "disabled": paused})
+                    # The operator owns the switch from here: the drain no longer holds the account out, so it never
+                    # switches a paused account back on, and a resumed one joins the drain plan afresh.
+                    self.held_out.set(file["name"], False)
+                    with self.lock:
+                        target = self.passes_started + 1
+                        self.pending_fields[identifier] = (target, {**self.pending_fields.get(identifier, (0, {}))[1], **fields})
+                        for row in self.snapshot["accounts"]:
+                            if row["id"] == identifier:
+                                row.update(fields)
+                self.inventory_changed.set()
+                return {"id": identifier, "paused": paused, "settle": target}
         raise KeyError(identifier)
 
     def use_reset(self, identifier):
@@ -1594,13 +1624,18 @@ class Dashboard:
                 issues.append({"kind": "trace_storage_low", "severity": "error" if share < DISK_CRITICAL_FREE else "warning",
                                "message": f"Trace storage is {round((1 - share) * 100)}% full ({free / 2**30:.1f} GiB free). "
                                           "Traces are kept forever, so grow the disk or delete old traces before it fills."})
-        accounts = [account for account in snapshot.get("accounts", []) if account.get("enabled")]
-        for provider in sorted({account["provider"] for account in accounts}):
+        everyone = snapshot.get("accounts", [])
+        accounts = [account for account in everyone if account.get("enabled")]
+        # Pausing every Codex or Claude account still leaves that pool unable to serve; other providers can rest.
+        providers = {account["provider"] for account in accounts}
+        providers |= {account["provider"] for account in everyone if account["provider"] in ("codex", "claude")}
+        for provider in sorted(providers):
             members = [account for account in accounts if account["provider"] == provider]
             if not any(account.get("available") and not (account.get("drain") or {}).get("out_until")
                        for account in members):
                 name = provider.title()
-                message = (claude_out_message(members) if provider == "claude"
+                message = (claude_out_message(members) if provider == "claude" and members
+                           else f"{name} has every account paused, so {name} requests are failing." if not members
                            else f"{name} has no working account, so {name} requests are failing.")
                 issues.append({"kind": "provider_down", "severity": "error", "provider": provider, "message": message})
         for account in accounts:
@@ -1931,6 +1966,10 @@ class Handler(BaseHTTPRequestHandler):
             if match:
                 self.respond(200, self.app.reserve(match[1], body.get("reserve")))
                 return
+            match = re.fullmatch(r"/api/accounts/([0-9a-f]{24})/pause", self.path)
+            if match:
+                self.respond(200, self.app.pause(match[1], body.get("paused")))
+                return
             match = re.fullmatch(r"/api/accounts/([0-9a-f]{24})/reset", self.path)
             if match:
                 self.respond(200, self.app.use_reset(match[1]))
@@ -1960,6 +1999,7 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(error.status, {'error': str(error)})
         except ValueError as error:
             messages = {"reserve must be boolean": "The reserve setting must be true or false.",
+                        "paused must be boolean": "The paused setting must be true or false.",
                         "invalid fallback setting": "The Ultrafast fallback setting must be true or false.",
                         "no policy file configured": "Configure a tier policy file before changing fallback settings.",
                         "no Ultrafast credential in the policy": "Configure an Ultrafast account in the tier policy first.",

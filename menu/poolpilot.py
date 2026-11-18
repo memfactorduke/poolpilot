@@ -221,6 +221,8 @@ mb.FOOTER_ROWS = (
     ('globe', 'Open Web UI', 'web'),
 )
 mb.APP_ROWS = (('gearshape', 'Settings…', 'settings', '⌘,'),)
+# The hub's only disabled accounts are ones paused from the web UI or this menu.
+mb.STATE_PILL = {**mb.STATE_PILL, 'disabled': 'Paused'}
 
 original_pool_line = mb.pool_line
 
@@ -416,6 +418,14 @@ class PoolController(mb.Controller):
         item.setTarget_(self)
         item.setRepresentedObject_([seat.name, seat.reserve])
         item.setEnabled_(True)
+        paused = seat.state == 'disabled'
+        pause = menu.addItemWithTitle_action_keyEquivalent_('Resume' if paused else 'Pause', 'pauseSeat:', '')
+        pause.setTarget_(self)
+        pause.setRepresentedObject_([seat.name, paused])
+        pause.setEnabled_(True)
+        image = mb.NSImage.imageWithSystemSymbolName_accessibilityDescription_('play.circle' if paused else 'pause.circle', None)
+        if image is not None:
+            pause.setImage_(image)
         status = menu.addItemWithTitle_action_keyEquivalent_('Open Web UI', 'openDashboard:', '')
         status.setTarget_(self)
         status.setEnabled_(True)
@@ -425,6 +435,11 @@ class PoolController(mb.Controller):
         identifier, reserved = item.representedObject()
         self.background(lambda: request(f'api/accounts/{identifier}/reserve', {'reserve': not bool(reserved)}),
                         'Updating reserve…', 'Reserve updated')
+
+    def pauseSeat_(self, item):
+        identifier, paused = item.representedObject()
+        self.background(lambda: request(f'api/accounts/{identifier}/pause', {'paused': not bool(paused)}),
+                        'Resuming…' if paused else 'Pausing…', 'Account resumed' if paused else 'Account paused')
 
     def resetSeat_(self, sender):
         identifier = str(sender.representedObject())
