@@ -325,6 +325,10 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(app.proxy.statuses[-1], {'name': 'a.json', 'disabled': False})
         self.assertEqual({key: app.snapshot['accounts'][0][key] for key in ('paused', 'enabled', 'available')},
                          {'paused': False, 'enabled': True, 'available': True})
+        # A Reserve move right after a Pause keeps the pause on its way to the next pass too.
+        app.pause(rows['A']['id'], True)
+        app.reserve(rows['A']['id'], True)
+        self.assertTrue(app.pending_fields[rows['A']['id']][1]['paused'])
         with self.assertRaises(ValueError):
             app.pause(rows['A']['id'], 'yes')
         with self.assertRaises(KeyError):

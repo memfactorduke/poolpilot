@@ -1241,7 +1241,7 @@ class Dashboard:
                 # Show the move in /api/status now rather than after the next inventory pass.
                 with self.lock:
                     target = self.passes_started + 1
-                    self.pending_fields[identifier] = (target, fields)
+                    self.pending_fields[identifier] = (target, {**self.pending_fields.get(identifier, (0, {}))[1], **fields})
                     for row in self.snapshot["accounts"]:
                         if row["id"] == identifier:
                             row.update(fields)
@@ -1264,7 +1264,7 @@ class Dashboard:
                     self.held_out.set(file["name"], False)
                     with self.lock:
                         target = self.passes_started + 1
-                        self.pending_fields[identifier] = (target, fields)
+                        self.pending_fields[identifier] = (target, {**self.pending_fields.get(identifier, (0, {}))[1], **fields})
                         for row in self.snapshot["accounts"]:
                             if row["id"] == identifier:
                                 row.update(fields)
