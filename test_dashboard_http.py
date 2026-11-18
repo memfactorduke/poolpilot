@@ -48,6 +48,17 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertEqual(response.status, 503)
         self.assertNotIn("secret", data.decode())
 
+    def test_pause_route_passes_the_flag_and_rejects_a_non_boolean(self):
+        calls = []
+        self.app.pause = lambda identifier, paused: calls.append((identifier, paused)) or {"id": identifier, "paused": paused, "settle": 3}
+        response, data = self.request("POST", "/api/accounts/" + "b" * 24 + "/pause", '{"paused":true}')
+        self.assertEqual((response.status, json.loads(data)["paused"]), (200, True))
+        self.assertEqual(calls, [("b" * 24, True)])
+        self.app.pause = lambda *_: (_ for _ in ()).throw(ValueError("paused must be boolean"))
+        response, data = self.request("POST", "/api/accounts/" + "b" * 24 + "/pause", '{"paused":"yes"}')
+        self.assertEqual(response.status, 400)
+        self.assertIn("paused setting", json.loads(data)["error"])
+
     def test_assets_are_not_cached(self):
         for path in ("/", "/app.js", "/style.css"):
             response, data = self.request("GET", path)

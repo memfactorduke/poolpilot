@@ -132,6 +132,16 @@ class EventsTest(unittest.TestCase):
         self.assertIn("running as Fast", feed["open_issues"][1]["message"])
         self.assertNotIn(".json", json.dumps(feed))
 
+    def test_paused_accounts_raise_no_issues_until_a_whole_pool_is_paused(self):
+        paused = dict(enabled=False, paused=True, available=False)
+        app = dashboard(accounts=[account("FD_MF", ultrafast=True, requires_sign_in=True, **paused), account("IB-AI")])
+        self.assertEqual(app.open_issues(app.snapshot), [])
+        app = dashboard(accounts=[account("FD_MF", **paused), account("IB-AI", **paused),
+                                  account("Grok", provider="xai", **paused)])
+        issues = app.open_issues(app.snapshot)
+        self.assertEqual([(issue["kind"], issue["provider"]) for issue in issues], [("provider_down", "codex")])
+        self.assertEqual(issues[0]["message"], "Codex has every account paused, so Codex requests are failing.")
+
     def test_cursor_is_bounded_to_a_week_and_queries_ingestion_time(self):
         app = dashboard()
         feed = app.events(0, 100000)

@@ -37,7 +37,7 @@ class FakeProxy:
         if path == '/credentials':
             return {'files': self.files}
         if path.startswith('/credentials/models?'):
-            return {'models': []}
+            return {'models': [{'id': model} for model in getattr(self, 'models', [])]}
         if path == '/credentials/fields' and method == 'PATCH':
             self.patches.append(body)
             return {}
@@ -303,6 +303,70 @@ class InventoryTest(unittest.TestCase):
         app.proxy.patches.clear()
         run_pass(app)
         self.assertEqual(app.proxy.patches, [])
+
+    def test_pause_disables_the_credential_and_shows_at_once(self):
+        app, rows = collect_once([claude_file('a.json', 'a')], {'a': {'organization_type': 'claude_pro'}},
+                                 {'a.json': {'label': 'A'}})
+        result = app.pause(rows['A']['id'], True)
+        self.assertEqual(app.proxy.statuses, [{'name': 'a.json', 'disabled': True}])
+        self.assertEqual((result['paused'], result['settle']), (True, 2))
+        self.assertEqual({key: app.snapshot['accounts'][0][key] for key in ('paused', 'enabled', 'available')},
+                         {'paused': True, 'enabled': False, 'available': False})
+        # A pass that read the proxy before the pause must not show the account back in the pool.
+        app.passes_started = 0
+        app.proxy.files[0]['disabled'] = False
+        self.assertTrue(run_pass(app)['A']['paused'])
+        app.proxy.files[0]['disabled'] = True
+        paused = run_pass(app)['A']
+        self.assertEqual((paused['paused'], paused['enabled'], paused['available']), (True, False, False))
+        self.assertEqual(app.pending_fields, {})
+        app.pause(rows['A']['id'], False)
+        self.assertEqual(app.proxy.statuses[-1], {'name': 'a.json', 'disabled': False})
+        self.assertEqual({key: app.snapshot['accounts'][0][key] for key in ('paused', 'enabled', 'available')},
+                         {'paused': False, 'enabled': True, 'available': True})
+        with self.assertRaises(ValueError):
+            app.pause(rows['A']['id'], 'yes')
+        with self.assertRaises(KeyError):
+            app.pause('0' * 24, True)
+
+    def test_pausing_a_held_out_account_keeps_the_drain_from_switching_it_back_on(self):
+        soon, later = '2099-01-01T00:00:00+00:00', '2099-01-03T00:00:00+00:00'
+        files = [claude_file('fourboxes.json', 'f'), claude_file('claude-54663085-ai@example.com.json', 'a')]
+        quotas = {'f': {'Session': {'used': 10.0, 'reset': soon}, 'Weekly': {'used': 50.0, 'reset': later}},
+                  'a': {'Session': {'used': 100.0, 'reset': soon}, 'Weekly': {'used': 14.0, 'reset': later}}}
+        bodies = {'a': {'extra_usage': {'is_enabled': True, 'monthly_limit': 50000, 'used_credits': 2000,
+                                        'decimal_places': 2}}}
+        labels = {'fourboxes.json': {'label': 'FourBoxes'}, 'claude-54663085-ai@example.com.json': {'label': 'ai'}}
+        app, rows = collect_once(files, labels=labels, quotas=quotas, bodies=bodies,
+                                 config={'claude_paid_caps': {'ai@example.com': 100}})
+        self.assertEqual(rows['ai']['status'], 'Held out')
+        app.pause(rows['ai']['id'], True)
+        self.assertNotIn('claude-54663085-ai@example.com.json', app.held_out)
+        # FourBoxes runs out, which would bring ai back as the paid last resort, but it stays paused.
+        quotas['f']['Session']['used'] = 100.0
+        app.quota_stale = {rows['FourBoxes']['id'], rows['ai']['id']}
+        rows = run_pass(app)
+        self.assertEqual(app.proxy.statuses[-1], {'name': 'claude-54663085-ai@example.com.json', 'disabled': True})
+        self.assertEqual((rows['ai']['paused'], rows['ai']['available']), (True, False))
+
+    def test_paused_account_keeps_its_quota_and_its_ultrafast_listing(self):
+        path = Path(tempfile.mkdtemp()) / 'policy.json'
+        files = [{'name': 'fd.json', 'id': 'fd.json', 'provider': 'codex', 'auth_index': 'f', 'status': 'disabled',
+                  'disabled': True, 'unavailable': True, 'id_token': {'chatgpt_plan_type': 'promax'}},
+                 {'name': 'ib.json', 'id': 'ib.json', 'provider': 'codex', 'auth_index': 'i', 'status': 'active'}]
+        app, _ = collect_once(files, labels={'fd.json': {'label': 'FD', 'ultrafast': True}, 'ib.json': {'label': 'IB'}},
+                              config={'tier_policy_path': str(path), 'ultrafast_models': ['gpt-6.2-sol']})
+        app.proxy.models = ['gpt-6.2-sol']
+        app.proxy.quota_calls.clear()
+        app.quota_stale = {app.snapshot['accounts'][0]['id'], app.snapshot['accounts'][1]['id']}
+        rows = run_pass(app)
+        self.assertEqual((rows['FD']['paused'], rows['FD']['status']), (True, 'disabled'))
+        # Quota stays current while paused, so the account shows when it will be useful again.
+        self.assertEqual(sorted(app.proxy.quota_calls), ['f', 'i'])
+        self.assertEqual(rows['FD']['quota']['Session']['used'], 100.0)
+        # The scheduler skips a disabled credential; keeping it listed makes Ultrafast fall back to Fast
+        # rather than being rejected outright.
+        self.assertEqual(json.loads(path.read_text())['ultrafast_auth_ids'], ['fd.json'])
 
     def test_claude_plan_names(self):
         # An unknown Max tier stays unsized rather than guessing between Max and Ultra.
