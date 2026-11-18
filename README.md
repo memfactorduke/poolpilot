@@ -34,6 +34,12 @@ The account pool also has **Reauthenticate…**. **Open PoolPilot** uses the ins
 
 Codex reauthentication passes the account's email and workspace to OpenAI sign-in, as native Codex workspace login does. A browser already signed in to another pool account is then steered to the right one. Adding a Codex account asks OpenAI for a fresh sign-in. If an add signs in to an account that is already pooled, the dialog names that account and reports that its sign-in was refreshed. When the result is a wrong account, a declined consent, or a failed save, the dialog says which. If PoolPilot does not open within a few seconds, or its callback port is in use (for example by `codex login`), the dialog switches to the browser path in the same session. The native helper keeps waiting through brief network or hub interruptions. Closing the dialog after the provider has answered lets the hub finish saving. The account list refreshes as soon as a sign-in completes.
 
+## Fable weekly limit
+
+Claude plans cap Fable with a weekly limit of its own, apart from the account's weekly limit. The hub reads it from the same usage reply as the other windows (the `weekly_scoped` row Anthropic names "Fable") and lists it as each Claude account's `Fable` quota. The web UI shows it on each account card, on the Claude pool card, and in the inspector. The menu shows it under each account and under the serving account. A spent Fable limit stops only Fable, so it never marks an account as at its limit.
+
+The **Fable limit** switch on the Claude pool card, or **Show the Fable weekly limit** in the menu's Settings, hides it everywhere. It's one setting on the hub (`display.json` in the state directory, `POST /api/display {"show_fable": false}`) and is on until it's turned off.
+
 ## Use a banked reset
 
 Some ChatGPT plans give an account free usage resets, and Anthropic gives Claude plans free limit resets. A reset sets the account's weekly and 5-hour limits back to full right away. The hub checks each signed-in Codex and Claude account's banked resets every 10 minutes. It shows only the count and the soonest expiry; credit and grant IDs stay on the hub.

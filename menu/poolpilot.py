@@ -71,7 +71,16 @@ def quota_window(row, key, minutes):
     return {'used': quota.get('used'), 'reset_at': reset_time(quota.get('reset')), 'window_min': minutes}
 
 
-def seat_record(row):
+FABLE = re.compile(r'fable\b', re.IGNORECASE)   # the Fable weekly limit's name, matched as Claude Code matches it
+
+
+def show_fable(snapshot):
+    """The hub's shared Fable setting: on unless the hub says it's off (a hub without the setting shows it)."""
+    display = snapshot.get('display')
+    return not (isinstance(display, dict) and display.get('show_fable') is False)
+
+
+def seat_record(row, fable=True):
     week = quota_window(row, 'Weekly', 10080)
     short = quota_window(row, 'Session', 300)
     exhausted = any((window['used'] or 0) >= 100 for window in (week, short))
@@ -98,7 +107,8 @@ def seat_record(row):
                        if state not in ('blocked', 'disabled') else 0,
                        'next_expiry': reset_time((row.get('resets') or {}).get('next_expiry'))},
             'scoped': [{'name': key, 'used': value.get('used'), 'reset_at': reset_time(value.get('reset'))}
-                       for key, value in row.get('quota', {}).items() if key not in ('Session', 'Weekly')]}
+                       for key, value in row.get('quota', {}).items()
+                       if key not in ('Session', 'Weekly') and (fable or not FABLE.match(key))]}
 
 
 def estimate_capacity(seats):
@@ -126,7 +136,7 @@ class Hub:
             if not isinstance(snapshot.get('accounts'), list) or not isinstance(snapshot.get('updated_at'), (int, float)):
                 raise ValueError('Invalid hub status')
             for provider in ('codex', 'claude'):
-                seats = estimate_capacity([seat_record(row) for row in snapshot['accounts']
+                seats = estimate_capacity([seat_record(row, show_fable(snapshot)) for row in snapshot['accounts']
                                            if row['provider'] == provider])
                 seats.sort(key=lambda seat: -seat['priority'])
                 regular = [seat for seat in seats if not seat['reserve']]
@@ -481,18 +491,24 @@ class PoolController(mb.Controller):
         alert = mb.NSAlert.alloc().init()
         alert.setMessageText_('PoolPilot settings')
         alert.setInformativeText_('Choose how quota appears in the menu bar and popover.')
-        view = mb.NSView.alloc().initWithFrame_(((0, 0), (300, 78)))
-        from AppKit import NSPopUpButton, NSTextField
+        view = mb.NSView.alloc().initWithFrame_(((0, 0), (300, 108)))
+        from AppKit import NSButton, NSPopUpButton, NSTextField
+        fable_shown = show_fable(hub.snapshot)
+        fable = NSButton.checkboxWithTitle_target_action_('Show the Fable weekly limit', None, None)
+        fable.setFrame_(((108, 80), (190, 22)))
+        fable.setState_(1 if fable_shown else 0)
+        fable.setToolTip_('Also changes the web UI: the hub keeps one setting for both.')
         mode = NSPopUpButton.alloc().initWithFrame_pullsDown_(((110, 44), (185, 26)), False)
         mode.addItemsWithTitles_(['Quota left', 'Quota used'])
         mode.selectItemAtIndex_(1 if display_mode() == 'used' else 0)
         scope = NSPopUpButton.alloc().initWithFrame_pullsDown_(((110, 8), (185, 26)), False)
         scope.addItemsWithTitles_(['All seats', 'Regular seats'])
         scope.selectItemAtIndex_(1 if display_scope() == 'regular' else 0)
-        for title, y in (('Display', 48), ('Headline', 12)):
+        for title, y in (('Claude', 81), ('Display', 48), ('Headline', 12)):
             label = NSTextField.labelWithString_(title)
             label.setFrame_(((0, y), (105, 20)))
             view.addSubview_(label)
+        view.addSubview_(fable)
         view.addSubview_(mode)
         view.addSubview_(scope)
         alert.setAccessoryView_(view)
@@ -506,6 +522,11 @@ class PoolController(mb.Controller):
             defaults.setObject_forKey_('used' if mode.indexOfSelectedItem() else 'left', 'PoolPilotDisplay')
             defaults.setObject_forKey_('regular' if scope.indexOfSelectedItem() else 'all', 'PoolPilotHeadline')
             hub.wake.set()
+            wanted = bool(fable.state())
+            if wanted != fable_shown:
+                # One setting on the hub, so the web UI and every Mac's menu follow it.
+                self.background(lambda: request('api/display', {'show_fable': wanted}),
+                                'Saving…', 'Fable limit shown' if wanted else 'Fable limit hidden')
         elif result == mb.NSAlertFirstButtonReturn + 2:
             self.run_action('web')
 
