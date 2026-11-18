@@ -7,8 +7,9 @@ import unittest
 from collections import deque
 from pathlib import Path
 from threading import Lock
+from types import SimpleNamespace
 
-from dashboard import FALLBACK_SQL, NOISE_SQL, Dashboard, burn_window, is_fallback, live_window
+from dashboard import FALLBACK_SQL, NOISE_SQL, Dashboard, burn_window, claude_windows, is_fallback, live_window
 
 
 class FakeDB:
@@ -74,6 +75,37 @@ def trace(trace_id, status=200, requested="ultrafast", effective="priority", acc
 
 FLOOR = ("Claude Code 2.1.280 does not support this model; version 2.1.290 or newer is required. "
          "Run 'claude update', or update the Claude desktop app, then try again.")
+
+
+class FableLimitTest(unittest.TestCase):
+    def test_weekly_scoped_rows_read_as_their_model_and_the_toggle_defaults_on(self):
+        body = {"five_hour": {"utilization": 12.0, "resets_at": "2026-11-18T20:00:00Z"},
+                "seven_day": {"utilization": 40.0, "resets_at": "2026-11-22T00:00:00Z"},
+                "limits": [{"kind": "session", "percent": 12.0, "resets_at": None},
+                           {"kind": "weekly_scoped", "group": "weekly", "percent": 63.0,
+                            "resets_at": "2026-11-21T00:00:00Z", "scope": {"model": {"display_name": "Fable"}}},
+                           {"kind": "weekly_scoped", "scope": {"surface": {"display_name": "Cowork"}}},
+                           {"kind": "weekly_scoped", "scope": None}, "junk"]}
+        windows = claude_windows(body)
+        self.assertEqual(windows["Fable"], {"utilization": 63.0, "resets_at": "2026-11-21T00:00:00Z"})
+        self.assertEqual(sorted(name for name, window in windows.items() if window), ["Fable", "Session", "Weekly"])
+        self.assertEqual(claude_windows({"limits": "nope"})["Weekly"], None)
+        with tempfile.TemporaryDirectory() as directory:
+            app = dashboard()
+            app.display_file = Path(directory) / "display.json"
+            self.assertEqual(app.display(), {"show_fable": True})
+            self.assertEqual(app.set_display(False), {"show_fable": False})
+            app.passes_started = app.passes_done = 0
+            app.policy = SimpleNamespace(read=lambda: ({}, "r1"))
+            app.auth_history.summary = lambda: ({}, None)
+            app.last_import = app.deferred_oversize_traces = app.last_catalog_refresh = None
+            app.config["inference_url"] = "http://hub:8317"
+            self.assertEqual(app.status()["display"], {"show_fable": False})
+            self.assertEqual(app.set_display(True), {"show_fable": True})
+            with self.assertRaises(ValueError):
+                app.set_display("off")
+            app.display_file.write_text("not json")
+            self.assertEqual(app.display(), {"show_fable": True})
 
 
 class SpeedPolicyTest(unittest.TestCase):

@@ -59,6 +59,17 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertEqual(response.status, 400)
         self.assertIn("paused setting", json.loads(data)["error"])
 
+    def test_display_route_sets_the_fable_toggle_and_rejects_a_non_boolean(self):
+        calls = []
+        self.app.set_display = lambda show: calls.append(show) or {"show_fable": show}
+        response, data = self.request("POST", "/api/display", '{"show_fable":false}')
+        self.assertEqual((response.status, json.loads(data)), (200, {"show_fable": False}))
+        self.assertEqual(calls, [False])
+        self.app.set_display = lambda *_: (_ for _ in ()).throw(ValueError("show_fable must be boolean"))
+        response, data = self.request("POST", "/api/display", '{"show_fable":"no"}')
+        self.assertEqual(response.status, 400)
+        self.assertIn("Fable limit setting", json.loads(data)["error"])
+
     def test_assets_are_not_cached(self):
         for path in ("/", "/app.js", "/style.css"):
             response, data = self.request("GET", path)

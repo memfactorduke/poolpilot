@@ -232,6 +232,10 @@ const PLAN_NAMES = {
   max: "Max", max_5x: "Max 5×", max_20x: "Max 20×", team_premium: "Team Premium",
 };
 const WINDOW_ORDER = ["Session", "Weekly"];
+// The Fable weekly limit, named as Claude Code names it. One hub setting shows or hides it here and in the menu.
+const isFable = (name) => /^fable\b/i.test(name);
+let pendingFable = null; // the Fable setting on its way to the hub
+const fableShown = () => pendingFable ?? snapshot?.display?.show_fable !== false;
 
 const providerInfo = (provider) => PROVIDERS[provider] || {name: provider ? provider[0].toUpperCase() + provider.slice(1) : "Other", glyph: "globe"};
 const providerRank = (provider) => (PROVIDER_ORDER.indexOf(provider) + 1) || 99;
@@ -263,13 +267,15 @@ function findAccount(id) {
 function quotaWindows(account) {
   const rank = (name) => (WINDOW_ORDER.indexOf(name) + 1) || 9;
   return Object.entries(account.quota ?? {})
-    .filter(([, quota]) => quota && quota.used !== null && quota.used !== undefined && Number.isFinite(Number(quota.used)))
+    .filter(([name, quota]) => quota && quota.used !== null && quota.used !== undefined && Number.isFinite(Number(quota.used))
+      && (fableShown() || !isFable(name)))
     .map(([name, quota]) => ({name, left: clamp(100 - Number(quota.used)), reset: toDate(quota.reset)}))
     .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
 }
 
+// Only the 5-hour and weekly windows stop an account; a spent per-model cap (Fable) leaves its other models running.
 function exhaustedWindow(account) {
-  return quotaWindows(account).find((window) => window.left <= 0) ?? null;
+  return quotaWindows(account).find((window) => WINDOW_ORDER.includes(window.name) && window.left <= 0) ?? null;
 }
 
 // A paused account is out of routing whatever else is true of it, so that state wins.
@@ -655,6 +661,7 @@ function renderSummary() {
         summary.paused.length ? ` · ${summary.paused.length} paused` : ""),
       ...caps.map((window) => h("span", {}, `${window.name} `, h("b", {text: percent(window.left)}))),
       !summary.weighted && summary.regular.length > 1 && main.length ? h("span", {text: "Weighted equally (plans unknown)"}) : null,
+      provider === "claude" ? fableControl() : null,
     ];
     return h("div", {class: `card sum ${summary.level}`},
       h("div", {class: "sum-h"}, glyph(provider), h("h3", {text: `${providerInfo(provider).name} pool`}), right),
@@ -664,6 +671,34 @@ function renderSummary() {
   const box = element("summary");
   box.style.setProperty("--pools", String(Math.max(1, Math.min(3, cards.length))));
   box.replaceChildren(...cards);
+}
+
+// "Fable limit" switch on the Claude pool card. The hub keeps it, so the menu on every Mac follows it too.
+function fableControl() {
+  const on = fableShown();
+  const toggle = h("button", {class: "switch", type: "button", role: "switch", id: "fable-switch", "aria-checked": String(on),
+    "aria-busy": pendingFable === null ? null : "true", "aria-label": "Show the Fable weekly limit",
+    title: "Show each Claude account's Fable weekly limit here and in the menu bar"});
+  toggle.addEventListener("click", () => setFable(!on));
+  return h("span", {class: "fable-ctl"}, h("label", {for: "fable-switch", text: "Fable limit"}), toggle);
+}
+
+async function setFable(show) {
+  if (pendingFable !== null || fableShown() === show) return;
+  const previous = snapshot.display;
+  pendingFable = show;
+  renderPage();
+  try {
+    snapshot.display = await request("/api/display", {show_fable: show});
+    notice(show ? "Showing the Fable weekly limit here and in the menu bar." : "Hiding the Fable weekly limit here and in the menu bar.", "success");
+  } catch (error) {
+    snapshot.display = previous;
+    notice(error);
+  }
+  pendingFable = null;
+  ++refreshGeneration; // a status read that left before the change would show it undone
+  renderPage();
+  document.getElementById("fable-switch")?.focus();
 }
 
 function meter(label, window) {
@@ -694,7 +729,8 @@ function accountNode(account) {
   } else {
     const session = windows.find((window) => window.name === "Session");
     const weekly = windows.find((window) => window.name === "Weekly");
-    const shown = [session && meter("5 h", session), weekly && meter("Week", weekly)].filter(Boolean);
+    const fable = windows.find((window) => isFable(window.name));
+    const shown = [session && meter("5 h", session), weekly && meter("Week", weekly), fable && meter("Fable", fable)].filter(Boolean);
     if (!shown.length) shown.push(meter(windows[0].name, windows[0]));
     body = h("div", {class: `mms ${shown.length === 1 ? "one" : ""}`.trim()}, shown);
   }

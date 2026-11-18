@@ -453,9 +453,7 @@ class Proxy:
                     name = {18000: "Session", 604800: "Weekly"}.get(seconds, fallback)
                     fields.append((name, window))
         else:
-            fields = ((name, body.get(key)) for name, key in
-                      (("Session", "five_hour"), ("Weekly", "seven_day"),
-                       ("Opus", "seven_day_opus"), ("Sonnet", "seven_day_sonnet")))
+            fields = claude_windows(body).items()
         return {name: {"used": window.get("used_percent", window.get("utilization")),
                        "reset": window.get("reset_at", window.get("resets_at"))}
                 for name, window in fields if isinstance(window, dict)}, body
@@ -463,6 +461,25 @@ class Proxy:
 
 class UsageReadError(Exception):
     pass
+
+
+def claude_windows(body):
+    """A Claude usage reply's windows by name: Session, Weekly, and each per-model weekly cap under its model's
+    name (the Fable weekly limit reads as "Fable"). Anthropic lists those caps in `limits` as weekly_scoped rows,
+    as Claude Code reads them; the fixed Opus and Sonnet keys are from older replies."""
+    windows = {name: body.get(key) for name, key in (("Session", "five_hour"), ("Weekly", "seven_day"),
+                                                     ("Opus", "seven_day_opus"), ("Sonnet", "seven_day_sonnet"))}
+    limits = body.get("limits")
+    for row in limits if isinstance(limits, list) else []:
+        if not isinstance(row, dict) or row.get("kind") != "weekly_scoped":
+            continue
+        scope = row.get("scope") if isinstance(row.get("scope"), dict) else {}
+        model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
+        name = model.get("display_name")
+        name = name.strip()[:40] if isinstance(name, str) else ""
+        if name and name not in ("Session", "Weekly"):
+            windows[name] = {"utilization": row.get("percent"), "resets_at": row.get("resets_at")}
+    return windows
 
 
 def usage_failure(response):
@@ -567,6 +584,7 @@ class Dashboard:
         if self.labels_file.exists():
             self.labels = {**json.loads(self.labels_file.read_text()), **self.labels}
         self.speed_lock = Lock()
+        self.display_file = self.state / "display.json"  # how the web UI and the menu show quota, for every viewer
         self.fidelity_cache = (0.0, None)
         self.speeds_ready = False
         self.speed_report_cache = (0.0, None)
@@ -1115,7 +1133,27 @@ class Dashboard:
                 "last_catalog_refresh": self.last_catalog_refresh,
                 "ultrafast_models": self.config.get("ultrafast_models", []),
                 "speed_policy": self.speed_policy(),
+                "display": self.display(),
                 "inference_url": self.config["inference_url"]}
+
+    def display(self):
+        """Shared display settings. show_fable: whether the web UI and the menu show each Claude account's Fable
+        weekly limit; on unless it was turned off."""
+        try:
+            data = json.loads(self.display_file.read_text())
+        except (OSError, ValueError):
+            data = {}
+        return {"show_fable": not (isinstance(data, dict) and data.get("show_fable") is False)}
+
+    def set_display(self, show_fable):
+        if not isinstance(show_fable, bool):
+            raise ValueError("show_fable must be boolean")
+        with self.speed_lock:
+            settings = {**self.display(), "show_fable": show_fable}
+            temporary = self.display_file.with_name(f".{self.display_file.name}.{os.getpid()}.tmp")
+            temporary.write_text(json.dumps(settings))
+            temporary.replace(self.display_file)
+        return self.display()
 
     def speed_policy(self):
         """The scheduler plugin's live policy file. Fallback is on unless the file says false."""
@@ -1962,6 +2000,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.respond(200, self.app.set_ultrafast_fallback(body.get("ultrafast_fallback")))
                 return
+            if self.path == "/api/display":
+                self.respond(200, self.app.set_display(body.get("show_fable")))
+                return
             match = re.fullmatch(r"/api/accounts/([0-9a-f]{24})/reserve", self.path)
             if match:
                 self.respond(200, self.app.reserve(match[1], body.get("reserve")))
@@ -2001,6 +2042,7 @@ class Handler(BaseHTTPRequestHandler):
             messages = {"reserve must be boolean": "The reserve setting must be true or false.",
                         "paused must be boolean": "The paused setting must be true or false.",
                         "invalid fallback setting": "The Ultrafast fallback setting must be true or false.",
+                        "show_fable must be boolean": "The Fable limit setting must be true or false.",
                         "no policy file configured": "Configure a tier policy file before changing fallback settings.",
                         "no Ultrafast credential in the policy": "Configure an Ultrafast account in the tier policy first.",
                         "Invalid provider": "Provide a model provider.", "ids or all required": "Provide alert ids or set all to true."}
