@@ -8,6 +8,7 @@ import tempfile
 from dashboard import Dashboard, claude_plan
 import drain
 from resets import BankedResets
+import speed_check
 
 
 class Stop(BaseException):
@@ -99,6 +100,8 @@ def collect_once(files, profiles=None, labels=None, quotas=None, bodies=None, co
     app.inventory_changed = OnePass()
     app.ultrafast_auth_ids = None
     app.ultrafast_model_map = None
+    app.speed_checks = speed_check.UltrafastChecks(tempfile.mkdtemp())
+    app.ultrafast_targets = []
     app.speed_lock = Lock()
     app.quota_stale = set()
     app.passes_started = 0
@@ -401,6 +404,49 @@ class InventoryTest(unittest.TestCase):
         # The scheduler skips a disabled credential; keeping it listed makes Ultrafast fall back to Fast
         # rather than being rejected outright.
         self.assertEqual(json.loads(path.read_text())['ultrafast_auth_ids'], ['fd.json'])
+
+    def test_account_not_served_at_ultrafast_stays_listed_but_gets_no_ultrafast_requests(self):
+        path = Path(tempfile.mkdtemp()) / 'policy.json'
+        fd = {'name': 'fd.json', 'id': 'fd.json', 'provider': 'codex', 'auth_index': 'f', 'status': 'active',
+              'id_token': {'chatgpt_plan_type': 'promax'}}
+        main = {'name': 'main.json', 'id': 'main.json', 'provider': 'codex', 'auth_index': 'm', 'status': 'active',
+                'priority': -100, 'id_token': {'chatgpt_plan_type': 'pro'}}
+        ib = {'name': 'ib.json', 'id': 'ib.json', 'provider': 'codex', 'auth_index': 'i', 'status': 'active'}
+        labels = {'fd.json': {'label': 'FD', 'ultrafast': True}, 'main.json': {'label': 'Main', 'ultrafast': True},
+                  'ib.json': {'label': 'IB'}}
+        app, rows = collect_once([fd, main, ib], labels=labels,
+                                 config={'tier_policy_path': str(path), 'ultrafast_models': ['gpt-6.2-sol']})
+        app.proxy.models = ['gpt-6.2-sol']
+        rows = run_pass(app)
+        # Unchecked accounts route as before, and only entitled, ready accounts are lined up for the check.
+        self.assertEqual(json.loads(path.read_text())['ultrafast_auth_ids'], ['fd.json', 'main.json'])
+        self.assertEqual([(target['name'], target['auth_index'], target['models']) for target in app.ultrafast_targets],
+                         [('fd.json', 'f', ['gpt-6.2-sol']), ('main.json', 'm', ['gpt-6.2-sol'])])
+        self.assertIsNone(rows['FD']['ultrafast_check'])
+        slow = {'status': 200, 'tokens': 678, 'seconds': 13.5}
+        app.speed_checks.store('fd.json', speed_check.NOT_DELIVERING, [slow, slow], 'gpt-6.2-sol')
+        rows = run_pass(app)
+        policy = json.loads(path.read_text())
+        # The account that passes comes first even from reserve, so the single-ID key names a working one.
+        self.assertEqual(policy['ultrafast_auth_ids'], ['main.json', 'fd.json'])
+        self.assertEqual(policy['ultrafast_auth_id'], 'main.json')
+        self.assertEqual(policy['ultrafast_models'], {'fd.json': [], 'main.json': ['gpt-6.2-sol']})
+        # Entitlement is unchanged, so the speed stays in the catalog; the check result rides along.
+        self.assertEqual((rows['FD']['ultrafast'], rows['FD']['ultrafast_models']), (True, ['gpt-6.2-sol']))
+        self.assertEqual((rows['FD']['ultrafast_check']['verdict'], rows['FD']['ultrafast_check']['tok_s']),
+                         ('not_delivering', 50.2))
+        self.assertIsNone(rows['IB']['ultrafast_check'])
+        # Both failing: the list stays non-empty, which is what keeps Ultrafast falling back to Fast.
+        app.speed_checks.store('main.json', speed_check.NOT_DELIVERING, [slow, slow], 'gpt-6.2-sol')
+        run_pass(app)
+        policy = json.loads(path.read_text())
+        self.assertEqual(policy['ultrafast_auth_ids'], ['fd.json', 'main.json'])
+        self.assertEqual(policy['ultrafast_models'], {'fd.json': [], 'main.json': []})
+        # A paused, signed-out or cooling account is never sent a check.
+        fd['disabled'] = True
+        main['requires_sign_in'] = True
+        run_pass(app)
+        self.assertEqual(app.ultrafast_targets, [])
 
     def test_claude_plan_names(self):
         # An unknown Max tier stays unsized rather than guessing between Max and Ultra.

@@ -232,6 +232,14 @@ The hub detects Ultrafast per Codex account and offers it only while an enabled 
 
 Set `tier_policy_path` in the dashboard configuration to the scheduler plugin's `policy_path`. The dashboard then writes `ultrafast_auth_ids` with every entitled credential, highest priority first, and preserves the other policy keys. The legacy `ultrafast_auth_id` key is kept for older plugin builds. Without `tier_policy_path`, maintain the policy file by hand.
 
+## Ultrafast speed check
+
+A catalog that lists Ultrafast doesn't prove OpenAI delivers it. From November 5 to 18, 2026 every pooled account was served at Standard speed while its catalog still listed Ultrafast, with no error and the same `service_tier` label. So the hub measures. At 7:00 each morning (hub local time; `ultrafast_check_hour` changes the hour) it sends each entitled, ready Codex account one short Ultrafast request and times the reply: about 680 output tokens, sent through the proxy's account-call route so the dashboard never handles a token. A reply that averages over 100 tokens a second can only be Ultrafast, because Fast generates about 72. A slow reply is tried once more, 20 seconds later, before it counts. A failed, refused or short reply decides nothing: the last result stands and the check is retried in 30 minutes, backing off to 6 hours.
+
+An account that fails the check gets no Ultrafast requests. It stays in `ultrafast_auth_ids`, after the accounts that pass, with an empty `ultrafast_models` entry: the scheduler skips it for every model, and Ultrafast requests go to an account that passes, or run as Fast when none does. The hub checks a failing account again every 3 hours and routes to it again as soon as a check passes. Accounts are checked one at a time. Paused, signed-out and cooling accounts are never sent a check.
+
+The account card shows the last result. A failing account raises the `ultrafast_not_delivered` issue on the Pool page and the event feed. `POST /api/ultrafast-check` runs the check now on every entitled, ready account. Set `"ultrafast_check": false` in the hub configuration to turn the check off; results are kept in `ultrafast-checks.json` in the state directory.
+
 ## Third-party code
 
 CLIProxyAPI is MIT licensed. Its license is in `proxy/UPSTREAM-LICENSE`. The original subpool UI renderer and Claude UI extension are vendored under `menu/vendor`, including their PolyForm Noncommercial license and notice. Preserve those files when redistributing or updating the application. Other PoolPilot code is private project code.

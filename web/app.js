@@ -469,6 +469,14 @@ function issues() {
   }
   const seats = accounts("codex").filter((account) => account.ultrafast && account.enabled !== false);
   const seatNames = seats.map((account) => account.label).join(", ");
+  const slow = seats.filter((account) => !ultrafastDelivered(account));
+  if (slow.length) {
+    const others = seats.filter(canServeUltrafast).map((account) => account.label).join(" and ");
+    list.push({tone: "warn", icon: "bolt",
+      title: `${slow.map((account) => account.label).join(", ")} ${slow.length === 1 ? "isn't" : "aren't"} getting Ultrafast from OpenAI.`,
+      text: `The last speed check ran at ${slow.map((account) => Math.round(account.ultrafast_check.tok_s ?? 0)).join(" and ")} tokens a second. Ultrafast requests ${others ? `go to ${others}` : fallbackOn() ? "run as Fast" : "are rejected"} until a check passes. The hub checks again every few hours.`,
+      action: inspectAction(slow[0])});
+  }
   if (seats.length && !seats.some((account) => ["ready", "reserve"].includes(accountState(account))) && !down.has("codex")) {
     list.push({tone: "warn", icon: "bolt", title: fallbackOn() ? "Ultrafast is running as Fast." : "Ultrafast requests are being rejected.",
       text: fallbackOn() ? `${seatNames} can't take requests, so Ultrafast requests run as Fast on other accounts. Each one is reported.`
@@ -1169,6 +1177,9 @@ function renderInspector() {
             : expiry ? h("span", {class: expiry < new Date() ? "bad-text" : ""}, `${expiry < new Date() ? "Expired" : "Expires"} ${when(expiry)} · `, poolTime(expiry)) : h("span", {class: "muted", text: "Unknown"})),
           canSignIn ? [h("dt", {text: "Sign-ins · 30 days"}), h("dd", {class: "num", text: String(account.auth?.reauth_count_30d ?? 0)})] : null,
           ["codex", "claude"].includes(account.provider) ? [h("dt", {text: "Banked resets"}), h("dd", {}, resetLine(account))] : null,
+          account.ultrafast_check?.checked_at ? [h("dt", {text: "Ultrafast check"}), h("dd", {},
+            h("span", {class: ultrafastDelivered(account) ? "" : "bad-text", text: `${ultrafastDelivered(account) ? "Delivered" : "Not delivered"}: ${Math.round(account.ultrafast_check.tok_s ?? 0)} tokens a second`}),
+            ` · ${when(new Date(account.ultrafast_check.checked_at * 1000))}`)] : null,
           h("dt", {text: "Models"}), h("dd", {}, `${offered.length} offered`, catalog.length ? h("span", {class: "muted", text: `· ${onCount} on in the catalog`}) : null)),
         offered.length ? h("div", {class: "modelchips"}, offered.slice(0, 24).map((model) => h("span", {class: enabled.get(model) === false ? "off" : "", text: model})),
           offered.length > 24 ? h("span", {text: `+${offered.length - 24}`}) : null) : null),
@@ -1341,6 +1352,13 @@ function ultrafastAccounts(provider, id) {
   return accounts(provider).filter((account) => account.enabled !== false && (account.ultrafast_models ?? []).includes(id));
 }
 
+// Whether the hub's morning speed check found the account is really served at Ultrafast. Unchecked counts as yes.
+function ultrafastDelivered(account) {
+  return account.ultrafast_check?.verdict !== "not_delivering";
+}
+
+const canServeUltrafast = (account) => ["ready", "reserve"].includes(accountState(account)) && ultrafastDelivered(account);
+
 function speedPill(kind, label, title, glyphPath) {
   const pill = h("span", {class: `speed ${kind}`, title});
   if (glyphPath === "bolt") pill.append(icon("bolt", ""));
@@ -1368,10 +1386,11 @@ function modelSpeeds(provider, id, model) {
       // The hub drops the tier from the Codex catalog until the account signs in again.
       pills.push(speedPill("uf blocked", "Ultrafast", `Hidden from the Codex speed menu until ${names} signs in again`, "bolt"));
     } else {
-      const usable = states.some((state) => ["ready", "reserve"].includes(state));
+      const serving = entitled.filter(ultrafastDelivered).map((account) => account.label).join(", ");
+      const usable = entitled.some(canServeUltrafast);
       const paused = fallbackOn() ? `${names} isn't ready, so Ultrafast requests run as Fast on another account`
         : `Still in the speed menu, but requests are rejected until ${names} is ready`;
-      pills.push(speedPill(usable ? "uf" : "uf paused", "Ultrafast", usable ? `Ultrafast · routed only to ${names}` : paused, "bolt"));
+      pills.push(speedPill(usable ? "uf" : "uf paused", "Ultrafast", usable ? `Ultrafast · routed only to ${serving}` : paused, "bolt"));
     }
   }
   if (pills.length === 1) return h("span", {class: "std-only", text: "Standard only"});
@@ -1387,10 +1406,10 @@ function ultrafastNote(provider, models, names) {
   const seats = accounts(provider).filter((account) => names.includes(account.label));
   const states = seats.map(accountState);
   if (states.every((state) => state === "signin")) return `Hidden from Codex until ${names.join(", ")} signs in again`;
-  if (!states.some((state) => ["ready", "reserve"].includes(state))) {
+  if (!seats.some(canServeUltrafast)) {
     return fallbackOn() ? `${names.join(", ")} isn't ready, so it runs as Fast` : `${names.join(", ")} isn't ready, so requests are rejected`;
   }
-  return `Routed only to ${names.join(", ")}`;
+  return `Routed only to ${seats.filter(ultrafastDelivered).map((account) => account.label).join(", ")}`;
 }
 
 // "When FD_MF can't take an Ultrafast request": run it as Fast elsewhere, or reject it.

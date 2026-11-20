@@ -177,6 +177,23 @@ class RoutingTest(unittest.TestCase):
         self.assertTrue(self.select("ultrafast", both, "gpt-6.1-sol")["reject"])
         self.assertEqual(self.intercept("ultrafast", "pro", model="gpt-6.1-sol")["StatusCode"], 409)
 
+    def test_credential_listed_with_no_models_is_skipped_and_keeps_fallback_on(self):
+        # The dashboard lists an account its speed check found isn't served at Ultrafast with an empty model list.
+        self.policy.write_text(json.dumps({"ultrafast_auth_ids": ["pro", "promax"], "ultrafast_auth_id": "pro",
+                                           "ultrafast_models": {"promax": [], "pro": ["gpt-6.2-sol"]}}))
+        everyone = [("business", "codex", 0), ("promax", "codex", 0), ("pro", "codex", -100)]
+        self.assertEqual(self.select("ultrafast", everyone, "gpt-6.2-sol")["auth_id"], "pro")
+        # No account left for this model: Fast on the native pick, never the skipped credential at Ultrafast.
+        self.assertEqual(self.select("ultrafast", everyone, "gpt-6.2-astra"), {"handled": False})
+        self.assertEqual(self.body(self.intercept("ultrafast", "promax", model="gpt-6.2-sol")),
+                         {"model": "gpt-6.2-sol", "service_tier": "priority"})
+        # Every account failing the check still falls back instead of rejecting.
+        self.policy.write_text(json.dumps({"ultrafast_auth_ids": ["promax", "pro"], "ultrafast_auth_id": "promax",
+                                           "ultrafast_models": {"promax": [], "pro": []}}))
+        self.assertEqual(self.select("ultrafast", everyone, "gpt-6.2-sol"), {"handled": False})
+        self.assertEqual(self.body(self.intercept("ultrafast", "business", model="gpt-6.2-sol")),
+                         {"model": "gpt-6.2-sol", "service_tier": "priority"})
+
     def test_missing_policy_fails_closed_for_ultrafast(self):
         self.policy.unlink()
         self.assertTrue(self.select("ultrafast", [("reserve-special", "codex", -100)])["reject"])
