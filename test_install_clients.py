@@ -22,12 +22,12 @@ def discovery(text):
 
 
 class CodexConfigTest(unittest.TestCase):
-    def configure(self, raw):
-        updated = install_clients.codex_config(raw, KEY, CATALOG)
+    def configure(self, raw, chatgpt_login=None, expect_login=True):
+        updated = install_clients.codex_config(raw, KEY, CATALOG, chatgpt_login=chatgpt_login)
         parsed = tomllib.loads(updated)
         self.assertEqual(parsed['model_provider'], 'poolpilot')
         provider = parsed['model_providers']['poolpilot']
-        self.assertTrue(provider['requires_openai_auth'])
+        self.assertIs(provider['requires_openai_auth'], expect_login)
         self.assertEqual(provider['experimental_bearer_token'], KEY)
         self.assertNotIn('auth', provider)
         self.assertIs(discovery(updated), True)
@@ -55,6 +55,27 @@ class CodexConfigTest(unittest.TestCase):
     def test_reinstall_is_idempotent(self):
         first = self.configure('[agents]\nmax_threads = 15\n')
         self.assertEqual(self.configure(first), first)
+
+    def test_skipping_chatgpt_login_uses_the_gateway_key_alone(self):
+        self.configure('', chatgpt_login=False, expect_login=False)
+
+    def test_reinstall_keeps_the_installed_chatgpt_login_choice(self):
+        skipped = self.configure('model = "x"\n', chatgpt_login=False, expect_login=False)
+        self.assertEqual(self.configure(skipped, expect_login=False), skipped)
+        self.configure(skipped, chatgpt_login=True, expect_login=True)
+
+    def test_tables_codex_appended_inside_the_block_survive_a_reinstall(self):
+        first = self.configure('model = "x"\n')
+        appended = first + '\n[hooks.state]\n\n[hooks.state."/h.json:pre_tool_use:0:0"]\ntrusted_hash = "sha256:abc"\n'
+        again = self.configure(appended, chatgpt_login=False, expect_login=False)
+        state = tomllib.loads(again)['hooks']['state']
+        self.assertEqual(state['/h.json:pre_tool_use:0:0'], {'trusted_hash': 'sha256:abc'})
+        self.assertEqual(again.count('[hooks.state]'), 1)
+        self.assertEqual(self.configure(again, expect_login=False), again)
+
+    def test_installed_choice_reads_none_without_a_provider(self):
+        self.assertIsNone(install_clients.installed_chatgpt_login(''))
+        self.assertIsNone(install_clients.installed_chatgpt_login('model = "x"\n'))
 
     def test_local_catalog_override_is_still_rejected(self):
         with self.assertRaises(ValueError):
