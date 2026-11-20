@@ -31,6 +31,7 @@ from auth_history import AuthHistory
 from alerts import Alerts
 from resets import CLAUDE_STATUS_URL, BankedResets, claude_grants, summary as reset_summary
 import drain
+import speed_check
 
 WEB = Path(__file__).resolve().parent / "web"
 MANAGEMENT = "/v8/management"
@@ -609,6 +610,10 @@ class Dashboard:
         # None forces the first inventory pass to reconcile a policy file left by an earlier run.
         self.ultrafast_auth_ids = None
         self.ultrafast_model_map = None
+        # Measured each morning: whether an entitled account is really served at Ultrafast (see speed_check).
+        self.speed_checks = speed_check.UltrafastChecks(self.state, config.get("ultrafast_check_hour"))
+        self.ultrafast_targets = []  # entitled Codex accounts the last inventory pass found ready to be checked
+        self.ultrafast_check_now = Event()
         self.auth_history = AuthHistory(self.state)
         self.alerts = Alerts(self.state)
         self.resets = BankedResets(self.proxy, self.state)
@@ -677,6 +682,55 @@ class Dashboard:
         Thread(target=self.reauth.watch, daemon=True, name="sign-in-observer").start()
         Thread(target=self.tailnet, daemon=True, name="tailnet-names").start()
         Thread(target=self.watch_alerts, daemon=True, name="alert-watch").start()
+        if self.config.get("ultrafast_check", True):
+            Thread(target=self.watch_ultrafast, daemon=True, name="ultrafast-check").start()
+
+    def watch_ultrafast(self):
+        """Time one short Ultrafast request on each entitled Codex account every morning, and again every few
+        hours on an account that isn't getting it, so the scheduler only routes Ultrafast where it is delivered."""
+        time.sleep(90)  # let the first inventory passes list the accounts
+        while True:
+            forced = self.ultrafast_check_now.is_set()
+            self.ultrafast_check_now.clear()
+            try:
+                self.check_ultrafast(forced)
+            except Exception as error:  # The thread must survive a bad check and try again.
+                print(f"Ultrafast check failed: {type(error).__name__}", file=sys.stderr, flush=True)
+            self.ultrafast_check_now.wait(60)
+
+    def check_ultrafast(self, forced=False, sleep=time.sleep):
+        """Check every account that is due, one at a time. Returns the names checked."""
+        with self.lock:
+            targets = list(self.ultrafast_targets)
+        # Test the model most accounts share, so every account is measured on the same request.
+        counts = {}
+        for target in targets:
+            for model in target["models"]:
+                counts[model] = counts.get(model, 0) + 1
+        checked = []
+        for target in targets:
+            name = target["name"]
+            if not (forced or self.speed_checks.due(name)):
+                continue
+            with self.lock:  # paused, signed out or cooling since the list was read: leave it alone
+                current = next((item for item in self.ultrafast_targets if item["name"] == name), None)
+            if not current:
+                continue
+            if checked:
+                sleep(speed_check.ATTEMPT_GAP)
+            model = max(sorted(current["models"]), key=lambda slug: counts.get(slug, 0))
+            verdict, samples = speed_check.run(
+                lambda: speed_check.measure(self.proxy, current["auth_index"], current["account_id"], model,
+                                            CODEX_CLIENT_VERSION), sleep)
+            changed = self.speed_checks.store(name, verdict, samples, model)
+            checked.append(name)
+            rates = ", ".join(f"{speed_check.rate(sample):.0f} tok/s ({sample['status']}, {sample['tokens']} tokens)"
+                              for sample in samples)
+            print(f"Ultrafast check {current['label']} on {model}: {verdict or 'undecided'}; {rates}",
+                  file=sys.stderr, flush=True)
+            if changed:
+                self.inventory_changed.set()
+        return checked
 
     def watch_alerts(self):
         """Fold the event feed into alert state every minute, so bots see grouped, deduplicated alerts."""
@@ -801,6 +855,7 @@ class Dashboard:
                 reset_jobs = []
                 ultrafast_ids = []
                 ultrafast_map = {}
+                ultrafast_targets = []
                 now = time.monotonic()
                 with self.lock:
                     stale, self.quota_stale = self.quota_stale, set()
@@ -849,8 +904,16 @@ class Dashboard:
                         # A paused Ultrafast account stays listed: the scheduler skips it, and the listing
                         # keeps Ultrafast requests falling back to Fast instead of being rejected.
                         if ultra_models:
-                            ultrafast_ids.append((-priority, file.get("id") or file["name"]))
-                            ultrafast_map[file.get("id") or file["name"]] = ultra_models
+                            # An account the morning check found isn't served at Ultrafast stays listed too, with
+                            # no models: the scheduler then skips it for every model, and the non-empty list
+                            # keeps the others' requests falling back to Fast instead of being rejected.
+                            delivering = not self.speed_checks.blocked(file["name"])
+                            ultrafast_ids.append((not delivering, -priority, file.get("id") or file["name"]))
+                            ultrafast_map[file.get("id") or file["name"]] = ultra_models if delivering else []
+                            if available and file.get("auth_index"):
+                                ultrafast_targets.append({"name": file["name"], "label": seat.get("label", file["name"]),
+                                                          "auth_index": file["auth_index"], "account_id": upstream_id,
+                                                          "models": ultra_models})
                     rows.append({"id": identifier, "label": seat.get("label", f"{provider.title()} {index}"),
                                  'plan': plan, 'weight': weight, 'capacity_known': weight is not None,
                                  "provider": provider, "enabled": enabled, "paused": not enabled, "available": available,
@@ -860,6 +923,7 @@ class Dashboard:
                                  "cooldown_until": file.get("next_retry_after") if cooling else None,
                                  "ultrafast": bool(ultra_models), "ultrafast_models": ultra_models,
                                  "ultrafast_source": ultra_source,
+                                 "ultrafast_check": self.speed_checks.view(file["name"]) if ultra_models else None,
                                  "ultrafast_tiers": {slug: tier for slug, tiers in native_cache.get(identifier, (0, {}))[1].items()
                                                      for tier in tiers if tier.get('id') == 'ultrafast'},
                                  "models": model_ids,
@@ -878,8 +942,9 @@ class Dashboard:
                             row.update(fields)
                     self.pending_fields = {key: value for key, value in self.pending_fields.items() if current < value[0]}
                     self.snapshot = {"accounts": rows, "models": models, "proxy_ok": True, "updated_at": int(time.time())}
+                    self.ultrafast_targets = ultrafast_targets
                 try:
-                    self.publish_tier_policy([auth for _, auth in sorted(ultrafast_ids)], ultrafast_map)
+                    self.publish_tier_policy([auth for _, _, auth in sorted(ultrafast_ids)], ultrafast_map)
                 except OSError as error:
                     print(f"Tier policy update failed: {type(error).__name__}", file=sys.stderr, flush=True)
                 if quota_jobs:
@@ -1693,6 +1758,17 @@ class Dashboard:
                            "fallback": fallback,
                            "message": f"Ultrafast requests are running as Fast because {names} is unavailable." if fallback
                            else f"Ultrafast requests are being rejected because {names} is unavailable."})
+        slow = [account for account in seats if (account.get("ultrafast_check") or {}).get("verdict") == speed_check.NOT_DELIVERING]
+        serving = [account["label"] for account in seats if account not in slow and account.get("available")]
+        for account in slow:
+            check = account["ultrafast_check"]
+            outcome = (f"go to {' and '.join(serving)}" if serving
+                       else "run as Fast" if self.speed_policy()["ultrafast_fallback"] else "are rejected")
+            issues.append({"kind": "ultrafast_not_delivered", "severity": "warning", "provider": "codex",
+                           "account": account["label"], "account_id": account["id"], "tok_s": check.get("tok_s"),
+                           "message": f"{account['label']} isn't getting Ultrafast from OpenAI: its last check ran at "
+                                      f"{check.get('tok_s', 0):.0f} tokens a second on {check.get('model')}. "
+                                      f"Ultrafast requests {outcome} until a check passes."})
         rank = {"error": 0, "warning": 1}
         return sorted(issues, key=lambda issue: rank[issue["severity"]])
 
@@ -1999,6 +2075,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(409, {"error": "Set tier_policy_path in the hub config to change this."})
                     return
                 self.respond(200, self.app.set_ultrafast_fallback(body.get("ultrafast_fallback")))
+                return
+            if self.path == "/api/ultrafast-check":
+                self.app.ultrafast_check_now.set()
+                self.respond(202, {"queued": True})
                 return
             if self.path == "/api/display":
                 self.respond(200, self.app.set_display(body.get("show_fable")))

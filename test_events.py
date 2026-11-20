@@ -301,6 +301,24 @@ class EventsTest(unittest.TestCase):
         app.storage_space = (30 * 2**30, 63 * 2**30)
         self.assertNotIn("trace_storage_low", [item["kind"] for item in app.open_issues(app.snapshot)])
 
+    def test_account_not_served_at_ultrafast_is_an_open_issue(self):
+        slow = {"verdict": "not_delivering", "tok_s": 50.2, "model": "gpt-6.2-sol", "checked_at": 1}
+        good = {"verdict": "delivering", "tok_s": 281.0, "model": "gpt-6.2-sol", "checked_at": 1}
+        app = dashboard(accounts=[account("FD_MF", ultrafast=True, ultrafast_check=slow),
+                                  account("Main", ultrafast=True, ultrafast_check=good), account("IB-AI")])
+        issue, = app.open_issues(app.snapshot)
+        self.assertEqual((issue["kind"], issue["account"], issue["severity"]), ("ultrafast_not_delivered", "FD_MF", "warning"))
+        self.assertEqual(issue["message"], "FD_MF isn't getting Ultrafast from OpenAI: its last check ran at 50 tokens "
+                                           "a second on gpt-6.2-sol. Ultrafast requests go to Main until a check passes.")
+        app = dashboard(accounts=[account("FD_MF", ultrafast=True, ultrafast_check=slow),
+                                  account("Main", ultrafast=True, ultrafast_check=slow)])
+        self.assertEqual([issue["account"] for issue in app.open_issues(app.snapshot)], ["FD_MF", "Main"])
+        self.assertIn("Ultrafast requests run as Fast until a check passes.", app.open_issues(app.snapshot)[0]["message"])
+        # A paused account raises nothing.
+        app = dashboard(accounts=[account("FD_MF", ultrafast=True, ultrafast_check=slow, enabled=False, paused=True,
+                                          available=False), account("IB-AI")])
+        self.assertEqual(app.open_issues(app.snapshot), [])
+
     def test_strict_mode_says_requests_are_rejected(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
