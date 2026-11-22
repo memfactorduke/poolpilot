@@ -989,7 +989,7 @@ function drawWires() {
         width = 1.6;
         wire("limit", points, width, lit);
         const back = exhaustedWindow(account)?.reset;
-        tag(`limit${lit ? " hl" : ""}`, labelX, y1, title, icon("clock", "i"), back ? `back ${clockTime(back)}` : "at limit");
+        tag(`limit${lit ? " hl" : ""}`, labelX, y1, title, icon("clock", "i"), back ? `back ${when(back)}` : "at limit");
         portClass = "limit";
       } else {
         wire("reserve", points, width, lit);
