@@ -201,5 +201,20 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(run('fableShown()'), false, 'A failed change puts the switch back');
   run('snapshot.display = undefined');
   assert.equal(run('fableShown()'), true, 'A hub without the setting shows Fable');
+  context.getComputedStyle = () => ({display:'block'});
+  for (const id of ['hub', 'route-claude', 'account-cl']) root(id);
+  for (const id of ['canvas', 'hub', 'route-claude', 'account-cl']) {
+    element(id).getBoundingClientRect = () => ({left:0, right:100, top:0, bottom:40, width:100, height:40});
+  }
+  const weeklyReset = new Date();
+  weeklyReset.setDate(weeklyReset.getDate() + 4);
+  weeklyReset.setHours(20, 0, 0, 0);
+  run(`findAccount("cl").quota.Weekly = {used:100, reset:${weeklyReset.getTime() / 1000}}`);
+  drawWires();
+  const weekday = weeklyReset.toLocaleDateString([], {weekday:'short'});
+  const time = weeklyReset.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
+  assert.equal(element('wire-labels').querySelector('.limit').textContent, `back ${weekday} ${time}`,
+    'The graph names the day a weekly-limited account returns');
+
   console.log('Pool interactions passed scroll, focus, reset settlement, confirmation, activity retry, window races, copy feedback, pause and resume, the Fable switch, and mobile selection');
 })().catch(error => { console.error(error); process.exitCode = 1; });
