@@ -51,18 +51,61 @@ class DrainTest(unittest.TestCase):
         self.assertEqual(positions(order), ['data'])
         self.assertTrue(0 < order['ai']['priority'] < order['data']['priority'])
 
-    def test_reserve_joins_in_its_last_two_days_and_keeps_a_floor(self):
+    def test_reserve_joins_in_its_last_two_days(self):
         order = drain.plan([claude('data', (26, 50)), claude('main', (5, 40), reserve=True)], NOW)
         self.assertEqual(positions(order), ['main', 'data'])
-        order = drain.plan([claude('data', (26, 50)), claude('main', (71, 40), reserve=True)], NOW)
-        self.assertEqual(positions(order), ['data'])
-        self.assertEqual(order['main']['note'], 'Reserve · keeping the last 30% of its week')
-        self.assertEqual(order['main']['priority'], drain.RESERVE_PRIORITY)
+        self.assertFalse(order['main']['pause'])
 
-    def test_unknown_quota_queues_last_and_never_wakes_a_reserve(self):
+    def test_reserve_never_uses_the_last_75_percent_of_its_week(self):
+        # The user's rule (November 25): Main, the personal Ultra, may use 25% of its week and no more.
+        self.assertEqual(drain.RESERVE_FLOOR, 75)
+        self.assertEqual(drain.RESERVE_LIMIT, 23)
+        for used, reset in ((22, 40), (22, 100)):
+            order = drain.plan([claude('data', (26, 50)), claude('main', (used, reset), reserve=True)], NOW)
+            self.assertFalse(order['main']['pause'])
+            self.assertIsNone(order['main']['out_until'])
+        for used in (23, 71, 100):
+            order = drain.plan([claude('data', (26, 50)), claude('main', (used, 40), reserve=True)], NOW)
+            self.assertEqual(positions(order), ['data'])
+            self.assertTrue(order['main']['pause'])
+            self.assertEqual(order['main']['priority'], drain.RESERVE_PRIORITY)
+            self.assertEqual(order['main']['out_until'], at(40))
+            self.assertFalse(order['main']['watch'])
+        self.assertEqual(order['main']['note'], 'Held out · reserve keeps 75% of its week, 0% left · back in 1d 16h')
+        order = drain.plan([claude('data', (26, 50)), claude('main', (24, 100), reserve=True)], NOW)
+        self.assertEqual(order['main']['note'], 'Held out · reserve keeps 75% of its week, 76% left · back in 4d 4h')
+
+    def test_a_held_reserve_stays_out_even_when_every_other_account_is(self):
+        pool = [claude('data', (100, 50)), claude('ai', (40, 50), (100, 2)), claude('main', (30, 40), reserve=True)]
+        order = drain.plan(pool, NOW)
+        self.assertTrue(order['main']['pause'])
+        self.assertEqual(positions(order), [])
+        # A held reserve isn't an account that can answer, so a capped paid account becomes the last resort.
+        pool[1] = claude('ai', (40, 50), (100, 2), paid={'enabled': True, 'used': 1.0, 'cap': 100})
+        self.assertFalse(drain.plan(pool, NOW)['ai']['pause'])
+        # Its week resets: the stale reading no longer holds it.
+        pool[2] = claude('main', (30, -0.1), reserve=True)
+        self.assertFalse(drain.plan(pool, NOW)['main']['pause'])
+
+    def test_a_reply_counts_before_the_next_usage_read(self):
+        order = drain.plan([claude('data', (26, 50)), claude('main', (20, 40), reserve=True, weekly_seen=23.0)], NOW)
+        self.assertTrue(order['main']['pause'])
+        # A lower figure from an older reply doesn't undo the usage read.
+        order = drain.plan([claude('data', (26, 50)), claude('main', (24, 40), reserve=True, weekly_seen=10.0)], NOW)
+        self.assertTrue(order['main']['pause'])
+        # Non-reserve accounts keep going by their usage read.
+        order = drain.plan([claude('data', (26, 50), weekly_seen=99.0)], NOW)
+        self.assertEqual(positions(order), ['data'])
+
+    def test_live_reserves_and_the_queue_head_are_watched(self):
+        order = drain.plan([claude('data', (26, 50)), claude('ai', (26, 60)), claude('main', (5, 100), reserve=True)], NOW)
+        self.assertEqual({name for name, step in order.items() if step['watch']}, {'data', 'main'})
+
+    def test_unknown_quota_queues_last_and_holds_a_reserve_out(self):
         order = drain.plan([claude('new'), claude('ai', (50, 16)), claude('main', reserve=True)], NOW)
         self.assertEqual(positions(order), ['ai', 'new'])
-        self.assertEqual(order['main']['priority'], drain.RESERVE_PRIORITY)
+        self.assertTrue(order['main']['pause'])
+        self.assertEqual(order['main']['note'], "Held out · reserve usage unknown, so it can't be kept above 75%")
 
     def test_only_usable_claude_accounts_are_ordered(self):
         order = drain.plan([claude('off', (50, 1), enabled=False), claude('out', (50, 1), requires_sign_in=True),
@@ -82,8 +125,8 @@ class DrainTest(unittest.TestCase):
             self.assertEqual(order[name]['priority'], drain.PAID_PRIORITY)
             self.assertIn('waits until every account is out', order[name]['note'])
         self.assertEqual(order['ai']['out_until'], at(3))
-        # Main can't be billed (Anthropic refuses), so it stays where the reserve rules put it.
-        self.assertFalse(order['main']['pause'])
+        # Main can't be billed (Anthropic refuses); the reserve floor holds it out.
+        self.assertTrue(order['main']['pause'])
         self.assertEqual(order['main']['priority'], drain.RESERVE_PRIORITY)
         # FourBoxes runs out too: now ai and data answer, paid, below everything else.
         pool[0] = claude('fourboxes', (53, 100), (100, 1.7), available=False, cooldown_until=at(1.7))
@@ -152,6 +195,15 @@ class BilledTest(unittest.TestCase):
         # The same words inside the request body are not a bill.
         self.assertEqual(drain.billed(self.TRACE % b"Anthropic-Ratelimit-Unified-Overage-Status: allowed"), (False, None))
         self.assertEqual(drain.billed(b"=== REQUEST INFO ===\n"), (False, None))
+
+    def test_weekly_usage_from_the_reply_headers(self):
+        trace = self.TRACE % b"Anthropic-Ratelimit-Unified-7d-Reset: 1796047200"
+        self.assertEqual(drain.weekly_seen(trace), (100.0, datetime.fromtimestamp(1796047200, timezone.utc)))
+        reply = trace.replace(b"7d-Utilization: 1.0", b"7d-Utilization: 0.23")
+        self.assertAlmostEqual(drain.weekly_seen(reply.decode())[0], 23.0)
+        # Without its reset time a reading can't be trusted past a weekly reset.
+        self.assertIsNone(drain.weekly_seen(self.TRACE % b""))
+        self.assertIsNone(drain.weekly_seen(b"=== REQUEST INFO ===\n"))
 
 
 class OutMessageTest(unittest.TestCase):

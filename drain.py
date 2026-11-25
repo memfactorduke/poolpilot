@@ -7,8 +7,11 @@ moves a conversation, or its prompt cache, to another account.
 
 An account whose five-hour session is nearly spent drops behind the others until that session resets, so the
 switch happens before a request fails at the limit. A reserve account joins the queue only in the last
-RESERVE_WINDOW_HOURS before its weekly reset, and only while more than RESERVE_FLOOR percent of its week is
-left; the rest of the time it takes traffic only when every other account is out.
+RESERVE_WINDOW_HOURS before its weekly reset; the rest of the time it takes traffic only when every other account
+is out. Its last RESERVE_FLOOR percent of the week is never used: once its usage reaches the limit (or can't be
+read) the hub holds it out of rotation until its week resets, even when that leaves Claude with nobody to answer.
+The hub learns its usage from every reply as well as from usage reads, and stops RESERVE_MARGIN points early,
+because usage comes in whole percents and replies already under way still finish.
 
 An account past one of its limits whose plan has extra usage switched on doesn't stop: Anthropic keeps answering and
 bills each request. Such an account is the very last resort. It takes traffic only while no other account can, and
@@ -24,7 +27,9 @@ from pathlib import Path
 from threading import Lock
 
 SESSION_CEILING = 90.0  # percent of the five-hour session at which an account steps back
-RESERVE_FLOOR = 30.0  # percent of a reserve account's week kept for when everything else is out
+RESERVE_FLOOR = 75.0  # percent of a reserve account's week that is never used
+RESERVE_MARGIN = 2.0  # a reserve stops this many points short of its floor
+RESERVE_LIMIT = 100 - RESERVE_FLOOR - RESERVE_MARGIN  # percent of its week a reserve may reach
 RESERVE_WINDOW_HOURS = 48
 RESERVE_PRIORITY = -100
 QUEUE_PRIORITY = 100  # first in line; each later account gets one less
@@ -84,17 +89,39 @@ _OVERAGE_IN_USE = re.compile(rb"^Anthropic-Ratelimit-Unified-Overage-In-Use:\s*t
 _OVERAGE_SHARE = re.compile(rb"^Anthropic-Ratelimit-Unified-Overage-Utilization:\s*([0-9.]+)\s*$", re.I | re.M)
 
 
-def billed(raw):
-    """Whether a Claude trace's upstream reply was billed as extra usage, and Anthropic's share of the monthly limit
-    used (0-1, None when not given). Only the reply headers are read, never a body that might quote them."""
+_WEEK_SHARE = re.compile(rb"^Anthropic-Ratelimit-Unified-7d-Utilization:\s*([0-9.]+)\s*$", re.I | re.M)
+_WEEK_RESET = re.compile(rb"^Anthropic-Ratelimit-Unified-7d-Reset:\s*([0-9]+)\s*$", re.I | re.M)
+
+
+def reply_headers(raw):
+    """The headers of a Claude trace's last upstream reply, never a body that might quote them; None without one."""
     raw = raw.encode("utf-8", "replace") if isinstance(raw, str) else raw
     start = raw.rfind(_RESPONSE)
     if start < 0 and not raw.startswith(_RESPONSE[1:]):
-        return False, None
+        return None
     start = max(start, 0)
     end = raw.find(b"\nBody:", start)
-    headers = raw[start:end if end >= 0 else start + 16384]
-    if not _OVERAGE_IN_USE.search(headers):
+    return raw[start:end if end >= 0 else start + 16384]
+
+
+def weekly_seen(raw):
+    """The weekly usage a Claude trace's reply reported, as (percent used, reset time), or None."""
+    headers = reply_headers(raw)
+    share = _WEEK_SHARE.search(headers) if headers else None
+    reset = _WEEK_RESET.search(headers) if share else None
+    if not reset:
+        return None
+    try:
+        return float(share.group(1)) * 100, datetime.fromtimestamp(int(reset.group(1)), timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def billed(raw):
+    """Whether a Claude trace's upstream reply was billed as extra usage, and Anthropic's share of the monthly limit
+    used (0-1, None when not given)."""
+    headers = reply_headers(raw)
+    if headers is None or not _OVERAGE_IN_USE.search(headers):
         return False, None
     share = _OVERAGE_SHARE.search(headers)
     try:
@@ -122,18 +149,23 @@ def hours(delta):
 
 
 def plan(accounts, now=None):
-    """Return {account id: {"priority", "position", "note", "pause", "out_until"}} for signed-in, enabled Claude accounts.
+    """Return {account id: {"priority", "position", "note", "pause", "out_until", "watch"}} for signed-in, enabled
+    Claude accounts.
 
     `position` counts from 1 for the queue and is None for accounts outside it. `pause` asks the hub to hold the
     account out of rotation altogether. `out_until` is when a limit that stops the account clears (ISO time; None
-    when it isn't stopped or the time is unknown).
+    when it isn't stopped or the time is unknown). `watch` asks for frequent usage reads: the head of the queue and
+    any reserve that can still take work.
 
     An account's `paid` entry, when present, is {"enabled", "used", "cap", "billing"}: whether Anthropic would bill
     it past its limits, dollars of extra usage this month, the hub's cap, and whether a response was just billed.
+    `weekly_seen`, when present, is the weekly percent used that its latest reply reported; a reserve goes by
+    whichever of that and its usage read is higher.
     """
     now = now or datetime.now(timezone.utc)
     far = now + timedelta(days=3650)
-    queue, held, standby, paid = [], [], [], []
+    queue, held, standby, gated, paid = [], [], [], [], []
+    watch = set()
     free = False  # some account other than a paid one can still answer
     out = {}  # account id -> when the limit that stops it clears, for accounts past a limit
     for account in accounts:
@@ -152,14 +184,23 @@ def plan(accounts, now=None):
         if bill.get("enabled") and (week_out or session_out or bill.get("billing")):
             paid.append((account, bill))
             continue
+        if account.get("reserve"):
+            seen = account.get("weekly_seen")
+            if isinstance(seen, (int, float)) and not isinstance(seen, bool) and seen > (weekly_used or 0):
+                weekly_used = float(seen)
+            if weekly_used is None or weekly_used >= RESERVE_LIMIT:
+                if account["id"] not in out:
+                    out[account["id"]] = weekly_reset
+                back = f" · back in {hours(weekly_reset - now)}" if weekly_reset else ""
+                gated.append((account, f"Held out · reserve keeps {RESERVE_FLOOR:.0f}% of its week, "
+                                       f"{100 - weekly_used:.0f}% left{back}" if weekly_used is not None
+                              else f"Held out · reserve usage unknown, so it can't be kept above {RESERVE_FLOOR:.0f}%"))
+                continue
         if not (week_out or session_out) and not cooling(account, now):
             free = True
         if account.get("reserve"):
-            if weekly_used is None:
-                standby.append((account, "Reserve · quota unknown"))
-            elif 100 - weekly_used <= RESERVE_FLOOR:
-                standby.append((account, f"Reserve · keeping the last {RESERVE_FLOOR:.0f}% of its week"))
-            elif weekly_reset is None or weekly_reset - now > timedelta(hours=RESERVE_WINDOW_HOURS):
+            watch.add(account["id"])
+            if weekly_reset is None or weekly_reset - now > timedelta(hours=RESERVE_WINDOW_HOURS):
                 when = weekly_reset - timedelta(hours=RESERVE_WINDOW_HOURS) if weekly_reset else None
                 standby.append((account, "Reserve · joins the queue in " + hours(when - now) if when
                                 else "Reserve · weekly reset unknown"))
@@ -186,6 +227,8 @@ def plan(accounts, now=None):
         result[account["id"]] = {"priority": max(1, HELD_PRIORITY - rank), "position": None, "note": note}
     for account, note in standby:
         result[account["id"]] = {"priority": RESERVE_PRIORITY, "position": None, "note": note}
+    for account, note in gated:
+        result[account["id"]] = {"priority": RESERVE_PRIORITY, "position": None, "note": note, "pause": True}
     for account, bill in paid:
         cap = float(bill.get("cap") or 0)
         used = float(bill.get("used") or 0)
@@ -206,6 +249,7 @@ def plan(accounts, now=None):
         serving = step["priority"] == PAID_PRIORITY and not step["pause"]
         back = None if serving else out.get(identifier)
         step["out_until"] = back.isoformat() if back else None
+        step["watch"] = step["position"] == 1 or identifier in watch
     return result
 
 
@@ -237,6 +281,11 @@ class ReserveFlags:
                 self.flags[name] = priority < 0
                 self._save()
             return self.flags[name]
+
+    def peek(self, name):
+        """The choice for a credential already seen, without recording one for a new credential."""
+        with self.lock:
+            return self.flags.get(name, False)
 
     def set(self, name, reserve):
         with self.lock:
