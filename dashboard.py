@@ -618,11 +618,12 @@ class Dashboard:
         self.alerts = Alerts(self.state)
         self.resets = BankedResets(self.proxy, self.state)
         self.reserve_flags = drain.ReserveFlags(self.state)
-        self.drain_head = set()  # Claude accounts at the front of the drain queue
+        self.drain_head = set()  # Claude accounts whose usage is read often: the head of the queue and live reserves
         self.held_out = drain.HeldOut(self.state)  # credentials switched off so they can't bill extra usage
         self.status_lock = Lock()  # one switch of a credential's disabled flag at a time: Pause or the drain
         self.paid_reads = {}  # Claude account id -> (time read, its extra-usage figures; see drain.paid_usage)
         self.billing_seen = {}  # credential name -> (time a reply was billed as extra usage, share of the limit used)
+        self.weekly_seen = {}  # credential name -> (weekly percent used its latest reply reported, when that week resets)
         self.paid_serving = set()  # credentials allowed to bill right now, as the very last resort
         self.quota_stale = set()  # accounts whose quota and resets are read again on the next pass
         self.inventory_changed = Event()
@@ -1019,6 +1020,8 @@ class Dashboard:
             for row in rows:
                 if row["provider"] == "claude":
                     row["paid"] = self.paid_state(row["id"], names[row["id"]], row["label"])
+                    percent, reset = self.weekly_seen.get(names[row["id"]], (None, None))
+                    row["weekly_seen"] = percent if reset and reset > datetime.now(timezone.utc) else None
             accounts = [dict(row) for row in rows]
         order = drain.plan(accounts)
         for row in accounts:
@@ -1057,7 +1060,7 @@ class Dashboard:
                                                                   "out_until": step["out_until"]})
                     if step["pause"]:
                         row.update(available=False, status="Held out")
-            self.drain_head = {identifier for identifier, step in order.items() if step["position"] == 1}
+            self.drain_head = {identifier for identifier, step in order.items() if step["watch"]}
             self.paid_serving = {names[identifier] for identifier, step in order.items()
                                  if step["priority"] == drain.PAID_PRIORITY and not step["pause"]}
 
@@ -1106,6 +1109,7 @@ class Dashboard:
             if reason:
                 self.remember_reason(trace["trace_id"], reason)
         self.note_billing(trace, raw)
+        self.note_weekly(trace, raw)
 
     def remember_reason(self, trace_id, reason):
         if len(self.error_reasons) >= ERROR_REASONS_KEPT:
@@ -1142,6 +1146,22 @@ class Dashboard:
                 self.inventory_changed.set()
         except Exception as error:  # never hold up the trace
             print(f"Billing check failed: {type(error).__name__}", file=sys.stderr, flush=True)
+
+    def note_weekly(self, trace, raw):
+        """Each Claude reply reports the account's weekly usage. A reserve that reaches its limit starts the next pass
+        now, so it's held out before its usage read catches up; see drain.py."""
+        try:
+            name = trace.get("account")
+            if trace.get("provider") != "claude" or not name:
+                return
+            seen = drain.weekly_seen(raw)
+            if seen is None:
+                return
+            self.weekly_seen[name] = seen
+            if seen[0] >= drain.RESERVE_LIMIT and self.reserve_flags.peek(name) and name not in self.held_out:
+                self.inventory_changed.set()
+        except Exception as error:  # never hold up the trace
+            print(f"Weekly usage check failed: {type(error).__name__}", file=sys.stderr, flush=True)
 
     def record_speeds(self, trace, raw, modified_ns):
         """Save a trace's per-turn speeds. A failure here never holds up the trace itself."""
@@ -1747,7 +1767,7 @@ class Dashboard:
             if account.get("requires_sign_in"):
                 issues.append({"kind": "sign_in_required", "severity": "warning", **details,
                                "message": f"{who} needs to sign in again."})
-            elif not account.get("available"):
+            elif not account.get("available") and account.get("status") != "Held out":  # held out on purpose
                 issues.append({"kind": "account_unavailable", "severity": "warning", **details,
                                "message": f"{who} is unavailable ({account.get('status') or 'unknown'})."})
         seats = [account for account in accounts if account["provider"] == "codex" and account.get("ultrafast")]

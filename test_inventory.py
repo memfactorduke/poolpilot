@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 from threading import Event, Lock, Thread
 import unittest
@@ -114,6 +115,7 @@ def collect_once(files, profiles=None, labels=None, quotas=None, bodies=None, co
     app.status_lock = Lock()
     app.paid_reads = {}
     app.billing_seen = {}
+    app.weekly_seen = {}
     app.paid_serving = set()
     app.proxy.quotas = quotas or {}
     app.proxy.bodies = bodies or {}
@@ -289,6 +291,48 @@ class InventoryTest(unittest.TestCase):
         self.assertTrue(app.inventory_changed.is_set())
         self.assertEqual(app.billing_seen['ai.json'][1], 0.5)
 
+    def test_a_reserve_past_a_quarter_of_its_week_is_held_out(self):
+        soon, later = '2099-01-01T00:00:00+00:00', '2099-01-03T00:00:00+00:00'
+        files = [claude_file('team.json', 't'), claude_file('main.json', 'm', priority=-100)]
+        quotas = {'t': {'Session': {'used': 10.0, 'reset': soon}, 'Weekly': {'used': 50.0, 'reset': soon}},
+                  'm': {'Weekly': {'used': 20.0, 'reset': later}}}
+        app, rows = collect_once(files, labels={'team.json': {'label': 'Team'}, 'main.json': {'label': 'Main'}},
+                                 quotas=quotas)
+        self.assertEqual(getattr(app.proxy, 'statuses', []), [])
+        self.assertTrue(rows['Main']['available'])
+        # A reply says Main has reached 22% before its next usage read does: the pass that follows holds it out.
+        app.weekly_seen['main.json'] = (22.0, datetime(2099, 1, 3, tzinfo=timezone.utc))
+        rows = run_pass(app)
+        self.assertEqual(app.proxy.statuses, [{'name': 'main.json', 'disabled': True}])
+        self.assertEqual((rows['Main']['status'], rows['Main']['available']), ('Held out', False))
+        self.assertTrue(rows['Main']['drain']['note'].startswith('Held out · reserve keeps 75% of its week'))
+        self.assertEqual(rows['Main']['drain']['out_until'], later)
+        self.assertNotIn(rows['Main']['id'], app.drain_head)
+        # A reading from a week that has since reset no longer counts.
+        app.weekly_seen['main.json'] = (23.0, datetime(2000, 1, 1, tzinfo=timezone.utc))
+        rows = run_pass(app)
+        self.assertEqual(app.proxy.statuses[-1], {'name': 'main.json', 'disabled': False})
+        self.assertFalse(rows['Main']['drain']['note'].startswith('Held out'))
+        self.assertNotIn('main.json', app.held_out)
+
+    def test_a_reserve_reply_at_its_limit_wakes_the_next_pass(self):
+        app, _ = collect_once([])
+        app.speeds_ready = False
+        app.reserve_flags.set('main.json', True)
+        reply = (b"=== API RESPONSE 1 ===\nStatus: 200\nHeaders:\nAnthropic-Ratelimit-Unified-7d-Reset: 4070908800\n"
+                 b"Anthropic-Ratelimit-Unified-7d-Utilization: %s\nBody:\n")
+        for account, share, wakes in (('main.json', b'0.21', False), ('team.json', b'0.9', False),
+                                      ('main.json', b'0.22', True)):
+            app.inventory_changed = Event()
+            app.on_trace({'provider': 'claude', 'account': account, 'status': 200, 'trace_id': 't'}, reply % share, 0)
+            self.assertEqual(app.inventory_changed.is_set(), wakes, (account, share))
+        self.assertAlmostEqual(app.weekly_seen['main.json'][0], 22.0)
+        # Once it's held out, late replies don't start pass after pass.
+        app.held_out.set('main.json', True)
+        app.inventory_changed = Event()
+        app.on_trace({'provider': 'claude', 'account': 'main.json', 'status': 200, 'trace_id': 't'}, reply % b'0.24', 0)
+        self.assertFalse(app.inventory_changed.is_set())
+
     def test_claude_drain_order_becomes_priorities(self):
         soon, later = '2099-01-01T00:00:00+00:00', '2099-01-03T00:00:00+00:00'
         files = [claude_file('late.json', 'l'), claude_file('soon.json', 's'), claude_file('main.json', 'm', priority=-100)]
@@ -300,7 +344,8 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(app.proxy.patches, [{'name': 'late.json', 'priority': 99}, {'name': 'soon.json', 'priority': 100}])
         self.assertEqual((rows['Soon']['drain']['position'], rows['Late']['drain']['position']), (1, 2))
         self.assertEqual(rows['Main']['priority'], -100)
-        self.assertEqual(app.drain_head, {rows['Soon']['id']})
+        # The head of the queue and a reserve that can still take work have their usage read often.
+        self.assertEqual(app.drain_head, {rows['Soon']['id'], rows['Main']['id']})
         # An unchanged order writes nothing.
         for file in files[:2]:
             file['priority'] = 100 if file['name'] == 'soon.json' else 99
