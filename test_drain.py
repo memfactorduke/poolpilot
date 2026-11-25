@@ -59,12 +59,12 @@ class DrainTest(unittest.TestCase):
     def test_reserve_never_uses_the_last_75_percent_of_its_week(self):
         # The user's rule (November 25): Main, the personal Ultra, may use 25% of its week and no more.
         self.assertEqual(drain.RESERVE_FLOOR, 75)
-        self.assertEqual(drain.RESERVE_LIMIT, 23)
-        for used, reset in ((22, 40), (22, 100)):
+        self.assertEqual(drain.RESERVE_LIMIT, 22)
+        for used, reset in ((21, 40), (21, 100)):
             order = drain.plan([claude('data', (26, 50)), claude('main', (used, reset), reserve=True)], NOW)
             self.assertFalse(order['main']['pause'])
             self.assertIsNone(order['main']['out_until'])
-        for used in (23, 71, 100):
+        for used in (22, 71, 100):
             order = drain.plan([claude('data', (26, 50)), claude('main', (used, 40), reserve=True)], NOW)
             self.assertEqual(positions(order), ['data'])
             self.assertTrue(order['main']['pause'])
@@ -95,7 +95,7 @@ class DrainTest(unittest.TestCase):
         self.assertFalse(drain.plan(pool, NOW)['main']['pause'])
 
     def test_a_reply_counts_before_the_next_usage_read(self):
-        order = drain.plan([claude('data', (26, 50)), claude('main', (20, 40), reserve=True, weekly_seen=23.0)], NOW)
+        order = drain.plan([claude('data', (26, 50)), claude('main', (20, 40), reserve=True, weekly_seen=22.0)], NOW)
         self.assertTrue(order['main']['pause'])
         # A lower figure from an older reply doesn't undo the usage read.
         order = drain.plan([claude('data', (26, 50)), claude('main', (24, 40), reserve=True, weekly_seen=10.0)], NOW)

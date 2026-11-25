@@ -28,7 +28,7 @@ from threading import Lock
 
 SESSION_CEILING = 90.0  # percent of the five-hour session at which an account steps back
 RESERVE_FLOOR = 75.0  # percent of a reserve account's week that is never used
-RESERVE_MARGIN = 2.0  # a reserve stops this many points short of its floor
+RESERVE_MARGIN = 3.0  # a reserve stops this many points short of its floor (Main climbed ~3% in its busiest 2 minutes)
 RESERVE_LIMIT = 100 - RESERVE_FLOOR - RESERVE_MARGIN  # percent of its week a reserve may reach
 RESERVE_WINDOW_HOURS = 48
 RESERVE_PRIORITY = -100

@@ -300,8 +300,8 @@ class InventoryTest(unittest.TestCase):
                                  quotas=quotas)
         self.assertEqual(getattr(app.proxy, 'statuses', []), [])
         self.assertTrue(rows['Main']['available'])
-        # A reply says Main has reached 23% before its next usage read does: the pass that follows holds it out.
-        app.weekly_seen['main.json'] = (23.0, datetime(2099, 1, 3, tzinfo=timezone.utc))
+        # A reply says Main has reached 22% before its next usage read does: the pass that follows holds it out.
+        app.weekly_seen['main.json'] = (22.0, datetime(2099, 1, 3, tzinfo=timezone.utc))
         rows = run_pass(app)
         self.assertEqual(app.proxy.statuses, [{'name': 'main.json', 'disabled': True}])
         self.assertEqual((rows['Main']['status'], rows['Main']['available']), ('Held out', False))
@@ -321,12 +321,12 @@ class InventoryTest(unittest.TestCase):
         app.reserve_flags.set('main.json', True)
         reply = (b"=== API RESPONSE 1 ===\nStatus: 200\nHeaders:\nAnthropic-Ratelimit-Unified-7d-Reset: 4070908800\n"
                  b"Anthropic-Ratelimit-Unified-7d-Utilization: %s\nBody:\n")
-        for account, share, wakes in (('main.json', b'0.22', False), ('team.json', b'0.9', False),
-                                      ('main.json', b'0.23', True)):
+        for account, share, wakes in (('main.json', b'0.21', False), ('team.json', b'0.9', False),
+                                      ('main.json', b'0.22', True)):
             app.inventory_changed = Event()
             app.on_trace({'provider': 'claude', 'account': account, 'status': 200, 'trace_id': 't'}, reply % share, 0)
             self.assertEqual(app.inventory_changed.is_set(), wakes, (account, share))
-        self.assertAlmostEqual(app.weekly_seen['main.json'][0], 23.0)
+        self.assertAlmostEqual(app.weekly_seen['main.json'][0], 22.0)
         # Once it's held out, late replies don't start pass after pass.
         app.held_out.set('main.json', True)
         app.inventory_changed = Event()
