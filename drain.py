@@ -181,10 +181,7 @@ def plan(accounts, now=None):
         if week_out or session_out:
             clears = [moment for moment, spent in ((weekly_reset, week_out), (session_reset, session_out)) if spent]
             out[account["id"]] = None if None in clears else max(clears)
-        if bill.get("enabled") and (week_out or session_out or bill.get("billing")):
-            paid.append((account, bill))
-            continue
-        if account.get("reserve"):
+        if account.get("reserve"):  # before paid extra usage: a reserve past its limit never serves, billed or not
             seen = account.get("weekly_seen")
             if isinstance(seen, (int, float)) and not isinstance(seen, bool) and seen > (weekly_used or 0):
                 weekly_used = float(seen)
@@ -196,6 +193,9 @@ def plan(accounts, now=None):
                                        f"{100 - weekly_used:.0f}% left{back}" if weekly_used is not None
                               else f"Held out · reserve usage unknown, so it can't be kept above {RESERVE_FLOOR:.0f}%"))
                 continue
+        if bill.get("enabled") and (week_out or session_out or bill.get("billing")):
+            paid.append((account, bill))
+            continue
         if not (week_out or session_out) and not cooling(account, now):
             free = True
         if account.get("reserve"):

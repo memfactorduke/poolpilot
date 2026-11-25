@@ -83,6 +83,13 @@ class DrainTest(unittest.TestCase):
         # A held reserve isn't an account that can answer, so a capped paid account becomes the last resort.
         pool[1] = claude('ai', (40, 50), (100, 2), paid={'enabled': True, 'used': 1.0, 'cap': 100})
         self.assertFalse(drain.plan(pool, NOW)['ai']['pause'])
+        # Extra usage switched on doesn't let a reserve past its limit serve either, whatever its paid cap.
+        pool[1] = claude('ai', (40, 50), (100, 2))
+        pool[2] = claude('main', (100, 40), reserve=True, paid={'enabled': True, 'used': 0.0, 'cap': 100})
+        order = drain.plan(pool, NOW)
+        self.assertTrue(order['main']['pause'])
+        self.assertEqual(order['main']['priority'], drain.RESERVE_PRIORITY)
+        self.assertTrue(order['main']['note'].startswith('Held out · reserve keeps 75% of its week'))
         # Its week resets: the stale reading no longer holds it.
         pool[2] = claude('main', (30, -0.1), reserve=True)
         self.assertFalse(drain.plan(pool, NOW)['main']['pause'])
