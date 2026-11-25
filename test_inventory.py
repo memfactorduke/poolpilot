@@ -169,6 +169,19 @@ class InventoryTest(unittest.TestCase):
             'Max': ('ultra', 10, True), 'Five': ('max', 5, True), 'Pro': ('pro', 1, True),
             'Down': ('', None, False), 'Premium': ('team_premium', 6.25, True), 'Standard': ('team', 1.25, True)})
 
+    def test_an_account_the_hub_holds_out_keeps_its_plan(self):
+        files = [claude_file('main.json', 'm', disabled=True)]
+        app, rows = collect_once(files, {'m': {'organization_type': 'claude_max',
+                                               'rate_limit_tier': 'default_claude_max_20x'}},
+                                 {'main.json': {'label': 'Main'}})
+        # Paused by the operator: not probed.
+        self.assertEqual(app.proxy.profile_calls, [])
+        # Switched off by the hub (the reserve floor, or paid extra usage): still probed, so its weight stays.
+        app.held_out.set('main.json', True)
+        rows = run_pass(app)
+        self.assertEqual(app.proxy.profile_calls, ['m'])
+        self.assertEqual((rows['Main']['plan'], rows['Main']['weight']), ('ultra', 10))
+
     def test_codex_plan_sets_account_weight(self):
         # After OpenAI's 2026-10-29 change: Pro $100 10x, Pro $200 20x, Pro $500 50x Plus.
         plans = {'plus': 'plus', 'pro100': 'prolite', 'pro200': 'pro', 'pro500': 'promax',

@@ -779,7 +779,9 @@ class Dashboard:
             if not file.get("name") or (file.get("provider") or file.get("type")) != "claude":
                 continue
             identifier = account_id(file)
-            if (file.get("auth_index") and not file.get("disabled") and not file.get("requires_sign_in")
+            # An account the hub holds out keeps its plan: the reserve is held out most of every week.
+            switched_on = not file.get("disabled") or file["name"] in self.held_out
+            if (file.get("auth_index") and switched_on and not file.get("requires_sign_in")
                     and now - cache.get(identifier, (float("-inf"), ""))[0] >= CLAUDE_PLAN_SECONDS):
                 jobs.append((identifier, file["auth_index"]))
 
