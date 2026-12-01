@@ -1665,6 +1665,25 @@ function historyEvent(event) {
   return labels[event.event] || event.event;
 }
 
+// What the provider said when it refused the token, and how the sign-out sits against earlier events.
+function signOutLines(event) {
+  const detail = event.detail;
+  if (event.event !== "sign_in_required" || !detail) return [];
+  const company = {codex: "OpenAI", claude: "Anthropic"}[event.provider] || "Provider";
+  const gap = (from) => {
+    const seconds = event.occurred_at - from;
+    return seconds < 60 ? `${Math.max(0, Math.round(seconds))} s` : span(seconds);
+  };
+  const said = [detail.message && `“${detail.message}”`, detail.code && `(${detail.code})`].filter(Boolean).join(" ");
+  const timing = [
+    detail.last_good_request_at && `last good request ${gap(detail.last_good_request_at)} before`,
+    detail.signed_in_at && `${gap(detail.signed_in_at)} after sign-in`,
+    detail.last_refresh_at && `${gap(detail.last_refresh_at)} after token renewal`,
+    detail.previous_sign_out_at && `${gap(detail.previous_sign_out_at)} after the previous sign-out`,
+  ].filter(Boolean);
+  return [said && `${company}: ${said}`, timing.length && timing.join(" · ").replace(/^./, (c) => c.toUpperCase())].filter(Boolean);
+}
+
 const SOURCES = {native: ["Mac app", "app"], menu: ["Mac menu", "menu"], web: ["Web UI", "globe"], proxy: ["Proxy", "hub"]};
 function isTokenUpdate(event) {
   return event.action === "observation" && !["sign_in_required", "sign_in_restored"].includes(event.event);
@@ -1754,7 +1773,7 @@ function renderTimeline() {
       marks.push(h("span", {class: "flag", text: `Needs sign-in · ${span(end - (signInSince(account)?.getTime() ?? since * 1000) / 1000)}`}));
     }
     for (const event of own) {
-      marks.push(h("span", {class: `ev ${eventTone(event)}`, vars: {"--x": position(event.occurred_at)}, title: `${historyEvent(event)} · ${when(toDate(event.occurred_at))}`}));
+      marks.push(h("span", {class: `ev ${eventTone(event)}`, vars: {"--x": position(event.occurred_at)}, title: [`${historyEvent(event)} · ${when(toDate(event.occurred_at))}`, ...signOutLines(event)].join("\n")}));
     }
     if (!own.length && !account.requires_sign_in) marks.push(h("span", {class: "empty-lane", text: timelineEvents ? "No events in this period" : ""}));
     return h("div", {class: "lane"},
@@ -1827,6 +1846,7 @@ function loadHistory(append) {
         const subs = [];
         if (event.expires_at && event.action === "observation" && event.event !== "access_token_expired") subs.push(`Access token expires ${when(toDate(event.expires_at))}`);
         if (event.expires_at && event.event === "started" && !finished) subs.push(`Sign-in window closes ${when(toDate(event.expires_at))}`);
+        subs.push(...signOutLines(event));
         if (Math.abs(event.observed_at - event.occurred_at) > 30) subs.push(`Observed ${when(toDate(event.observed_at))}`);
         const actionable = account?.requires_sign_in && latestRequired.get(event.account_id) === event.id && SIGN_IN_PROVIDERS.includes(account.provider);
         rows.push(h("tr", {dataset: {event: event.id}},

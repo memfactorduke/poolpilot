@@ -17,6 +17,23 @@ def timestamp(value):
         return None
 
 
+def refresh_cause(error):
+    """The provider's own code and message from the proxy's last failed token refresh."""
+    if not isinstance(error, dict):
+        return None
+    message = str(error.get('message') or '')
+    inner = {}
+    if '{' in message:
+        try:
+            inner = json.loads(message[message.index('{'):]).get('error') or {}
+        except (ValueError, AttributeError):
+            inner = {}
+    inner_code = inner.get('code') if isinstance(inner, dict) else None
+    code = error.get('code') or (inner_code if inner_code and not str(inner_code).startswith('[') else None)
+    text = inner.get('message') if isinstance(inner, dict) and inner.get('message') else message
+    return {'code': str(code)[:80] if code else None, 'http_status': error.get('http_status'), 'message': str(text)[:300]}
+
+
 class AuthHistory:
     def __init__(self, state):
         self.path = state / 'auth-history.sqlite3'
@@ -38,6 +55,8 @@ class AuthHistory:
                 CREATE TABLE IF NOT EXISTS observations (account_id TEXT PRIMARY KEY, data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value REAL NOT NULL);
             ''')
+            if 'detail' not in {row['name'] for row in db.execute('PRAGMA table_info(events)')}:
+                db.execute('ALTER TABLE events ADD COLUMN detail TEXT')
             db.execute("INSERT OR IGNORE INTO metadata VALUES ('tracking_started_at', ?)", (time.time(),))
             # An old process cannot confirm the outcome of its in-memory OAuth sessions.
             pending = db.execute("""
@@ -98,6 +117,7 @@ class AuthHistory:
                 since = old.get('sign_in_required_since') if old.get('requires_sign_in') else None
                 if required and not since:
                     since = timestamp(account.get('sign_in_required_at')) or now
+                cause = refresh_cause(account.get('refresh_error')) if required else None
                 current = {'access_token_expires_at': expiry, 'last_refresh': refreshed,
                            'requires_sign_in': required, 'sign_in_required_since': since if required else None}
                 events = []
@@ -116,6 +136,17 @@ class AuthHistory:
                 for event, occurred, version, expires in events:
                     self.insert(db, f'observation:{identifier}:{event}:{version}', occurred, identifier,
                                 account['provider'], account['label'], event, expires=expires)
+                if cause:
+                    # The flag can arrive a pass before the reason, so fill the reason in once it shows up.
+                    signed_in = db.execute('''SELECT max(occurred_at) FROM events WHERE account_id = ?
+                        AND event = 'completed' AND occurred_at <= ?''', (identifier, since)).fetchone()[0]
+                    previous_out = db.execute('''SELECT max(occurred_at) FROM events WHERE account_id = ?
+                        AND event = 'sign_in_required' AND occurred_at < ?''', (identifier, since)).fetchone()[0]
+                    detail = {**cause, 'last_good_request_at': timestamp(account.get('last_good_request_at')),
+                              'last_refresh_at': refreshed, 'signed_in_at': signed_in,
+                              'previous_sign_out_at': previous_out}
+                    db.execute('UPDATE events SET detail = ? WHERE event_key = ? AND detail IS NULL',
+                               (json.dumps(detail), f'observation:{identifier}:sign_in_required:{since}'))
                 db.execute('INSERT OR REPLACE INTO observations VALUES (?, ?)', (identifier, json.dumps(current)))
 
     def summary(self):
@@ -136,15 +167,21 @@ class AuthHistory:
     def alerts(self, since):
         """Sign-in changes worth telling someone about, recorded after `since`."""
         with self.connect() as db:
-            rows = db.execute('''SELECT id, occurred_at, observed_at, provider, label, event FROM events
+            rows = db.execute('''SELECT id, occurred_at, observed_at, provider, label, event, detail FROM events
                 WHERE observed_at > ? AND event IN ('sign_in_required', 'sign_in_restored', 'failed')
                 ORDER BY id DESC LIMIT 100''', (since,)).fetchall()
-            return [dict(row) for row in rows]
+            return [self.row(row) for row in rows]
 
     def events(self, account='', before=0):
         with self.connect() as db:
             rows = db.execute('''SELECT id, occurred_at, observed_at, account_id, provider, label,
-                event, action, source, expires_at FROM events
+                event, action, source, expires_at, detail FROM events
                 WHERE (? = '' OR account_id = ?) AND (? = 0 OR id < ?)
                 ORDER BY id DESC LIMIT 50''', (account, account, before, before)).fetchall()
-            return [dict(row) for row in rows]
+            return [self.row(row) for row in rows]
+
+    @staticmethod
+    def row(row):
+        result = dict(row)
+        result['detail'] = json.loads(result['detail']) if result.get('detail') else None
+        return result
