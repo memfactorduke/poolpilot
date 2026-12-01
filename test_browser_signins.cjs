@@ -43,7 +43,7 @@ const context = vm.createContext({
   accounts:() => list, sortAccounts:x => x, providerRank:() => 0, SIGN_IN_PROVIDERS:["codex","claude"],
   findAccount:id => list.find(account => account.id === id), glyph:() => null,
   h:(tag, props, ...children) => new Item(tag, props, children), icon:() => new Item("svg", {}, [new Item("use")]),
-  toDate:x => x, when:String, plural:(n, word) => `${n} ${word}${n === 1 ? "" : "s"}`,
+  toDate:x => x, when:String, span:seconds => `${Math.round(seconds / 3600)} h`, plural:(n, word) => `${n} ${word}${n === 1 ? "" : "s"}`,
   notice:message => notices.push(message),
   request:route => new Promise((resolve, reject) => requests.push({route, resolve, reject})),
 });
@@ -136,5 +136,13 @@ const watchdog = setTimeout(() => { console.error("Sign-ins tests did not comple
   requests.shift().resolve([]);
   await timeline;
   assert.equal(element("timeline").attrs["aria-busy"], undefined);
-  console.log("Sign-ins passed stable filters and rows, request coalescing, pagination, stale filters, filtered empty pages, failed-filter recovery, and timeline loading");
+  const signOut = {event:"sign_in_required", provider:"codex", occurred_at:100000, detail:{
+    code:"refresh_token_invalidated", http_status:401, message:"Your session has ended. Please log in again.",
+    last_good_request_at:99998, signed_in_at:100000 - 6 * 3600, last_refresh_at:100000 - 3600, previous_sign_out_at:null}};
+  assert.deepEqual([...context.signOutLines(signOut)], [
+    "OpenAI: “Your session has ended. Please log in again.” (refresh_token_invalidated)",
+    "Last good request 2 s before · 6 h after sign-in · 1 h after token renewal"]);
+  assert.deepEqual([...context.signOutLines({...signOut, detail:null})], []);
+  assert.deepEqual([...context.signOutLines({...signOut, event:"completed"})], []);
+  console.log("Sign-ins passed sign-out causes, stable filters and rows, request coalescing, pagination, stale filters, filtered empty pages, failed-filter recovery, and timeline loading");
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => clearTimeout(watchdog));

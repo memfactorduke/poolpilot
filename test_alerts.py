@@ -105,6 +105,14 @@ class AlertsTest(unittest.TestCase):
         self.alerts.record(feed(), now=160)
         self.assertEqual(self.reasons(200), [])
 
+    def test_issue_that_outlasted_its_grace_while_nobody_claimed_is_told_once_as_resolved(self):
+        # Sign-in is a warning (600 s grace). It stood 82 minutes while the bot couldn't reach the hub.
+        self.alerts.record(feed(issues=[SIGN_IN]), now=100)
+        self.alerts.record(feed(), now=100 + 82 * 60)
+        self.assertEqual(self.reasons(100 + 90 * 60), [("sign_in_required", "resolved")])
+        self.assertEqual(self.reasons(100 + 91 * 60), [])
+        self.assertEqual(self.alerts.pending(), [])
+
     def test_acknowledge_all_and_cursor(self):
         self.alerts.record(feed([error_event(100), error_event(101, 500)], cursor=101.5), now=110)
         self.alerts.claim(120)
@@ -132,14 +140,47 @@ class McpTest(unittest.TestCase):
                          {"poolpilot_check_alerts", "poolpilot_acknowledge", "poolpilot_list_alerts", "poolpilot_status"})
         self.assertEqual(replies[2]["error"]["code"], -32602)
 
-    def test_unreachable_hub_is_a_tool_error_not_a_crash(self):
+    def test_unreachable_hub_is_a_tool_error_that_keeps_the_underlying_error_and_timing(self):
         script = Path(__file__).resolve().parent / "poolpilot_mcp.py"
         message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "poolpilot_check_alerts", "arguments": {}}}
-        output = subprocess.run([sys.executable, "-I", str(script)], input=json.dumps(message) + "\n",
-                                capture_output=True, text=True, timeout=30, env={"POOLPILOT_URL": "http://127.0.0.1:9"}).stdout
-        result = json.loads(output)["result"]
+        run = subprocess.run([sys.executable, "-I", str(script)], input=json.dumps(message) + "\n",
+                             capture_output=True, text=True, timeout=30, env={"POOLPILOT_URL": "http://127.0.0.1:9"})
+        result = json.loads(run.stdout)["result"]
         self.assertTrue(result["isError"])
-        self.assertIn("Can't reach the PoolPilot hub", result["content"][0]["text"])
+        self.assertRegex(result["content"][0]["text"],
+                         r"Can't reach the PoolPilot hub at http://127.0.0.1:9 \(gave up after \d+\.\d\ds\): ConnectionRefusedError: ")
+        hub, tool = [json.loads(line) for line in run.stderr.splitlines()]
+        self.assertEqual((hub["event"], hub["method"], hub["path"]), ("hub", "POST", "/api/alerts/claim"))
+        self.assertTrue(hub["error"].startswith("ConnectionRefusedError: ") and isinstance(hub["ms"], int))
+        self.assertNotIn("status", hub)
+        self.assertEqual((tool["event"], tool["name"], tool["ok"]), ("tool", "poolpilot_check_alerts", False))
+
+    def test_hub_http_errors_keep_status_and_timing(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class Down(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(502)
+                self.send_header("Content-Length", "11")
+                self.end_headers()
+                self.wfile.write(b"Bad Gateway")
+
+            def log_message(self, *_):
+                pass
+
+        hub = HTTPServer(("127.0.0.1", 0), Down)
+        threading.Thread(target=hub.serve_forever, daemon=True).start()
+        self.addCleanup(hub.server_close)
+        self.addCleanup(hub.shutdown)
+        script = Path(__file__).resolve().parent / "poolpilot_mcp.py"
+        message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "poolpilot_check_alerts", "arguments": {}}}
+        run = subprocess.run([sys.executable, "-I", str(script)], input=json.dumps(message) + "\n", capture_output=True,
+                             text=True, timeout=30, env={"POOLPILOT_URL": f"http://127.0.0.1:{hub.server_port}"})
+        self.assertRegex(json.loads(run.stdout)["result"]["content"][0]["text"],
+                         r"^PoolPilot hub answered HTTP 502 after \d+\.\d\ds: Bad Gateway$")
+        line = json.loads(run.stderr.splitlines()[0])
+        self.assertEqual((line["status"], line["error"]), (502, "Bad Gateway"))
 
 
 class McpHttpTest(unittest.TestCase):
@@ -157,7 +198,10 @@ class McpHttpTest(unittest.TestCase):
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
         script = Path(__file__).resolve().parent / "poolpilot_mcp.py"
-        server = subprocess.Popen([sys.executable, "-I", str(script), "--http", str(port)],
+        log_path = Path(directory.name) / "mcp.log"
+        log_file = open(log_path, "w")
+        self.addCleanup(log_file.close)
+        server = subprocess.Popen([sys.executable, "-I", str(script), "--http", str(port)], stderr=log_file,
                                   env={"POOLPILOT_URL": "http://127.0.0.1:9", "POOLPILOT_MCP_TOKEN_FILE": str(token_file)})
         self.addCleanup(server.wait)
         self.addCleanup(server.terminate)
@@ -185,6 +229,21 @@ class McpHttpTest(unittest.TestCase):
         self.assertEqual(post("/mcp/wrong", initialize)[0], 404)
         self.assertEqual(post("/mcp", initialize)[0], 404)
         self.assertEqual(post("/", initialize)[0], 404)
+        self.assertEqual(post(f"/mcp/{token}", {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                                "params": {"name": "poolpilot_list_alerts", "arguments": {}}},
+                              {"X-Forwarded-For": "203.0.113.7", "Tailscale-Funnel-Request": "?1"})[0], 200)
+
+        lines = [json.loads(line) for line in log_path.read_text().splitlines()]
+        self.assertNotIn(token, log_path.read_text())
+        requests = [line for line in lines if line["event"] == "request"]
+        self.assertEqual([(line["http"], line["rpc"]) for line in requests],
+                         [(200, "initialize"), (200, "tools/list"), (202, "notifications/initialized"),
+                          (200, "tools/call:poolpilot_list_alerts")])
+        self.assertEqual((requests[-1]["client"], requests[-1]["funnel"]), ("203.0.113.7", True))
+        hub = next(line for line in lines if line["event"] == "hub")
+        self.assertEqual((hub["path"], hub["error"].split(":")[0]), ("/api/alerts", "ConnectionRefusedError"))
+        # Three wrong-secret requests inside a minute make one log line.
+        self.assertEqual([line["count"] for line in lines if line["event"] == "rejected"], [1])
 
 
 if __name__ == "__main__":

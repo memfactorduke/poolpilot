@@ -1,7 +1,11 @@
+import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from threading import Lock
 
-from dashboard import Dashboard, account_id, client_app
+from dashboard import Dashboard, account_id, client_app, load_devices
 
 
 class FakeDB:
@@ -23,6 +27,50 @@ def dashboard(db, names=None, config=None):
     app.tailnet_names = names or {}
     app.tailnet_checked = float("inf")  # never shell out in tests
     return app
+
+
+class DeviceNamesTest(unittest.TestCase):
+    """Machine names outlive the tailnet: every device ever seen is saved on the hub."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.cli = self.root / "tailscale"
+        self.app = dashboard(None, config={"tailscale_cli": str(self.cli)})
+        self.app.devices_file = self.root / "devices.json"
+        self.app.tailnet_names = load_devices(self.app.devices_file)
+
+    def tailscale(self, peers=None, fails=False):
+        status = {"Self": {"HostName": "OpenClaw's Mac mini", "OS": "macOS", "TailscaleIPs": ["100.80.31.98"]},
+                  "Peer": {key: {"HostName": name, "OS": "macOS", "TailscaleIPs": [address]}
+                           for key, (name, address) in enumerate(peers or [])}}
+        self.cli.write_text("#!/bin/sh\n" + ("exit 1\n" if fails else f"cat <<'END'\n{json.dumps(status)}\nEND\n"))
+        os.chmod(self.cli, 0o755)
+        self.app.tailnet_checked = float("-inf")
+        return self.app.tailnet()
+
+    def test_a_device_that_leaves_the_tailnet_keeps_its_name_across_restarts(self):
+        names = self.tailscale([("Mem's Mac Studio", "100.77.42.88")])
+        self.assertEqual(names["100.77.42.88"]["name"], "Mem's Mac Studio")
+        self.assertTrue(names["100.80.31.98"]["self"])
+        self.assertEqual(json.loads(self.app.devices_file.read_text())["100.77.42.88"],
+                         {"name": "Mem's Mac Studio", "os": "macOS"})
+
+        self.assertEqual(self.tailscale([])["100.77.42.88"]["name"], "Mem's Mac Studio")  # removed from the tailnet
+        self.assertEqual(self.tailscale(fails=True)["100.77.42.88"]["name"], "Mem's Mac Studio")  # Tailscale gone
+
+        self.app.tailnet_names = load_devices(self.app.devices_file)  # a restart reads the saved names
+        self.app.tailnet_checked = float("inf")
+        self.assertEqual(self.app.device("100.77.42.88", "claude-cli/2")["name"], "Mem's Mac Studio")
+        self.assertFalse(self.app.device("100.80.31.98", "claude-cli/2")["self"])  # saved names never claim to be the hub
+
+    def test_a_renamed_device_takes_its_new_name_and_a_damaged_file_is_ignored(self):
+        self.tailscale([("old-name", "100.77.42.88")])
+        self.assertEqual(self.tailscale([("Mem's Mac Studio", "100.77.42.88")])["100.77.42.88"]["name"], "Mem's Mac Studio")
+        self.app.devices_file.write_text("{not json")
+        self.assertEqual(load_devices(self.app.devices_file), {})
+        self.assertEqual(load_devices(self.root / "missing.json"), {})
 
 
 class RoutingTest(unittest.TestCase):
@@ -53,7 +101,9 @@ class RoutingTest(unittest.TestCase):
         handle = account_id({"name": seat})
         self.assertEqual(result["window"], "24h")
         self.assertIn("INTERVAL 86400 SECOND", db.sql[0])
+        self.assertIn("countIf(status >= 400 AND NOT (status = 404 AND model = '' AND provider = '')) AS errors", db.sql[0])
         self.assertIn("1800", db.sql[1])
+        self.assertIn("countIf(status >= 400 AND NOT (status = 404 AND model = '' AND provider = '')) AS errors", db.sql[1])
         self.assertEqual(result["total"], 22)
         self.assertEqual(result["hub_device"], "OpenClaw's Mac mini")
         self.assertEqual(result["current"], {"codex": handle})

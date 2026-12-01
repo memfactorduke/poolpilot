@@ -174,6 +174,11 @@ class EventsTest(unittest.TestCase):
         self.assertEqual([(issue["kind"], issue["provider"]) for issue in issues], [("provider_down", "codex")])
         self.assertEqual(issues[0]["message"], "Codex has every account paused, so Codex requests are failing.")
 
+    def test_an_account_the_hub_holds_out_on_purpose_raises_no_issue(self):
+        app = dashboard(accounts=[account("Main", provider="claude", available=False, status="Held out"),
+                                  account("ai", provider="claude"), account("IB-AI")])
+        self.assertEqual(app.open_issues(app.snapshot), [])
+
     def test_cursor_is_bounded_to_a_week_and_queries_ingestion_time(self):
         app = dashboard()
         feed = app.events(0, 100000)
