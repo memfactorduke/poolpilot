@@ -262,6 +262,9 @@ a.btn{cursor:pointer}
 .rst{display:inline-flex;align-items:center;gap:2px;height:16px;padding:0 4px 0 3px;border-radius:4px;background:var(--sunk);color:var(--text-2);font-size:10px;font-weight:600;flex:none}
 .rst svg{width:10px;height:10px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .rst.hot{background:var(--accent-soft);color:var(--accent)}
+.rst.fab{padding:0 4px;letter-spacing:.02em}
+.fab-effect{display:block;margin-top:2px}
+.fab-effect.idle{font-style:italic}
 .chip{display:inline-flex;align-items:center;height:16px;padding:0 5px;border-radius:4px;font-size:10.5px;font-weight:500;flex:none;white-space:nowrap}
 .chip.limit{background:var(--amber-soft);color:var(--amber-text)}
 .chip.reserve{background:var(--sunk);color:var(--text-2);box-shadow:inset 0 0 0 1px var(--line-2)}

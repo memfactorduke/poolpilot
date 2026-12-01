@@ -29,7 +29,7 @@ from reauth import Reauth, ReauthError
 from model_policy import ModelPolicy, excluded
 from auth_history import AuthHistory
 from alerts import Alerts
-from resets import CLAUDE_STATUS_URL, BankedResets, claude_grants, summary as reset_summary
+from resets import CLAUDE_STATUS_URL, BankedResets, claude_grants, fable_grants, fable_summary, summary as reset_summary
 import drain
 import speed_check
 
@@ -944,6 +944,7 @@ class Dashboard:
                                  "models": model_ids,
                                  "quota": old[1],
                                  "resets": self.resets.summary_for(identifier) if provider in ("codex", "claude") else None,
+                                 "fable_resets": self.resets.fable_for(identifier) if provider == "claude" else None,
                                  'requires_sign_in': requires_sign_in,
                                  'access_token_expires_at': file.get('access_token_expires_at'),
                                  'last_refresh': file.get('last_refresh'),
@@ -995,11 +996,13 @@ class Dashboard:
                             if (provider == "claude" and isinstance(body, dict) and "cedar_ember" in body
                                     and isinstance(body["cedar_ember"], (dict, type(None)))):
                                 self.resets.remember(identifier, reset_summary(claude_grants(body)), now)
+                                self.resets.remember_fable(identifier, fable_summary(fable_grants(body)))
                     with self.lock:
                         for row in rows:
                             row["quota"] = quota_cache.get(row["id"], (0, {}))[1]
                             if row["provider"] == "claude":
                                 row["resets"] = self.resets.summary_for(row["id"])
+                                row["fable_resets"] = self.resets.fable_for(row["id"])
                 if reset_jobs:
                     with ThreadPoolExecutor(max_workers=3) as pool:
                         list(pool.map(lambda job: self.resets.poll(*job[:3], now, job[3]), reset_jobs))
@@ -1412,23 +1415,31 @@ class Dashboard:
                 return {"id": identifier, "paused": paused, "settle": target}
         raise KeyError(identifier)
 
-    def use_reset(self, identifier):
-        """Redeem one of a Codex or Claude account's banked usage resets, then read its quota again."""
+    def use_reset(self, identifier, kind=None):
+        """Redeem one of a Codex or Claude account's banked usage resets, then read its quota again.
+
+        kind "fable" spends one of a Claude account's Fable resets; anything else must be absent or "standard"."""
+        if kind not in (None, "standard", "fable"):
+            raise ValueError("kind must be standard or fable")
         record = self.resolve_account(identifier)
         label = record["label"]
         provider = record.get("provider") or record.get("type")
         if provider not in ("codex", "claude"):
             raise ReauthError(400, "Only Codex and Claude accounts have banked resets.")
+        if kind == "fable" and provider != "claude":
+            raise ReauthError(400, "Only Claude accounts have Fable resets.")
         if record.get("requires_sign_in") or not record.get("auth_index"):
             raise ReauthError(409, f"Sign in to {label} again before using a reset.")
         upstream_id = ((record.get("id_token") or {}).get("chatgpt_account_id")
                        or self.labels.get(record["name"], {}).get("account_id"))
-        result = self.resets.redeem(identifier, label, record["auth_index"], upstream_id, provider)
+        result = self.resets.redeem(identifier, label, record["auth_index"], upstream_id, provider, kind == "fable")
         with self.lock:
             self.quota_stale.add(identifier)
             for row in self.snapshot["accounts"]:
                 if row["id"] == identifier:
                     row["resets"] = self.resets.summary_for(identifier)
+                    if provider == "claude":
+                        row["fable_resets"] = self.resets.fable_for(identifier)
         return {"id": identifier, **result, "settle": self.recollect()}
 
     def trace_list(self, query):
@@ -2170,7 +2181,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             match = re.fullmatch(r"/api/accounts/([0-9a-f]{24})/reset", self.path)
             if match:
-                self.respond(200, self.app.use_reset(match[1]))
+                self.respond(200, self.app.use_reset(match[1], body.get("kind")))
                 return
             owner = self.headers.get('Tailscale-User-Login', '').casefold()
             if self.path == '/api/accounts/add':
@@ -2200,6 +2211,7 @@ class Handler(BaseHTTPRequestHandler):
                         "paused must be boolean": "The paused setting must be true or false.",
                         "invalid fallback setting": "The Ultrafast fallback setting must be true or false.",
                         "show_fable must be boolean": "The Fable limit setting must be true or false.",
+                        "kind must be standard or fable": "The reset kind must be standard or fable.",
                         "no policy file configured": "Configure a tier policy file before changing fallback settings.",
                         "no Ultrafast credential in the policy": "Configure an Ultrafast account in the tier policy first.",
                         "Invalid provider": "Provide a model provider.", "ids or all required": "Provide alert ids or set all to true."}

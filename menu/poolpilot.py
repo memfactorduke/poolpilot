@@ -80,6 +80,27 @@ def show_fable(snapshot):
     return not (isinstance(display, dict) and display.get('show_fable') is False)
 
 
+def fable_resets(snapshot, identifier):
+    """A Claude seat's Fable resets from the hub's last read: (count, soonest expiry, what one would refill now).
+
+    A Fable reset refills the Fable cap and returns what Fable used to the week; on Team seats it also clears the
+    5-hour window. A figure the hub doesn't have counts as having use; the hub checks live figures before claiming."""
+    row = next((row for row in snapshot.get('accounts') or [] if isinstance(row, dict) and row.get('id') == identifier), None)
+    resets = (row or {}).get('fable_resets') or {}
+    count = resets.get('available') if isinstance(resets.get('available'), int) else 0
+    if not count or row.get('requires_sign_in') or row.get('disabled') or row.get('paused'):
+        return 0, None, []
+    quota = row.get('quota') or {}
+
+    def spent(key):
+        used = (quota.get(key) or {}).get('used') if key else None
+        return not isinstance(used, (int, float)) or used > 0
+    refills = ['fable'] if spent(next((key for key in quota if FABLE.match(key)), None)) else []
+    if resets.get('clears_session') and spent('Session'):
+        refills.append('session')
+    return count, mb.parse_time(reset_time(resets.get('next_expiry'))), refills
+
+
 def seat_record(row, fable=True):
     week = quota_window(row, 'Weekly', 10080)
     short = quota_window(row, 'Session', 300)
@@ -414,6 +435,21 @@ class PoolController(mb.Controller):
             image = mb.NSImage.imageWithSystemSymbolName_accessibilityDescription_('arrow.counterclockwise.circle', None)
             if image is not None:
                 reset.setImage_(image)
+        fable_count, fable_expiry, refills = fable_resets(hub.snapshot, seat.name) if seat.provider == 'claude' else (0, None, [])
+        if fable_count:
+            expiry = f', next expires {mb.fmt_day(fable_expiry)}' if fable_expiry else ''
+            title = (f'Use Fable reset… ({fable_count} left{expiry})' if refills
+                     else f'Fable reset: nothing to refill ({fable_count} left)')
+            fable = menu.addItemWithTitle_action_keyEquivalent_(title, 'resetSeatFable:', '')
+            fable.setTarget_(self)
+            fable.setRepresentedObject_(seat.name)
+            fable.setEnabled_(bool(refills))
+            fable.setToolTip_('Refills the Fable limit and returns what Fable used this week to the weekly limit'
+                              + (', and resets the 5-hour window' if 'session' in refills else '') + '.' if refills
+                              else 'No Fable used this week, so a Fable reset would give nothing back.')
+            image = mb.NSImage.imageWithSystemSymbolName_accessibilityDescription_('arrow.counterclockwise.circle', None)
+            if image is not None:
+                fable.setImage_(image)
         if seat.provider in {'codex', 'claude'}:
             login = menu.addItemWithTitle_action_keyEquivalent_('Reauthenticate…', 'reauthenticateSeat:', '')
             login.setTarget_(self)
@@ -451,18 +487,44 @@ class PoolController(mb.Controller):
         self.background(lambda: request(f'api/accounts/{identifier}/pause', {'paused': not bool(paused)}),
                         'Resuming…' if paused else 'Pausing…', 'Account resumed' if paused else 'Account paused')
 
+    def resetSeatFable_(self, sender):
+        identifier = str(sender.representedObject())
+        seat = next((s for s in (self.model.seats if self.model else []) if s.name == identifier), None)
+        label = seat.label if seat else 'This account'
+        count, expiry, refills = fable_resets(hub.snapshot, identifier)
+        if not count or not refills:
+            return
+        alert = mb.NSAlert.alloc().init()
+        alert.setMessageText_(f'Use a Fable reset on {label}?')
+        session = ' Its 5-hour window resets too.' if 'session' in refills else ''
+        alert.setInformativeText_(
+            f'{label}\u2019s Fable limit goes back to full and what Fable used this week returns to its weekly limit. '
+            f'The weekly reset day stays the same.{session} This uses 1 of {count} Fable reset{"s" if count != 1 else ""}'
+            f'{f", the soonest expiring {mb.fmt_day(expiry)}" if expiry else ""}.')
+        alert.addButtonWithTitle_('Use Fable Reset')
+        alert.addButtonWithTitle_('Cancel')
+        self.popover.performClose_(None)
+        mb.activate_app()
+        if alert.runModal() != mb.NSAlertFirstButtonReturn:
+            return
+        self.redeem(identifier, label, {'kind': 'fable'})
+
     def resetSeat_(self, sender):
         identifier = str(sender.representedObject())
         seat = next((s for s in (self.model.seats if self.model else []) if s.name == identifier), None)
         label = seat.label if seat else 'This account'
         if not self.confirm_reset(seat, label):
             return
+        self.redeem(identifier, label, {})
+
+    @mb.objc.python_method
+    def redeem(self, identifier, label, body):
         self.say(f'Resetting {label}…')
 
         def work():
             try:
                 # Redeeming waits on chatgpt.com or api.anthropic.com, which can take a while; the hub retries once.
-                result = request(f'api/accounts/{identifier}/reset', {}, timeout=90)
+                result = request(f'api/accounts/{identifier}/reset', body, timeout=90)
                 message = result.get('message') or f'{label} is back to full usage.'
             except HTTPError as error:
                 message = hub_error(error)

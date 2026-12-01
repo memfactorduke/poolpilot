@@ -64,7 +64,7 @@ function saveModelPreferences() {
 // `kept`: models switched under the On or Off filter stay listed until the filter changes, so a row never vanishes under the pointer.
 const modelView = {...loadModelPreferences(), scroll: new Map(), fallback: null, kept: new Set()};
 const activityCache = new Map();
-let resetArmed = null; // {id, until}: the reset button asks once more before it spends a credit
+let resetArmed = null; // {id, kind, until}: a reset button asks once more before it spends a credit
 let resetBusy = null;
 const pendingReserve = new Map(); // account id -> reserve, shown while the move is on its way to the hub
 const pendingPause = new Map(); // account id -> paused, shown while the change is on its way to the hub
@@ -752,6 +752,7 @@ function accountNode(account) {
   h("div", {class: "acct-top"}, h("span", {class: `sdot ${state}`}), h("span", {class: "acct-name", text: account.label}),
     account.ultrafast ? h("span", {class: "uf", title: "Ultrafast account"}, icon("bolt", "")) : null,
     bankedResets(account) && !["signin", "paused"].includes(state) ? h("span", {class: `rst${state === "limit" ? " hot" : ""}`, title: resetTitle(account)}, icon("reset", ""), String(bankedResets(account).available)) : null,
+    fableResets(account) && fableShown() && !["signin", "paused"].includes(state) ? h("span", {class: `rst fab${fableRefills(account).length ? " hot" : ""}`, title: fableTitle(account)}, "F", String(fableResets(account).available)) : null,
     chip ? h("span", {class: `chip ${state}`, text: chip}) : null,
     plan ? h("span", {class: "acct-plan", text: plan}) : null),
   body);
@@ -1148,6 +1149,7 @@ function renderInspector() {
     icon("archive", "i sm"), account.reserve ? "Move to regular" : "Move to reserve") : null;
   const openHistory = () => { historyQuery = account.id; historyPaged = false; };
   const resetButton = bankedResets(account) && !["signin", "paused"].includes(state) ? resetControl(account, state) : null;
+  const fableButton = fableResets(account) && !["signin", "paused"].includes(state) ? fableResetControl(account) : null;
   const paused = isPaused(account);
   const pauseButton = h("button", {class: "btn", type: "button", id: `inspector-${account.id}-pause`, "aria-pressed": String(paused),
     "aria-busy": pendingPause.has(account.id) ? "true" : null, disabled: pendingPause.has(account.id), onclick: () => togglePause(account.id)},
@@ -1177,6 +1179,7 @@ function renderInspector() {
             : expiry ? h("span", {class: expiry < new Date() ? "bad-text" : ""}, `${expiry < new Date() ? "Expired" : "Expires"} ${when(expiry)} · `, poolTime(expiry)) : h("span", {class: "muted", text: "Unknown"})),
           canSignIn ? [h("dt", {text: "Sign-ins · 30 days"}), h("dd", {class: "num", text: String(account.auth?.reauth_count_30d ?? 0)})] : null,
           ["codex", "claude"].includes(account.provider) ? [h("dt", {text: "Banked resets"}), h("dd", {}, resetLine(account))] : null,
+          account.provider === "claude" ? [h("dt", {text: "Fable resets"}), h("dd", {}, fableLine(account))] : null,
           account.ultrafast_check?.checked_at ? [h("dt", {text: "Ultrafast check"}), h("dd", {},
             h("span", {class: ultrafastDelivered(account) ? "" : "bad-text", text: `${ultrafastDelivered(account) ? "Delivered" : "Not delivered"}: ${Math.round(account.ultrafast_check.tok_s ?? 0)} tokens a second`}),
             ` · ${when(new Date(account.ultrafast_check.checked_at * 1000))}`)] : null,
@@ -1202,6 +1205,7 @@ function renderInspector() {
         h("div", {id: "inspector-activity"}, activityList(account.id))) : null),
     h("div", {class: "insp-f"},
       resetButton,
+      fableButton,
       canSignIn ? h("button", {class: `btn ${state === "signin" ? "primary" : ""}`.trim(), type: "button", id: `inspector-${account.id}-signin`, onclick: () => openSignIn(account)}, icon("key", "i sm"), "Sign in again") : null,
       reserveButton,
       pauseButton,
@@ -1267,32 +1271,89 @@ function resetLine(account) {
   return [h("span", {class: "num", text: String(resets.available)}), day ? h("span", {class: "muted", title: `The soonest expires ${when(expiry)}`, text: `next expires ${day}`}) : null];
 }
 
+function fableResets(account) {
+  return account.provider === "claude" && account.fable_resets?.available > 0 ? account.fable_resets : null;
+}
+
+// What a Fable reset would give back now, from the account's last usage read: the Fable cap and, on Team seats, the
+// 5-hour window. The hub checks Anthropic's live figures again before it claims one.
+function fableRefills(account) {
+  const resets = fableResets(account);
+  if (!resets) return [];
+  const used = (name) => Number(account.quota?.[name]?.used ?? NaN);
+  const fable = Object.keys(account.quota ?? {}).find(isFable);
+  const refills = [];
+  if (!fable || !(used(fable) <= 0)) refills.push("fable");
+  if (resets.clears_session && !(used("Session") <= 0)) refills.push("session");
+  return refills;
+}
+
+function fableEffect(account) {
+  const refills = fableRefills(account);
+  const fable = Object.keys(account.quota ?? {}).find(isFable);
+  const fableUsed = fable ? Math.round(Number(account.quota[fable].used)) : null;
+  if (!refills.length) return fableResets(account)?.clears_session ? "Nothing to refill: no Fable used this week and the 5-hour window isn't spent" : "Nothing to refill: no Fable used this week";
+  const parts = [];
+  if (refills.includes("fable")) parts.push(`refills Fable${Number.isFinite(fableUsed) ? ` (${fableUsed}% used)` : ""} and returns what Fable used to the week`);
+  if (refills.includes("session")) parts.push("resets the 5-hour window");
+  return parts.join(", ");
+}
+
+function fableTitle(account) {
+  const resets = fableResets(account);
+  const expiry = toDate(resets.next_expiry);
+  return `${plural(resets.available, "Fable reset")}${expiry ? `, the soonest expires ${when(expiry)}` : ""}. Using one ${fableEffect(account).replace(/^Nothing/, "would do nothing now. Nothing")}.`;
+}
+
+function fableLine(account) {
+  const resets = fableResets(account);
+  if (!resets) return h("span", {class: "muted", text: account.fable_resets ? "None" : "Not read yet"});
+  const expiry = toDate(resets.next_expiry);
+  const day = expiry?.toLocaleDateString(undefined, {month: "short", day: "numeric"});
+  return [h("span", {class: "num", text: String(resets.available)}), day ? h("span", {class: "muted", title: `The soonest expires ${when(expiry)}`, text: `next expires ${day}`}) : null,
+    h("span", {class: `muted fab-effect${fableRefills(account).length ? "" : " idle"}`, text: fableEffect(account)})];
+}
+
+function fableResetControl(account) {
+  const resets = fableResets(account);
+  const useful = fableRefills(account).length > 0;
+  const armed = resetArmed?.id === account.id && resetArmed.kind === "fable" && resetArmed.until > Date.now();
+  const busy = resetBusy === account.id;
+  return h("button", {
+    class: `btn reset fable${armed ? " primary" : ""}`, type: "button", id: `inspector-${account.id}-fable-reset`,
+    title: useful ? `Uses 1 of ${plural(resets.available, "Fable reset")}: ${fableEffect(account)}. Your weekly reset day stays the same.` : fableEffect(account),
+    disabled: Boolean(resetBusy) || !useful, "aria-busy": busy ? "true" : null, onclick: () => useReset(account, "fable"),
+  }, icon("reset", "i sm"), busy ? "Resetting…" : resetBusy ? "Reset in progress…" : !useful ? `Fable reset: nothing to refill (${resets.available})`
+    : armed ? `Confirm: use 1 of ${plural(resets.available, "Fable reset")}` : `Use Fable reset (${resets.available})`);
+}
+
 function resetControl(account, state) {
   const resets = bankedResets(account);
-  const armed = resetArmed?.id === account.id && resetArmed.until > Date.now();
+  const armed = resetArmed?.id === account.id && resetArmed.kind === "standard" && resetArmed.until > Date.now();
   const busy = resetBusy === account.id;
   const button = h("button", {
     class: `btn reset${armed || state === "limit" ? " primary" : ""}`, type: "button", id: `inspector-${account.id}-reset`,
     title: `Puts ${account.label}'s usage limits back to full now. Uses 1 of ${plural(resets.available, "banked reset")}; it never buys one.`,
-    disabled: Boolean(resetBusy), "aria-busy": busy ? "true" : null, onclick: () => useReset(account),
+    disabled: Boolean(resetBusy), "aria-busy": busy ? "true" : null, onclick: () => useReset(account, "standard"),
   }, icon("reset", "i sm"), busy ? "Resetting…" : resetBusy ? "Reset in progress…" : armed ? `Confirm: use 1 of ${resets.available}` : `Use reset (${resets.available})`);
   return button;
 }
 
-async function useReset(account) {
+async function useReset(account, kind = "standard") {
   if (resetBusy) return;
-  if (!(resetArmed?.id === account.id && resetArmed.until > Date.now())) {
-    resetArmed = {id: account.id, until: Date.now() + 5000};
+  if (!(resetArmed?.id === account.id && resetArmed.kind === kind && resetArmed.until > Date.now())) {
+    const armed = resetArmed = {id: account.id, kind, until: Date.now() + 5000};
     renderInspector();
-    setTimeout(() => { if (resetArmed?.id === account.id && resetArmed.until <= Date.now()) { resetArmed = null; renderInspector(); } }, 5100);
+    setTimeout(() => { if (resetArmed === armed) { resetArmed = null; renderInspector(); } }, 5100);
     return;
   }
   resetArmed = null;
   resetBusy = account.id;
   renderInspector();
   try {
-    const result = await request(`/api/accounts/${account.id}/reset`, {}, 90000);
-    notice(`${result.message} ${result.available ? `${plural(result.available, "banked reset")} left.` : "No banked resets left."}`, "success");
+    const result = await request(`/api/accounts/${account.id}/reset`, kind === "fable" ? {kind} : {}, 90000);
+    const noun = kind === "fable" ? "Fable reset" : "banked reset";
+    notice(`${result.message} ${result.available ? `${plural(result.available, noun)} left.` : `No ${noun}s left.`}`, "success");
     await settle(result.settle);
   } catch (error) { notice(error); }
   finally { resetBusy = null; renderInspector(); }

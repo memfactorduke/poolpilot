@@ -215,6 +215,37 @@ class InventoryTest(unittest.TestCase):
         app.proxy.bodies = {'a': {'cedar_ember': {'eligible': True, 'grants': [grant], 'next_grant_id': 'grant_1'}}}
         rows = run_pass(app)
         self.assertEqual(rows['Team']['resets'], {'available': 2, 'next_expiry': '2026-12-10T22:00:00Z'})
+        self.assertEqual(rows['Team']['fable_resets'], {'available': 0, 'next_expiry': None, 'clears_session': False})
+        self.assertEqual(app.proxy.quota_calls, ['a', 'a'])
+
+    def test_use_reset_passes_the_chosen_kind_through(self):
+        app, rows = collect_once([claude_file('team.json', 'a')], {'a': {'organization_type': 'claude_team'}},
+                                 {'team.json': {'label': 'Team'}})
+        spent = []
+        app.resets.redeem = lambda *args: spent.append(args) or {'reset': True}
+        app.recollect = lambda: 0
+        app.proxy.manage = lambda path, *rest, **kw: {'files': [claude_file('team.json', 'a')]}
+        identifier = rows['Team']['id']
+        app.use_reset(identifier, 'fable')
+        app.use_reset(identifier)
+        app.use_reset(identifier, 'standard')
+        self.assertEqual([args[-1] for args in spent], [True, False, False])
+        with self.assertRaises(ValueError):
+            app.use_reset(identifier, 'bogus')
+        self.assertEqual(len(spent), 3)
+
+    def test_claude_fable_resets_ride_the_same_read_and_stay_apart(self):
+        fable = {'id': 'launch-2610-fable', 'clears': ['five_hour', 'seven_day_overage_included'], 'resets_left': 1,
+                 'ends_at': '2027-03-09T07:59:00+00:00', 'gives_back_weekly': True, 'usable_now': True}
+        app, rows = collect_once([claude_file('team.json', 'a')], {'a': {'organization_type': 'claude_team'}},
+                                 {'team.json': {'label': 'Team'}})
+        self.assertIsNone(rows['Team']['fable_resets'])
+        app.proxy.bodies = {'a': {'cedar_ember': {'eligible': True, 'next_grant_id': 'launch-2610-fable',
+                                                  'grants': [fable, {**fable, 'id': 'launch-2610-fable-6mo'}]}}}
+        rows = run_pass(app)
+        self.assertEqual(rows['Team']['resets'], {'available': 0, 'next_expiry': None})
+        self.assertEqual(rows['Team']['fable_resets'], {'available': 2, 'next_expiry': '2027-03-09T07:59:00+00:00',
+                                                        'clears_session': True})
         self.assertEqual(app.proxy.quota_calls, ['a', 'a'])
 
     def test_a_refused_usage_read_is_logged_and_keeps_the_account_listed(self):

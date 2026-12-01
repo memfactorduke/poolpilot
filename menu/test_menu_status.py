@@ -32,6 +32,21 @@ class MenuStatusTest(unittest.TestCase):
         signed_out = poolpilot.seat_record(row('Out', provider='codex', requires_sign_in=True, resets={'available': 1}))
         self.assertEqual(signed_out['resets']['available'], 0)
 
+    def test_fable_resets_say_what_they_would_refill(self):
+        fable = {'available': 2, 'next_expiry': '2027-03-09T07:59:00+00:00', 'clears_session': True}
+        team = row('ai', quota={'Session': {'used': 0.0}, 'Weekly': {'used': 100.0}, 'Fable': {'used': 96}},
+                   fable_resets=fable)
+        count, expiry, refills = poolpilot.fable_resets({'accounts': [team]}, 'ai')
+        self.assertEqual((count, expiry.year, refills), (2, 2027, ['fable']))
+        data = row('data', quota={'Session': {'used': 100.0}, 'Fable': {'used': 91}}, fable_resets=fable)
+        self.assertEqual(poolpilot.fable_resets({'accounts': [data]}, 'data')[2], ['fable', 'session'])
+        main = row('Main', quota={'Weekly': {'used': 34.0}, 'Fable': {'used': 0}},
+                   fable_resets={**fable, 'clears_session': False})
+        self.assertEqual(poolpilot.fable_resets({'accounts': [main]}, 'Main')[::2], (2, []))
+        signed_out = row('Out', requires_sign_in=True, fable_resets=fable)
+        self.assertEqual(poolpilot.fable_resets({'accounts': [signed_out]}, 'Out')[0], 0)
+        self.assertEqual(poolpilot.fable_resets({'accounts': []}, 'gone'), (0, None, []))
+
     def test_fable_limit_follows_the_hub_setting(self):
         claude = row('Claude', quota={**row('x')['quota'], 'Fable': {'used': 63.0, 'reset': '2026-11-21T00:00:00Z'}})
         self.assertEqual([x['name'] for x in poolpilot.seat_record(claude)['scoped']], ['Fable'])

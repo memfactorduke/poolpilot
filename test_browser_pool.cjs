@@ -216,5 +216,30 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(element('wire-labels').querySelector('.limit').textContent, `back ${weekday} ${time}`,
     'The graph names the day a weekly-limited account returns');
 
-  console.log('Pool interactions passed scroll, focus, reset settlement, confirmation, activity retry, window races, copy feedback, pause and resume, the Fable switch, and mobile selection');
+  run(`snapshot.accounts.push({id:'ai',provider:'claude',label:'ai',available:true,enabled:true,models:[],
+    quota:{Session:{used:0},Weekly:{used:100},Fable:{used:96}},resets:{available:0},
+    fable_resets:{available:2,next_expiry:'2027-03-09T07:59:00+00:00',clears_session:true}},
+    {id:'main',provider:'claude',label:'Main',available:true,enabled:true,models:[],
+    quota:{Weekly:{used:34},Fable:{used:0}},resets:{available:0},
+    fable_resets:{available:2,next_expiry:'2027-03-09T07:59:00+00:00',clears_session:false}})`);
+  requests.splice(0);
+  run('activityCache.set("ai", {at: Date.now(), events: []}); activityCache.set("main", {at: Date.now(), events: []})');
+  context.request = (route, body) => new Promise((resolve, reject) => requests.push({route, body, resolve, reject}));
+  run('selectedAccount = "ai"; renderPage = () => renderInspector(); renderInspector()');
+  assert.equal(element('inspector-ai-reset'), null, 'A Fable reset is not offered as a regular reset');
+  assert.match(element('inspector-ai-fable-reset').textContent, /Use Fable reset \(2\)/);
+  assert.match(element('inspector').textContent, /refills Fable \(96% used\) and returns what Fable used to the week/);
+  assert.match(run('accountNode(findAccount("ai")).textContent'), /F2/, 'The account card shows the Fable reset count');
+  await run('useReset(findAccount("ai"), "fable")');
+  assert.equal(requests.length, 0, 'The first click only arms the Fable reset');
+  assert.match(element('inspector-ai-fable-reset').textContent, /Confirm: use 1 of 2 Fable resets/);
+  const fableReset = run('useReset(findAccount("ai"), "fable")');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].route, '/api/accounts/ai/reset');
+  assert.equal(JSON.stringify(requests[0].body), '{"kind":"fable"}', 'The hub is told to spend a Fable reset');
+  requests.shift().resolve({message:'Done.', kind:'fable', available:1, settle:4}); await fableReset;
+  run('selectedAccount = "main"; renderInspector()');
+  assert.equal(element('inspector-main-fable-reset').disabled, true, 'Nothing to refill keeps the Fable reset');
+  assert.match(element('inspector-main-fable-reset').textContent, /nothing to refill/);
+  console.log('Pool interactions passed scroll, focus, reset settlement, confirmation, activity retry, window races, copy feedback, pause and resume, the Fable switch, the weekday on limit labels, Fable resets, and mobile selection');
 })().catch(error => { console.error(error); process.exitCode = 1; });

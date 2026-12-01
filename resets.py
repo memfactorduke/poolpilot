@@ -64,8 +64,8 @@ def claude_grants(data):
     """The Claude resets the account holds that clear its weekly limit, one entry per use, Anthropic's next pick first.
 
     Full resets clear the 5-hour and weekly limits; weekly resets clear only the weekly one, which is the limit that
-    keeps an account out for days. Fable resets (gives_back_weekly) only return what Fable used, and session resets
-    only the 5-hour window, which refills on its own; the hub leaves both alone.
+    keeps an account out for days. Fable resets (gives_back_weekly) only return what Fable used; fable_grants counts
+    them on their own. Session resets only clear the 5-hour window, which refills on its own; the hub leaves them alone.
     """
     status = (data or {}).get("cedar_ember")
     if not isinstance(status, dict) or not status.get("eligible"):
@@ -82,6 +82,50 @@ def claude_grants(data):
             for grant in grants for _ in range(grant["resets_left"])]
 
 
+def fable_grants(data):
+    """The Claude Fable resets the account holds, one entry per use, Anthropic's next pick first.
+
+    A Fable reset (gives_back_weekly) refills the Fable weekly cap (seven_day_overage_included) and returns what Fable
+    used to the weekly limit, without moving the weekly reset day. On Team seats it also clears the 5-hour window;
+    on Max it doesn't. Each entry carries Anthropic's live percent_used, so a claim can be refused when there is
+    nothing for it to refill.
+    """
+    status = (data or {}).get("cedar_ember")
+    if not isinstance(status, dict) or not status.get("eligible"):
+        return []
+    grants = [grant for grant in status.get("grants") or [] if isinstance(grant, dict)
+              and isinstance(grant.get("id"), str) and CLAUDE_GRANT_ID.match(grant["id"])
+              and not grant.get("paused") and grant.get("gives_back_weekly") is True
+              and isinstance(grant.get("resets_left"), int) and grant["resets_left"] > 0]
+    first = status.get("next_grant_id")
+    grants.sort(key=lambda grant: (grant["id"] != first, expiry_key(grant.get("ends_at"))))
+    return [{"id": grant["id"], "title": grant.get("label") or "Fable reset", "expires_at": grant.get("ends_at"),
+             "clears": [item for item in grant.get("clears") or [] if isinstance(item, str)], "fable": True,
+             "usable_now": grant.get("usable_now") is not False,
+             "percent_used": grant["percent_used"] if isinstance(grant.get("percent_used"), dict) else {}}
+            for grant in grants for _ in range(grant["resets_left"])]
+
+
+def fable_refills(credit):
+    """What claiming this Fable reset would give back now: "fable" and/or "session", or nothing.
+
+    A limit Anthropic didn't report counts as having use, so a missing figure never blocks a claim."""
+    used = credit.get("percent_used") or {}
+
+    def spent(key):
+        value = used.get(key)
+        return not isinstance(value, (int, float)) or isinstance(value, bool) or value > 0
+    refills = ["fable"] if spent("seven_day_overage_included") else []
+    if "five_hour" in credit.get("clears", []) and spent("five_hour"):
+        refills.append("session")
+    return refills
+
+
+def fable_summary(credits):
+    """A Fable reset count for the row: how many, the soonest expiry, and whether they also clear the 5-hour window."""
+    return {**summary(credits), "clears_session": any("five_hour" in credit["clears"] for credit in credits)}
+
+
 def summary(credits):
     """What leaves the hub: a count and the soonest expiry. Credit IDs stay on the hub."""
     expiries = sorted((credit["expires_at"] for credit in credits), key=expiry_key)
@@ -95,6 +139,7 @@ class BankedResets:
         self.lock = Lock()
         self.redeem_lock = Lock()  # one redemption at a time, so two clicks can't spend two credits
         self.cache = {}  # account handle -> (monotonic time read, summary)
+        self.fable = {}  # Claude account handle -> Fable reset summary, kept apart so a count never mixes kinds
 
     def due(self, identifier, now):
         with self.lock:
@@ -108,12 +153,26 @@ class BankedResets:
         with self.lock:
             self.cache[identifier] = (time.monotonic() if now is None else now, value)
 
-    def credits(self, auth_index, account_id, provider="codex"):
+    def fable_for(self, identifier):
+        with self.lock:
+            return self.fable.get(identifier)
+
+    def remember_fable(self, identifier, value):
+        with self.lock:
+            self.fable[identifier] = value
+
+    def remember_kind(self, identifier, credits, fable):
+        if fable:
+            self.remember_fable(identifier, fable_summary(credits))
+        else:
+            self.remember(identifier, summary(credits))
+
+    def credits(self, auth_index, account_id, provider="codex", fable=False):
         if provider == "claude":
             status, data = self.proxy.claude_call(auth_index, "GET", CLAUDE_STATUS_URL)
             if status != 200 or not isinstance(data, dict) or not isinstance(data.get("cedar_ember"), (dict, type(None))):
                 raise ValueError(f"Claude resets unavailable (HTTP {status})")
-            return claude_grants(data)
+            return fable_grants(data) if fable else claude_grants(data)
         status, data = self.proxy.codex_call(auth_index, account_id, "GET", CREDITS_URL)
         if status != 200 or not isinstance(data, dict):
             raise ValueError(f"Reset credits unavailable (HTTP {status})")
@@ -145,18 +204,32 @@ class BankedResets:
         outcome = data.get("code") if isinstance(data, dict) else None
         return status, outcome, outcome == "reset" or (status == 200 and outcome is None)
 
-    def redeem(self, identifier, label, auth_index, account_id, provider="codex"):
-        """Redeem the account's next reset and clear the proxy's cooldown for the account."""
+    def redeem(self, identifier, label, auth_index, account_id, provider="codex", fable=False):
+        """Redeem the account's next reset and clear the proxy's cooldown for the account.
+
+        fable=True spends one of a Claude account's Fable resets instead; the regular kind never picks one."""
         upstream = "Claude" if provider == "claude" else "ChatGPT"
+        if fable and provider != "claude":
+            raise ReauthError(400, "Only Claude accounts have Fable resets.")
+        noun = "Fable resets" if fable else "banked resets"
         with self.redeem_lock:
             try:
-                credits = self.credits(auth_index, account_id, provider)
+                credits = self.credits(auth_index, account_id, provider, fable)
             except (OSError, ValueError) as error:
-                raise ReauthError(502, f"{upstream} didn't return this account's banked resets. Try again.") from error
-            self.remember(identifier, summary(credits))
+                raise ReauthError(502, f"{upstream} didn't return this account's {noun}. Try again.") from error
+            self.remember_kind(identifier, credits, fable)
             if not credits:
-                raise ReauthError(409, f"{label} has no banked resets.")
+                raise ReauthError(409, f"{label} has no {noun}.")
             credit = credits[0]
+            if bool(credit.get("fable")) != fable:  # never spend one kind when the other was asked for
+                raise ReauthError(409, "That reset isn't the kind you chose. Refresh and try again.")
+            refills = fable_refills(credit) if fable else []
+            if fable and not credit.get("usable_now", True):
+                raise ReauthError(409, f"Claude won't take {label}'s Fable reset right now, so it wasn't used.")
+            if fable and not refills:
+                session = " and its 5-hour window isn't spent" if "five_hour" in credit["clears"] else ""
+                raise ReauthError(409, f"{label} hasn't used any Fable this week{session}, so a Fable reset would "
+                                       "give nothing back. It wasn't used.")
             if provider == "claude":
                 try:
                     account_id = self.proxy.claude_profile(auth_index).get("uuid")
@@ -174,11 +247,11 @@ class BankedResets:
                     if attempt == 2:
                         raise ReauthError(504, f"{upstream} didn't answer. The reset may still apply; "
                                                "check the account again in a minute.") from error
-            self.record(label, credit["id"], status, outcome)
+            self.record(label, credit["id"], status, outcome, "fable" if fable else None)
             try:
-                self.remember(identifier, summary(self.credits(auth_index, account_id, provider)))
+                self.remember_kind(identifier, self.credits(auth_index, account_id, provider, fable), fable)
             except (OSError, ValueError):
-                self.remember(identifier, summary(credits[1:] if used else credits))
+                self.remember_kind(identifier, credits[1:] if used else credits, fable)
             if not used:
                 message = OUTCOMES.get(outcome)
                 raise ReauthError(409 if message else 502, message.format(label=label) if message else
@@ -188,13 +261,22 @@ class BankedResets:
                 self.proxy.manage("/routing/cooldown/reset", "POST", {"auth_index": auth_index})
             except (OSError, ValueError):
                 pass
-            left = self.summary_for(identifier) or {}
-            return {"reset": True, "available": left.get("available", 0), "next_expiry": left.get("next_expiry"),
-                    "message": f"{label} is back to full usage." if "five_hour" in credit.get("clears", ["five_hour"])
-                    else f"{label}'s weekly limit is back to full."}
+            left = (self.fable_for(identifier) if fable else self.summary_for(identifier)) or {}
+            if fable:
+                session = " and its 5-hour window is reset" if "session" in refills else ""
+                message = (f"{label}'s Fable limit is back to full{session}, and what Fable used this week is back "
+                           "in its weekly limit.")
+            elif "five_hour" in credit.get("clears", ["five_hour"]):
+                message = f"{label} is back to full usage."
+            else:
+                message = f"{label}'s weekly limit is back to full."
+            return {"reset": True, "kind": "fable" if fable else "standard", "available": left.get("available", 0),
+                    "next_expiry": left.get("next_expiry"), "message": message}
 
-    def record(self, label, credit_id, status, outcome):
+    def record(self, label, credit_id, status, outcome, kind=None):
         line = {"at": int(time.time()), "account": label, "credit": credit_id[-8:], "http": status, "outcome": outcome}
+        if kind:
+            line["kind"] = kind
         try:
             with open(self.log, "a") as output:
                 output.write(json.dumps(line) + "\n")

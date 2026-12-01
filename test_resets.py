@@ -4,7 +4,8 @@ import tempfile
 import unittest
 
 from reauth import ReauthError
-from resets import CLAUDE_STATUS_URL, CONSUME_URL, CREDITS_URL, BankedResets, available_credits, claude_grants
+from resets import (CLAUDE_STATUS_URL, CONSUME_URL, CREDITS_URL, BankedResets, available_credits, claude_grants,
+                    fable_grants, fable_refills, fable_summary)
 
 
 class FakeProxy:
@@ -188,6 +189,107 @@ class ClaudeResetTest(unittest.TestCase):
             self.assertEqual(proxy.cooldown_resets, [])
             self.assertEqual(resets.summary_for('acct')['available'], 1)
 
+
+# Fable grants as Anthropic returned them on 2026-11-21. Team seats (ai, FourBoxes, data) clear the 5-hour window
+# too; Main (Max 20x) clears only the Fable cap. percent_used's seven_day_overage_included is the Fable cap.
+def fable_grant(identifier, used, clears=('five_hour', 'seven_day_overage_included'), left=1, **fields):
+    return {'id': identifier, 'label': 'New model launch: one Fable reset', 'resets_total': 1, 'resets_left': left,
+            'starts_at': '2026-11-09T18:00:00+00:00', 'ends_at': '2027-03-09T07:59:00+00:00', 'clears': list(clears),
+            'paused': False, 'usable_now': True, 'use_requires_limit': False, 'percent_used': used, 'blocking': [],
+            'arm': None, 'type': 'full', 'unavailable_reason': None, 'gives_back_weekly': True, **fields}
+
+
+def spent_full(used):
+    return {**grant('full-reset-2611', '2026-12-10T22:00:00+00:00', left=0), 'usable_now': False, 'percent_used': used}
+
+
+TEAM_AT_WEEK = {'five_hour': 0, 'seven_day': 100, 'seven_day_overage_included': 96}   # ai
+TEAM_AT_SESSION = {'five_hour': 100, 'seven_day': 65, 'seven_day_overage_included': 91}   # data
+MAIN = {'seven_day': 34, 'seven_day_overage_included': 0}
+MAIN_CLEARS = ('seven_day_overage_included',)
+
+
+class FableResetTest(unittest.TestCase):
+    def setUp(self):
+        self.state = Path(tempfile.mkdtemp())
+
+    def team(self, used):
+        return [spent_full(used), fable_grant('launch-2610-fable', used), fable_grant('launch-2610-fable-6mo', used)]
+
+    def test_fable_resets_are_counted_apart_from_the_regular_kind(self):
+        status = {'cedar_ember': {'eligible': True, 'next_grant_id': 'launch-2610-fable', 'grants': self.team(TEAM_AT_WEEK)}}
+        self.assertEqual(claude_grants(status), [])
+        fable = fable_grants(status)
+        self.assertEqual([item['id'] for item in fable], ['launch-2610-fable', 'launch-2610-fable-6mo'])
+        self.assertEqual(fable_summary(fable), {'available': 2, 'next_expiry': '2027-03-09T07:59:00+00:00',
+                                                'clears_session': True})
+        main = fable_grants({'cedar_ember': {'eligible': True, 'grants': [
+            fable_grant('launch-2610-fable', MAIN, MAIN_CLEARS, left=0),
+            fable_grant('launch-2610-fable-12mo', MAIN, MAIN_CLEARS), fable_grant('launch-2610-fable-6mo', MAIN, MAIN_CLEARS)]}})
+        self.assertEqual(fable_summary(main)['available'], 2)
+        self.assertFalse(fable_summary(main)['clears_session'])
+        self.assertEqual(fable_grants({'cedar_ember': {'eligible': False, 'ineligible_reason': 'no_grant'}}), [])
+
+    def test_refills_follow_anthropics_live_figures(self):
+        self.assertEqual(fable_refills(fable_grants({'cedar_ember': {'eligible': True, 'grants': [fable_grant('f', TEAM_AT_WEEK)]}})[0]), ['fable'])
+        self.assertEqual(fable_refills(fable_grants({'cedar_ember': {'eligible': True, 'grants': [fable_grant('f', TEAM_AT_SESSION)]}})[0]), ['fable', 'session'])
+        self.assertEqual(fable_refills(fable_grants({'cedar_ember': {'eligible': True, 'grants': [fable_grant('f', MAIN, MAIN_CLEARS)]}})[0]), [])
+        self.assertEqual(fable_refills({'clears': ['five_hour'], 'percent_used': {}}), ['fable', 'session'])  # unknown counts as used
+
+    def test_a_regular_reset_never_spends_a_fable_one(self):
+        proxy = FakeClaude(self.team(TEAM_AT_WEEK), [], next_grant='launch-2610-fable')
+        resets = BankedResets(proxy, self.state)
+        with self.assertRaises(ReauthError) as raised:
+            resets.redeem('acct', 'ai', 'idx', None, 'claude')
+        self.assertEqual(raised.exception.status, 409)
+        self.assertIn('no banked resets', str(raised.exception))
+        self.assertFalse([call for call in proxy.calls if call[0] == 'POST'])
+
+    def test_fable_reset_claims_anthropics_pick_and_says_what_came_back(self):
+        proxy = FakeClaude(self.team(TEAM_AT_SESSION), [(200, {'result': 'reset', 'resets_left': 0})],
+                           next_grant='launch-2610-fable')
+        resets = BankedResets(proxy, self.state)
+        result = resets.redeem('acct', 'data', 'idx', None, 'claude', fable=True)
+        claim = [call[2] for call in proxy.calls if call[0] == 'POST']
+        self.assertEqual([body['grant_id'] for body in claim], ['launch-2610-fable'])
+        self.assertEqual(claim[0]['program'], 'cedar_ember')
+        self.assertEqual((result['kind'], result['available']), ('fable', 1))
+        self.assertIn('Fable limit is back to full and its 5-hour window is reset', result['message'])
+        self.assertEqual(resets.fable_for('acct')['available'], 1)
+        self.assertIsNone(resets.summary_for('acct'))  # the regular count is left alone
+        self.assertEqual(proxy.cooldown_resets, ['idx'])
+        logged = json.loads((self.state / 'resets.jsonl').read_text())
+        self.assertEqual((logged['kind'], logged['outcome']), ('fable', 'reset'))
+
+    def test_fable_reset_at_the_weekly_wall_only_mentions_fable(self):
+        proxy = FakeClaude(self.team(TEAM_AT_WEEK), [(200, {'result': 'reset'})], next_grant='launch-2610-fable')
+        result = BankedResets(proxy, self.state).redeem('acct', 'ai', 'idx', None, 'claude', fable=True)
+        self.assertEqual(result['message'], "ai's Fable limit is back to full, and what Fable used this week is back "
+                                            "in its weekly limit.")
+
+    def test_a_fable_reset_with_nothing_to_give_back_is_kept(self):
+        proxy = FakeClaude([fable_grant('launch-2610-fable-12mo', MAIN, MAIN_CLEARS)], [])
+        resets = BankedResets(proxy, self.state)
+        with self.assertRaises(ReauthError) as raised:
+            resets.redeem('acct', 'Main', 'idx', None, 'claude', fable=True)
+        self.assertEqual(raised.exception.status, 409)
+        self.assertIn("hasn't used any Fable this week", str(raised.exception))
+        self.assertFalse([call for call in proxy.calls if call[0] == 'POST'])
+        self.assertEqual(resets.fable_for('acct')['available'], 1)
+
+    def test_a_fable_reset_claude_wont_take_is_kept(self):
+        proxy = FakeClaude([fable_grant('f', TEAM_AT_WEEK, usable_now=False)], [])
+        with self.assertRaises(ReauthError) as raised:
+            BankedResets(proxy, self.state).redeem('acct', 'ai', 'idx', None, 'claude', fable=True)
+        self.assertIn("won't take", str(raised.exception))
+        self.assertFalse([call for call in proxy.calls if call[0] == 'POST'])
+
+    def test_only_claude_has_fable_resets(self):
+        proxy = FakeProxy([credit('one', '2026-11-10T00:00:00Z')], [])
+        with self.assertRaises(ReauthError) as raised:
+            BankedResets(proxy, self.state).redeem('acct', 'Work', 'idx', None, 'codex', fable=True)
+        self.assertEqual(raised.exception.status, 400)
+        self.assertFalse(proxy.calls)
 
 
 class UsageFailureTest(unittest.TestCase):
