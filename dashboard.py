@@ -61,6 +61,7 @@ STORED_REASON_READS = 10
 # Anthropic refuses a model to Claude Code builds older than the model's minimum version.
 VERSION_FLOOR = re.compile(r"Claude Code (\d+\.\d+\.\d+) does not support this model; "
                            r"version (\d+\.\d+\.\d+) or newer is required")
+HEADLINE_NOISE_SQL = "status = 404 AND model = '' AND provider = ''"
 TIER_NAMES = {"priority": "Fast", "fast": "Fast", "ultrafast": "Ultrafast", "flex": "Flex"}
 EVENT_WINDOW = 7 * 86400
 # "Served as requested" windows, in days, and how long one ClickHouse read of them is reused.
@@ -537,6 +538,16 @@ def version_floor_message(subject, client, user_agent, presented, required):
             f"upgrade CLIProxyAPI to a newer Claude baseline.")
 
 
+def load_devices(path):
+    """Saved tailnet devices (address -> name and OS); none if the file is missing or unreadable."""
+    try:
+        saved = json.loads(path.read_text())
+        return {address: {"name": entry["name"], "os": entry.get("os", ""), "self": False}
+                for address, entry in saved.items() if isinstance(entry, dict) and entry.get("name")}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
 def claude_plan(organization):
     """Name a Claude plan from its organization type and usage tier, as Claude Code reads them.
 
@@ -596,7 +607,8 @@ class Dashboard:
         self.speed_failures = 0
         self.error_reasons = {}
         self.tailnet_lock = Lock()
-        self.tailnet_names = {}
+        self.devices_file = self.state / 'devices.json'
+        self.tailnet_names = load_devices(self.devices_file)
         self.tailnet_checked = float("-inf")
         self.policy = ModelPolicy(self.proxy, self.state)
         self.catalog_lock = Lock()
@@ -1472,7 +1484,10 @@ class Dashboard:
         return self.describe_trace({**rows[0], "trace": body.decode("utf-8", "replace")})
 
     def tailnet(self):
-        """Tailnet address -> device, refreshed at most every five minutes and never on the request path twice."""
+        """Tailnet address -> device, refreshed at most every five minutes and never on the request path twice.
+
+        Every device ever seen stays in devices.json, so traces keep their machine names after a device leaves the
+        tailnet or while Tailscale is unavailable. A live name replaces a saved one for the same address."""
         with self.tailnet_lock:
             if time.monotonic() - self.tailnet_checked < 300:
                 return self.tailnet_names
@@ -1482,16 +1497,33 @@ class Dashboard:
                 status = json.loads(subprocess.run([binary, "status", "--json"], capture_output=True,
                                                    timeout=4, check=True,
                                                    env={**os.environ, "TAILSCALE_BE_CLI": "1"}).stdout)
-                names = {}
+                live = {}
                 peers = [(status.get("Self") or {}, True)] + [(peer, False) for peer in (status.get("Peer") or {}).values()]
                 for peer, is_self in peers:
                     name = peer.get("HostName") or (peer.get("DNSName") or "").split(".")[0]
                     for address in peer.get("TailscaleIPs") or []:
-                        names[address] = {"name": name or address, "os": peer.get("OS", ""), "self": is_self}
-                self.tailnet_names = names
+                        if name:
+                            live[address] = {"name": name, "os": peer.get("OS", ""), "self": is_self}
             except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
-                pass
+                return self.tailnet_names
+            known = {address: {**entry, "self": False} for address, entry in self.tailnet_names.items()}
+            known.update(live)
+            if known != self.tailnet_names:
+                self.tailnet_names = known
+                self.save_devices()
             return self.tailnet_names
+
+    def save_devices(self):
+        saved = {address: {"name": entry["name"], "os": entry["os"]} for address, entry in sorted(self.tailnet_names.items())}
+        temporary = self.devices_file.with_name(f".{self.devices_file.name}.{os.getpid()}.tmp")
+        try:
+            with open(temporary, "w", opener=lambda name, flags: os.open(name, flags | os.O_TRUNC, 0o600)) as output:
+                json.dump(saved, output, indent=2)
+                output.flush()
+                os.fsync(output.fileno())
+            temporary.replace(self.devices_file)
+        except OSError as error:
+            print(f"Could not save device names: {error}", file=sys.stderr, flush=True)
 
     def device(self, address, agent):
         if not address and not agent:
@@ -1512,16 +1544,17 @@ class Dashboard:
         metadata = f"""(SELECT DISTINCT trace_id, started_at, account, provider, client_ip, user_agent, status, model
                          FROM trace_metadata WHERE {since})"""
         settings = "SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096, optimize_read_in_order = 0, read_in_order_use_buffering = 0, optimize_distinct_in_order = 0, optimize_aggregation_in_order = 0"
+        headline_errors = f"countIf(status >= 400 AND NOT ({HEADLINE_NOISE_SQL})) AS errors"
         grouped = self.db.rows(f"""
             SELECT account, provider, client_ip, user_agent,
-                   count() AS requests, countIf(status >= 400) AS errors,
+                   count() AS requests, {headline_errors},
                    toUInt32(toUnixTimestamp(max(started_at))) AS last_at,
                    argMax(model, started_at) AS last_model
             FROM {metadata}
             GROUP BY account, provider, client_ip, user_agent {settings}""")
         buckets = self.db.rows(f"""
             SELECT intDiv(toUInt32(toUnixTimestamp(started_at)), {int(bucket)}) * {int(bucket)} AS t,
-                   count() AS requests, countIf(status >= 400) AS errors
+                   count() AS requests, {headline_errors}
             FROM {metadata}
             GROUP BY t ORDER BY t {settings}""")
         current = self.db.rows(f"""
@@ -1890,7 +1923,23 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def handle_one_request(self):
+        """Alert calls are logged with caller, status, duration and what was handed off, so a bot reporting
+        "fetch failed" can be checked against whether its request ever reached the hub."""
+        started = time.monotonic()
+        self.sent_status, self.handed_off, self.failure = None, None, None
+        super().handle_one_request()
+        path = urlsplit(getattr(self, "path", "") or "").path
+        if path.startswith("/api/alerts"):
+            headers = getattr(self, "headers", None) or {}
+            record = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": "alerts_api", "method": self.command,
+                      "path": path, "status": self.sent_status, "ms": round((time.monotonic() - started) * 1000),
+                      "caller": headers.get("Tailscale-User-Login") or ("events key" if headers.get("Authorization") else None),
+                      "handed_off": self.handed_off, "error": self.failure}
+            print(json.dumps({key: value for key, value in record.items() if value is not None}), file=sys.stderr, flush=True)
+
     def respond(self, status, payload, content_type="application/json; charset=utf-8"):
+        self.sent_status = status
         data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode()
         try:
             self.send_response(status)
@@ -1903,8 +1952,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError) as error:
+            self.failure = f"client hung up before the reply: {type(error).__name__}"
 
     def send_error(self, code, message=None, explain=None):
         messages = {400: "Malformed HTTP request.", 404: "Not found.", 501: "This HTTP method is not supported."}
@@ -2045,7 +2094,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def alert_action(self, body):
         if self.path == "/api/alerts/claim":
-            return self.app.alerts.claim()
+            result = self.app.alerts.claim()
+            self.handed_off = [f"{alert['id']}:{alert['reason']}" for alert in result["alerts"]]
+            return result
         if self.path == "/api/alerts/ack":
             ids = body.get("ids")
             if body.get("all") is not True and not (isinstance(ids, list) and ids):

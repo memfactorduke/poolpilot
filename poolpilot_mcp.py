@@ -10,18 +10,27 @@ Environment:
   POOLPILOT_MCP_TOKEN_FILE   HTTP mode only: secret required as /mcp/<token> or "Authorization: Bearer <token>"
 
 The hub decides what is due: each alert is returned once when it starts, then once a day until acknowledged.
+
+Every request and every hub call is logged to stderr as one JSON line, with its HTTP status, duration and, on
+failure, the underlying error. A bot that only sees "fetch failed" can be matched against this log: no line means
+its request never arrived; a "hub" line with an error means the hub leg failed.
 """
+from datetime import datetime, timezone
 import hmac
+import http.client
 import json
 import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 PROTOCOL = "2025-06-18"
 URL = os.environ.get("POOLPILOT_URL", "https://openclaws-mac-mini.tailc90c8f.ts.net:8319").rstrip("/")
+HUB_TIMEOUT = 20
 
 TOOLS = [
     {
@@ -59,6 +68,24 @@ TOOLS = [
 ]
 
 
+def log(event, **fields):
+    """One JSON line on stderr. Never pass the request path: on the HTTP transport it can hold the secret."""
+    record = {"at": datetime.now(timezone.utc).astimezone().isoformat(timespec="milliseconds"), "event": event}
+    record.update((key, value) for key, value in fields.items() if value is not None)
+    try:
+        sys.stderr.write(json.dumps(record, ensure_ascii=False) + "\n")
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def explain(error):
+    """The error underneath a urllib failure, e.g. "ConnectionRefusedError: [Errno 61] Connection refused"."""
+    if isinstance(error, urllib.error.URLError) and isinstance(error.reason, BaseException):
+        error = error.reason
+    return f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+
+
 def call_hub(method, path, body=None):
     headers = {"Accept": "application/json", "Origin": URL}
     key_file = os.environ.get("POOLPILOT_KEY_FILE")
@@ -69,14 +96,29 @@ def call_hub(method, path, body=None):
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(URL + path, data=data, headers=headers, method=method)
+    started = time.monotonic()
+    status = failure = None
     try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            return json.loads(response.read())
+        with urllib.request.urlopen(request, timeout=HUB_TIMEOUT) as response:
+            status = response.status
+            payload = response.read()
+        try:
+            return json.loads(payload)
+        except ValueError:
+            failure = f"reply isn't JSON ({len(payload)} bytes)"
+            raise RuntimeError(f"PoolPilot hub answered HTTP {status} after {time.monotonic() - started:.2f}s, "
+                               f"but its {failure}.") from None
     except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", "replace")[:300]
-        raise RuntimeError(f"PoolPilot hub answered HTTP {error.code}: {detail}") from None
-    except (urllib.error.URLError, TimeoutError) as error:
-        raise RuntimeError(f"Can't reach the PoolPilot hub at {URL}: {error}") from None
+        status = error.code
+        failure = error.read().decode("utf-8", "replace")[:300]
+        raise RuntimeError(f"PoolPilot hub answered HTTP {status} after {time.monotonic() - started:.2f}s: {failure}") from None
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
+        failure = explain(error)
+        raise RuntimeError(f"Can't reach the PoolPilot hub at {URL} (gave up after {time.monotonic() - started:.2f}s): "
+                           f"{failure}") from None
+    finally:
+        log("hub", method=method, path=path.split("?", 1)[0], status=status,
+            ms=round((time.monotonic() - started) * 1000), error=failure)
 
 
 def describe(alerts):
@@ -150,12 +192,19 @@ def handle(message):
         return reply(message_id, {"tools": TOOLS})
     if method == "tools/call":
         params = message.get("params") or {}
+        name = params.get("name")
+        started = time.monotonic()
         try:
-            text, data = run_tool(params.get("name"), params.get("arguments") or {})
+            text, data = run_tool(name, params.get("arguments") or {})
+            # A claim hands alerts off to the bot; record which, so a lost notice can be traced.
+            claimed = data.get("alerts") if name == "poolpilot_check_alerts" and isinstance(data, dict) else None
+            log("tool", name=name, ok=True, ms=round((time.monotonic() - started) * 1000),
+                claimed=[f"{alert.get('id')}:{alert.get('reason')}" for alert in claimed] if claimed is not None else None)
             return reply(message_id, {"content": [{"type": "text", "text": text}], "structuredContent": data, "isError": False})
         except KeyError:
-            return reply(message_id, error={"code": -32602, "message": f"Unknown tool: {params.get('name')}"})
+            return reply(message_id, error={"code": -32602, "message": f"Unknown tool: {name}"})
         except (RuntimeError, OSError, ValueError) as error:
+            log("tool", name=name, ok=False, ms=round((time.monotonic() - started) * 1000), error=str(error))
             return reply(message_id, {"content": [{"type": "text", "text": str(error)}], "isError": True})
     return reply(message_id, error={"code": -32601, "message": f"Method not found: {method}"})
 
@@ -186,9 +235,28 @@ class HttpHandler(BaseHTTPRequestHandler):
     request must carry the secret; anything else gets a bare 404."""
     server_version = "PoolPilotMCP"
     token = ""
+    # Funnel URLs are public, so scanners hit them. Rejections are logged at most once a minute, with a count.
+    rejections = {"count": 0, "logged_at": float("-inf")}
+    rejections_lock = Lock()
 
     def log_message(self, *_):
-        pass  # the path holds the secret
+        pass  # the path holds the secret; log() below records requests without it
+
+    def log_request_line(self, status, started, rpc=None, error=None):
+        log("request", http=status, ms=round((time.monotonic() - started) * 1000), rpc=rpc, error=error,
+            client=self.headers.get("X-Forwarded-For") or self.client_address[0],
+            funnel=self.headers.get("Tailscale-Funnel-Request") == "?1" or None,
+            agent=(self.headers.get("User-Agent") or "")[:120] or None)
+
+    def log_rejection(self):
+        with self.rejections_lock:
+            self.rejections["count"] += 1
+            now = time.monotonic()
+            if now - self.rejections["logged_at"] < 60:
+                return
+            count, self.rejections["count"], self.rejections["logged_at"] = self.rejections["count"], 0, now
+        log("rejected", count=count, method=self.command,
+            client=self.headers.get("X-Forwarded-For") or self.client_address[0])
 
     def authorized(self):
         path = self.path.split("?", 1)[0].rstrip("/")
@@ -199,29 +267,52 @@ class HttpHandler(BaseHTTPRequestHandler):
         return bool(self.token) and hmac.compare_digest(supplied.encode(), self.token.encode())
 
     def send(self, status, body=None):
+        """Write the reply; returns the error text if the client hung up first (it gave up waiting)."""
         data = b"" if body is None else json.dumps(body).encode()
-        self.send_response(status)
-        if body is not None:
-            self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            if body is not None:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError) as error:
+            return f"client hung up before the reply: {explain(error)}"
+        return None
 
     def do_POST(self):
+        started = time.monotonic()
         if not self.authorized():
+            self.log_rejection()
             return self.send(404, {"error": "Not found."})
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
         if not 0 < length <= 65536:
+            self.log_request_line(413, started, error=f"Content-Length {self.headers.get('Content-Length')!r}")
             return self.send(413, {"error": "Request too large."})
         try:
-            result = dispatch(json.loads(self.rfile.read(length)))
-        except ValueError:
+            message = json.loads(self.rfile.read(length))
+        except ValueError as error:
+            self.log_request_line(400, started, error=f"unparseable body: {error}")
             return self.send(400, reply(None, error={"code": -32700, "message": "Parse error"}))
-        self.send(202 if result is None else 200, result)
+        except OSError as error:
+            return self.log_request_line(None, started, error=f"reading the body failed: {explain(error)}")
+        result = dispatch(message)
+        status = 202 if result is None else 200
+        hung_up = self.send(status, result)
+        items = message if isinstance(message, list) else [message]
+        rpc = ",".join(str(item.get("method")) + (f":{(item.get('params') or {}).get('name')}" if item.get("method") == "tools/call" else "")
+                       for item in items if isinstance(item, dict))
+        self.log_request_line(status, started, rpc=rpc or None, error=hung_up)
 
     def do_GET(self):
-        self.send(405 if self.authorized() else 404, {"error": "Not found."} if not self.authorized() else None)
+        if not self.authorized():
+            self.log_rejection()
+            return self.send(404, {"error": "Not found."})
+        self.send(405)
 
     do_DELETE = do_GET
 
@@ -232,6 +323,7 @@ def serve_http(port):
     if len(HttpHandler.token) < 32:
         sys.exit("POOLPILOT_MCP_TOKEN_FILE must hold a secret of at least 32 characters.")
     with ThreadingHTTPServer(("127.0.0.1", port), HttpHandler) as server:
+        log("listening", port=port, hub=URL)
         server.serve_forever()
 
 

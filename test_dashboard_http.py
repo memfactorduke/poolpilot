@@ -86,6 +86,22 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertEqual(response.status, 501)
         self.assertEqual(data, b"")
 
+    def test_alert_calls_are_logged_with_caller_status_timing_and_handoff(self):
+        import contextlib
+        import io
+        self.app.alerts = SimpleNamespace(claim=lambda: {"alerts": [{"id": "abc123", "reason": "new"}], "unacknowledged": 1},
+                                          pending=lambda: (_ for _ in ()).throw(OSError("db locked")))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.request("POST", "/api/alerts/claim", "{}")[0].status, 200)
+            self.assertEqual(self.request("GET", "/api/alerts")[0].status, 503)
+            self.assertEqual(self.request("GET", "/app.js")[0].status, 200)  # not an alert call: not logged
+        claim, listing = [json.loads(line) for line in stderr.getvalue().splitlines()]
+        self.assertEqual((claim["event"], claim["path"], claim["status"], claim["caller"], claim["handed_off"]),
+                         ("alerts_api", "/api/alerts/claim", 200, "owner@test", ["abc123:new"]))
+        self.assertIsInstance(claim["ms"], int)
+        self.assertEqual((listing["path"], listing["status"]), ("/api/alerts", 503))
+
     def test_request_limits_and_upstream_failures_are_clear(self):
         response, data = self.request("POST", "/api/models", " " * 16385)
         self.assertEqual(response.status, 413)
