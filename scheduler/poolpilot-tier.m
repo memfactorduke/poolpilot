@@ -95,19 +95,42 @@ static NSString *normalizeTier(id value) {
     return [tier isEqualToString:@"fast"] ? @"priority" : tier;
 }
 
-static NSArray<NSString *> *allowedIDs(NSString *tier, NSDictionary *currentPolicy) {
+// "gpt-6.2-sol(high)" -> "gpt-6.2-sol": the proxy accepts a thinking suffix on the model name.
+static NSString *baseModel(id value) {
+    NSString *model = string(value).lowercaseString;
+    NSRange suffix = [model rangeOfString:@"("];
+    return suffix.location == NSNotFound ? model : [model substringToIndex:suffix.location];
+}
+
+// An account's Ultrafast entitlement can cover only some models (a Pro seat gets it for one model).
+// `ultrafast_models` maps a credential ID to the models it may serve at Ultrafast; a credential it
+// doesn't mention, or a request without a model, keeps the plain list's all-models behavior.
+static BOOL servesUltrafast(NSString *credential, NSString *model, NSDictionary *currentPolicy) {
+    id models = dictionary(currentPolicy[@"ultrafast_models"])[credential];
+    if (model.length == 0 || ![models isKindOfClass:[NSArray class]]) {
+        return YES;
+    }
+    for (id value in models) {
+        if ([baseModel(value) isEqualToString:model]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSArray<NSString *> *allowedIDs(NSString *tier, NSDictionary *currentPolicy, NSString *model) {
     if ([tier isEqualToString:@"ultrafast"]) {
         // The dashboard publishes every entitlement-detected credential, preferred first.
         // The single-ID key remains for hand-written policies.
         NSMutableArray<NSString *> *ids = [NSMutableArray array];
         for (id value in array(currentPolicy[@"ultrafast_auth_ids"])) {
             NSString *id = string(value);
-            if (id.length > 0 && ![ids containsObject:id]) {
+            if (id.length > 0 && ![ids containsObject:id] && servesUltrafast(id, model, currentPolicy)) {
                 [ids addObject:id];
             }
         }
         NSString *legacy = string(currentPolicy[@"ultrafast_auth_id"]);
-        if (legacy.length > 0 && ![ids containsObject:legacy]) {
+        if (legacy.length > 0 && ![ids containsObject:legacy] && servesUltrafast(legacy, model, currentPolicy)) {
             [ids addObject:legacy];
         }
         return ids;
@@ -132,7 +155,7 @@ static BOOL isPremium(NSString *tier) {
 // Graceful by default: when the entitled credential can't take an Ultrafast request, serve it as Fast on
 // another credential. `"ultrafast_fallback": false` restores strict rejection. A missing policy still fails closed.
 static BOOL ultrafastFallback(NSDictionary *currentPolicy) {
-    if (allowedIDs(@"ultrafast", currentPolicy).count == 0) {
+    if (allowedIDs(@"ultrafast", currentPolicy, nil).count == 0) {
         return NO;
     }
     id value = currentPolicy[@"ultrafast_fallback"];
@@ -173,7 +196,7 @@ static NSDictionary *pick(NSDictionary *request) {
         return @{@"handled": @NO};
     }
     NSDictionary *currentPolicy = policy();
-    NSArray<NSString *> *ids = allowedIDs(tier, currentPolicy);
+    NSArray<NSString *> *ids = allowedIDs(tier, currentPolicy, baseModel(request[@"Model"] ?: request[@"model"]));
     if (ids == nil) {
         return @{@"handled": @NO};
     }
@@ -183,7 +206,7 @@ static NSDictionary *pick(NSDictionary *request) {
     }
     if ([tier isEqualToString:@"ultrafast"] && ultrafastFallback(currentPolicy)) {
         // The after-auth guard rewrites the body to Fast for whichever credential is chosen here.
-        NSArray<NSString *> *fastIDs = allowedIDs(@"priority", currentPolicy);
+        NSArray<NSString *> *fastIDs = allowedIDs(@"priority", currentPolicy, nil);
         if (fastIDs == nil) {
             return @{@"handled": @NO};
         }
@@ -205,7 +228,7 @@ static NSDictionary *downgrade(NSDictionary *request, NSDictionary *currentPolic
         return nil;
     }
     NSMutableDictionary *body = parsed;
-    NSArray<NSString *> *fastIDs = allowedIDs(@"priority", currentPolicy);
+    NSArray<NSString *> *fastIDs = allowedIDs(@"priority", currentPolicy, nil);
     if (fastIDs == nil || [fastIDs containsObject:selected]) {
         body[@"service_tier"] = @"priority";
     } else {
@@ -226,7 +249,7 @@ static NSDictionary *guard(NSDictionary *request) {
         return @{};
     }
     NSDictionary *currentPolicy = policy();
-    NSArray<NSString *> *ids = allowedIDs(tier, currentPolicy);
+    NSArray<NSString *> *ids = allowedIDs(tier, currentPolicy, baseModel(body[@"model"]));
     if (ids == nil) {
         return @{};
     }
@@ -260,7 +283,7 @@ static NSDictionary *registration(void) {
         @"schema_version": @10,
         @"metadata": @{
             @"name": @"poolpilot-tier",
-            @"version": @"0.2.0",
+            @"version": @"0.3.0",
             @"Author": @"PoolPilot",
             @"GitHubRepository": @"https://github.com/router-for-me/CLIProxyAPI",
             @"ConfigFields": @[@{

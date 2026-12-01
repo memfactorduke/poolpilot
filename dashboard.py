@@ -31,6 +31,7 @@ from auth_history import AuthHistory
 from alerts import Alerts
 from resets import CLAUDE_STATUS_URL, BankedResets, claude_grants, summary as reset_summary
 import drain
+import speed_check
 
 WEB = Path(__file__).resolve().parent / "web"
 MANAGEMENT = "/v8/management"
@@ -60,6 +61,7 @@ STORED_REASON_READS = 10
 # Anthropic refuses a model to Claude Code builds older than the model's minimum version.
 VERSION_FLOOR = re.compile(r"Claude Code (\d+\.\d+\.\d+) does not support this model; "
                            r"version (\d+\.\d+\.\d+) or newer is required")
+HEADLINE_NOISE_SQL = "status = 404 AND model = '' AND provider = ''"
 TIER_NAMES = {"priority": "Fast", "fast": "Fast", "ultrafast": "Ultrafast", "flex": "Flex"}
 EVENT_WINDOW = 7 * 86400
 # "Served as requested" windows, in days, and how long one ClickHouse read of them is reused.
@@ -210,7 +212,8 @@ PLAN_WEIGHTS = {'plus': 1, 'team': 1, 'business': 1, 'prolite': 10, 'self_serve_
 # Team seats (support.claude.com "What is the Team plan?"): Standard 1.25x and Premium 6.25x Pro
 # per session. Anthropic gives no weekly multiple for Team, so the session one stands in.
 CLAUDE_WEIGHTS = {'pro': 1, 'max': 5, 'ultra': 10, 'team': 1.25, 'team_premium': 6.25}
-CAPABILITY_ORDER = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
+# Newest generation first, then Astra before Sol within a generation.
+CAPABILITY_ORDER = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
 
 
 def ultrafast_entitlement(seat, plan, native_tiers, account_models, configured_models):
@@ -452,9 +455,7 @@ class Proxy:
                     name = {18000: "Session", 604800: "Weekly"}.get(seconds, fallback)
                     fields.append((name, window))
         else:
-            fields = ((name, body.get(key)) for name, key in
-                      (("Session", "five_hour"), ("Weekly", "seven_day"),
-                       ("Opus", "seven_day_opus"), ("Sonnet", "seven_day_sonnet")))
+            fields = claude_windows(body).items()
         return {name: {"used": window.get("used_percent", window.get("utilization")),
                        "reset": window.get("reset_at", window.get("resets_at"))}
                 for name, window in fields if isinstance(window, dict)}, body
@@ -462,6 +463,25 @@ class Proxy:
 
 class UsageReadError(Exception):
     pass
+
+
+def claude_windows(body):
+    """A Claude usage reply's windows by name: Session, Weekly, and each per-model weekly cap under its model's
+    name (the Fable weekly limit reads as "Fable"). Anthropic lists those caps in `limits` as weekly_scoped rows,
+    as Claude Code reads them; the fixed Opus and Sonnet keys are from older replies."""
+    windows = {name: body.get(key) for name, key in (("Session", "five_hour"), ("Weekly", "seven_day"),
+                                                     ("Opus", "seven_day_opus"), ("Sonnet", "seven_day_sonnet"))}
+    limits = body.get("limits")
+    for row in limits if isinstance(limits, list) else []:
+        if not isinstance(row, dict) or row.get("kind") != "weekly_scoped":
+            continue
+        scope = row.get("scope") if isinstance(row.get("scope"), dict) else {}
+        model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
+        name = model.get("display_name")
+        name = name.strip()[:40] if isinstance(name, str) else ""
+        if name and name not in ("Session", "Weekly"):
+            windows[name] = {"utilization": row.get("percent"), "resets_at": row.get("resets_at")}
+    return windows
 
 
 def usage_failure(response):
@@ -518,6 +538,16 @@ def version_floor_message(subject, client, user_agent, presented, required):
             f"upgrade CLIProxyAPI to a newer Claude baseline.")
 
 
+def load_devices(path):
+    """Saved tailnet devices (address -> name and OS); none if the file is missing or unreadable."""
+    try:
+        saved = json.loads(path.read_text())
+        return {address: {"name": entry["name"], "os": entry.get("os", ""), "self": False}
+                for address, entry in saved.items() if isinstance(entry, dict) and entry.get("name")}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
 def claude_plan(organization):
     """Name a Claude plan from its organization type and usage tier, as Claude Code reads them.
 
@@ -566,6 +596,7 @@ class Dashboard:
         if self.labels_file.exists():
             self.labels = {**json.loads(self.labels_file.read_text()), **self.labels}
         self.speed_lock = Lock()
+        self.display_file = self.state / "display.json"  # how the web UI and the menu show quota, for every viewer
         self.fidelity_cache = (0.0, None)
         self.speeds_ready = False
         self.speed_report_cache = (0.0, None)
@@ -576,7 +607,8 @@ class Dashboard:
         self.speed_failures = 0
         self.error_reasons = {}
         self.tailnet_lock = Lock()
-        self.tailnet_names = {}
+        self.devices_file = self.state / 'devices.json'
+        self.tailnet_names = load_devices(self.devices_file)
         self.tailnet_checked = float("-inf")
         self.policy = ModelPolicy(self.proxy, self.state)
         self.catalog_lock = Lock()
@@ -589,14 +621,21 @@ class Dashboard:
                 self.catalogs = {}
         # None forces the first inventory pass to reconcile a policy file left by an earlier run.
         self.ultrafast_auth_ids = None
+        self.ultrafast_model_map = None
+        # Measured each morning: whether an entitled account is really served at Ultrafast (see speed_check).
+        self.speed_checks = speed_check.UltrafastChecks(self.state, config.get("ultrafast_check_hour"))
+        self.ultrafast_targets = []  # entitled Codex accounts the last inventory pass found ready to be checked
+        self.ultrafast_check_now = Event()
         self.auth_history = AuthHistory(self.state)
         self.alerts = Alerts(self.state)
         self.resets = BankedResets(self.proxy, self.state)
         self.reserve_flags = drain.ReserveFlags(self.state)
-        self.drain_head = set()  # Claude accounts at the front of the drain queue
+        self.drain_head = set()  # Claude accounts whose usage is read often: the head of the queue and live reserves
         self.held_out = drain.HeldOut(self.state)  # credentials switched off so they can't bill extra usage
+        self.status_lock = Lock()  # one switch of a credential's disabled flag at a time: Pause or the drain
         self.paid_reads = {}  # Claude account id -> (time read, its extra-usage figures; see drain.paid_usage)
         self.billing_seen = {}  # credential name -> (time a reply was billed as extra usage, share of the limit used)
+        self.weekly_seen = {}  # credential name -> (weekly percent used its latest reply reported, when that week resets)
         self.paid_serving = set()  # credentials allowed to bill right now, as the very last resort
         self.quota_stale = set()  # accounts whose quota and resets are read again on the next pass
         self.inventory_changed = Event()
@@ -656,6 +695,55 @@ class Dashboard:
         Thread(target=self.reauth.watch, daemon=True, name="sign-in-observer").start()
         Thread(target=self.tailnet, daemon=True, name="tailnet-names").start()
         Thread(target=self.watch_alerts, daemon=True, name="alert-watch").start()
+        if self.config.get("ultrafast_check", True):
+            Thread(target=self.watch_ultrafast, daemon=True, name="ultrafast-check").start()
+
+    def watch_ultrafast(self):
+        """Time one short Ultrafast request on each entitled Codex account every morning, and again every few
+        hours on an account that isn't getting it, so the scheduler only routes Ultrafast where it is delivered."""
+        time.sleep(90)  # let the first inventory passes list the accounts
+        while True:
+            forced = self.ultrafast_check_now.is_set()
+            self.ultrafast_check_now.clear()
+            try:
+                self.check_ultrafast(forced)
+            except Exception as error:  # The thread must survive a bad check and try again.
+                print(f"Ultrafast check failed: {type(error).__name__}", file=sys.stderr, flush=True)
+            self.ultrafast_check_now.wait(60)
+
+    def check_ultrafast(self, forced=False, sleep=time.sleep):
+        """Check every account that is due, one at a time. Returns the names checked."""
+        with self.lock:
+            targets = list(self.ultrafast_targets)
+        # Test the model most accounts share, so every account is measured on the same request.
+        counts = {}
+        for target in targets:
+            for model in target["models"]:
+                counts[model] = counts.get(model, 0) + 1
+        checked = []
+        for target in targets:
+            name = target["name"]
+            if not (forced or self.speed_checks.due(name)):
+                continue
+            with self.lock:  # paused, signed out or cooling since the list was read: leave it alone
+                current = next((item for item in self.ultrafast_targets if item["name"] == name), None)
+            if not current:
+                continue
+            if checked:
+                sleep(speed_check.ATTEMPT_GAP)
+            model = max(sorted(current["models"]), key=lambda slug: counts.get(slug, 0))
+            verdict, samples = speed_check.run(
+                lambda: speed_check.measure(self.proxy, current["auth_index"], current["account_id"], model,
+                                            CODEX_CLIENT_VERSION), sleep)
+            changed = self.speed_checks.store(name, verdict, samples, model)
+            checked.append(name)
+            rates = ", ".join(f"{speed_check.rate(sample):.0f} tok/s ({sample['status']}, {sample['tokens']} tokens)"
+                              for sample in samples)
+            print(f"Ultrafast check {current['label']} on {model}: {verdict or 'undecided'}; {rates}",
+                  file=sys.stderr, flush=True)
+            if changed:
+                self.inventory_changed.set()
+        return checked
 
     def watch_alerts(self):
         """Fold the event feed into alert state every minute, so bots see grouped, deduplicated alerts."""
@@ -703,7 +791,9 @@ class Dashboard:
             if not file.get("name") or (file.get("provider") or file.get("type")) != "claude":
                 continue
             identifier = account_id(file)
-            if (file.get("auth_index") and not file.get("disabled") and not file.get("requires_sign_in")
+            # An account the hub holds out keeps its plan: the reserve is held out most of every week.
+            switched_on = not file.get("disabled") or file["name"] in self.held_out
+            if (file.get("auth_index") and switched_on and not file.get("requires_sign_in")
                     and now - cache.get(identifier, (float("-inf"), ""))[0] >= CLAUDE_PLAN_SECONDS):
                 jobs.append((identifier, file["auth_index"]))
 
@@ -726,24 +816,27 @@ class Dashboard:
         path = self.config.get("tier_policy_path") or self.config.get("tier_policy_file")
         return Path(path) if path else None
 
-    def publish_tier_policy(self, auth_ids):
-        """Write the scheduler's Ultrafast credential list when the hub config names the policy file."""
+    def publish_tier_policy(self, auth_ids, models=None):
+        """Write the scheduler's Ultrafast credentials, and the models each may serve at Ultrafast,
+        when the hub config names the policy file."""
         with self.speed_lock:
-            self._publish_tier_policy(auth_ids)
+            self._publish_tier_policy(auth_ids, models or {})
 
-    def _publish_tier_policy(self, auth_ids):
+    def _publish_tier_policy(self, auth_ids, models):
         path = self.policy_path()
-        if not path or auth_ids == self.ultrafast_auth_ids:
+        if not path or (auth_ids, models) == (self.ultrafast_auth_ids, self.ultrafast_model_map):
             return
         try:
             current = json.loads(path.read_text()) if path.exists() else {}
         except ValueError:
             current = {}
         policy = {key: value for key, value in (current if isinstance(current, dict) else {}).items()
-                  if key not in ("ultrafast_auth_id", "ultrafast_auth_ids")}
+                  if key not in ("ultrafast_auth_id", "ultrafast_auth_ids", "ultrafast_models")}
         if auth_ids:
             # The single-ID key keeps an older scheduler build routing to the preferred credential.
             policy.update({"ultrafast_auth_ids": auth_ids, "ultrafast_auth_id": auth_ids[0]})
+        if models:
+            policy["ultrafast_models"] = models
         temporary = path.with_name(path.name + ".tmp")
         with open(temporary, "w", opener=lambda name, flags: os.open(name, flags, 0o600)) as output:
             json.dump(policy, output, indent=2)
@@ -751,6 +844,7 @@ class Dashboard:
             os.fsync(output.fileno())
         temporary.replace(path)
         self.ultrafast_auth_ids = auth_ids
+        self.ultrafast_model_map = models
 
     def collect(self):
         quota_cache = {}
@@ -775,6 +869,8 @@ class Dashboard:
                 quota_jobs = []
                 reset_jobs = []
                 ultrafast_ids = []
+                ultrafast_map = {}
+                ultrafast_targets = []
                 now = time.monotonic()
                 with self.lock:
                     stale, self.quota_stale = self.quota_stale, set()
@@ -795,8 +891,8 @@ class Dashboard:
                     record_models = self.proxy.manage("/credentials/models?" + urlencode({"name": file["name"]})).get("models", [])
                     identifier = account_id(file)
                     old = quota_cache.get(identifier, (float("-inf"), {}))
-                    # Cooling accounts keep refreshing usage so their reset time stays accurate.
-                    signed_in = provider in ("codex", "claude") and file.get("auth_index") and enabled and not requires_sign_in
+                    # Cooling and paused accounts keep refreshing usage so their reset time stays accurate.
+                    signed_in = provider in ("codex", "claude") and file.get("auth_index") and not requires_sign_in
                     upstream_id = (file.get("id_token") or {}).get("chatgpt_account_id") or seat.get("account_id")
                     interval = DRAIN_HEAD_QUOTA_SECONDS if identifier in self.drain_head else QUOTA_SECONDS
                     failed, retry_at = quota_retry.get(identifier, (0, float("-inf")))
@@ -820,17 +916,29 @@ class Dashboard:
                         ultra_models, ultra_source = ultrafast_entitlement(
                             seat, plan, native_cache.get(identifier, (0, {}))[1], model_ids,
                             self.config.get("ultrafast_models", []))
-                        if ultra_models and enabled:
-                            ultrafast_ids.append((-priority, file.get("id") or file["name"]))
+                        # A paused Ultrafast account stays listed: the scheduler skips it, and the listing
+                        # keeps Ultrafast requests falling back to Fast instead of being rejected.
+                        if ultra_models:
+                            # An account the morning check found isn't served at Ultrafast stays listed too, with
+                            # no models: the scheduler then skips it for every model, and the non-empty list
+                            # keeps the others' requests falling back to Fast instead of being rejected.
+                            delivering = not self.speed_checks.blocked(file["name"])
+                            ultrafast_ids.append((not delivering, -priority, file.get("id") or file["name"]))
+                            ultrafast_map[file.get("id") or file["name"]] = ultra_models if delivering else []
+                            if available and file.get("auth_index"):
+                                ultrafast_targets.append({"name": file["name"], "label": seat.get("label", file["name"]),
+                                                          "auth_index": file["auth_index"], "account_id": upstream_id,
+                                                          "models": ultra_models})
                     rows.append({"id": identifier, "label": seat.get("label", f"{provider.title()} {index}"),
                                  'plan': plan, 'weight': weight, 'capacity_known': weight is not None,
-                                 "provider": provider, "enabled": enabled, "available": available,
+                                 "provider": provider, "enabled": enabled, "paused": not enabled, "available": available,
                                  "reserve": self.reserve_flags.get(file["name"], priority), "priority": priority,
                                  "status": ("Sign-in required" if requires_sign_in else "Held out" if held_out
                                             else "Cooling down" if cooling else file.get("status", "unknown")),
                                  "cooldown_until": file.get("next_retry_after") if cooling else None,
                                  "ultrafast": bool(ultra_models), "ultrafast_models": ultra_models,
                                  "ultrafast_source": ultra_source,
+                                 "ultrafast_check": self.speed_checks.view(file["name"]) if ultra_models else None,
                                  "ultrafast_tiers": {slug: tier for slug, tiers in native_cache.get(identifier, (0, {}))[1].items()
                                                      for tier in tiers if tier.get('id') == 'ultrafast'},
                                  "models": model_ids,
@@ -852,8 +960,9 @@ class Dashboard:
                             row.update(fields)
                     self.pending_fields = {key: value for key, value in self.pending_fields.items() if current < value[0]}
                     self.snapshot = {"accounts": rows, "models": models, "proxy_ok": True, "updated_at": int(time.time())}
+                    self.ultrafast_targets = ultrafast_targets
                 try:
-                    self.publish_tier_policy([auth for _, auth in sorted(ultrafast_ids)])
+                    self.publish_tier_policy([auth for _, _, auth in sorted(ultrafast_ids)], ultrafast_map)
                 except OSError as error:
                     print(f"Tier policy update failed: {type(error).__name__}", file=sys.stderr, flush=True)
                 if quota_jobs:
@@ -928,6 +1037,8 @@ class Dashboard:
             for row in rows:
                 if row["provider"] == "claude":
                     row["paid"] = self.paid_state(row["id"], names[row["id"]], row["label"])
+                    percent, reset = self.weekly_seen.get(names[row["id"]], (None, None))
+                    row["weekly_seen"] = percent if reset and reset > datetime.now(timezone.utc) else None
             accounts = [dict(row) for row in rows]
         order = drain.plan(accounts)
         for row in accounts:
@@ -935,14 +1046,18 @@ class Dashboard:
                 continue
             name, step = names[row["id"]], order.get(row["id"])
             hold = bool(step and step["pause"])
-            if hold == (name in self.held_out):
-                continue
-            try:
-                self.proxy.manage("/credentials/status", "PATCH", {"name": name, "disabled": hold})
-            except (OSError, ValueError) as error:
-                print(f"Hold-out update failed for {row['label']}: {type(error).__name__}", file=sys.stderr, flush=True)
-                continue
-            self.held_out.set(name, hold)
+            with self.status_lock:
+                # This plan was read before any Pause still on its way to the next pass; that Pause wins.
+                with self.lock:
+                    paused = "paused" in self.pending_fields.get(row["id"], (0, {}))[1]
+                if paused or hold == (name in self.held_out):
+                    continue
+                try:
+                    self.proxy.manage("/credentials/status", "PATCH", {"name": name, "disabled": hold})
+                except (OSError, ValueError) as error:
+                    print(f"Hold-out update failed for {row['label']}: {type(error).__name__}", file=sys.stderr, flush=True)
+                    continue
+                self.held_out.set(name, hold)
             print(f"{'Held out' if hold else 'Back in rotation'}: {row['label']}"
                   f"{' · ' + step['note'] if step else ''}", file=sys.stderr, flush=True)
         for row in accounts:
@@ -962,7 +1077,7 @@ class Dashboard:
                                                                   "out_until": step["out_until"]})
                     if step["pause"]:
                         row.update(available=False, status="Held out")
-            self.drain_head = {identifier for identifier, step in order.items() if step["position"] == 1}
+            self.drain_head = {identifier for identifier, step in order.items() if step["watch"]}
             self.paid_serving = {names[identifier] for identifier, step in order.items()
                                  if step["priority"] == drain.PAID_PRIORITY and not step["pause"]}
 
@@ -1011,6 +1126,7 @@ class Dashboard:
             if reason:
                 self.remember_reason(trace["trace_id"], reason)
         self.note_billing(trace, raw)
+        self.note_weekly(trace, raw)
 
     def remember_reason(self, trace_id, reason):
         if len(self.error_reasons) >= ERROR_REASONS_KEPT:
@@ -1047,6 +1163,22 @@ class Dashboard:
                 self.inventory_changed.set()
         except Exception as error:  # never hold up the trace
             print(f"Billing check failed: {type(error).__name__}", file=sys.stderr, flush=True)
+
+    def note_weekly(self, trace, raw):
+        """Each Claude reply reports the account's weekly usage. A reserve that reaches its limit starts the next pass
+        now, so it's held out before its usage read catches up; see drain.py."""
+        try:
+            name = trace.get("account")
+            if trace.get("provider") != "claude" or not name:
+                return
+            seen = drain.weekly_seen(raw)
+            if seen is None:
+                return
+            self.weekly_seen[name] = seen
+            if seen[0] >= drain.RESERVE_LIMIT and self.reserve_flags.peek(name) and name not in self.held_out:
+                self.inventory_changed.set()
+        except Exception as error:  # never hold up the trace
+            print(f"Weekly usage check failed: {type(error).__name__}", file=sys.stderr, flush=True)
 
     def record_speeds(self, trace, raw, modified_ns):
         """Save a trace's per-turn speeds. A failure here never holds up the trace itself."""
@@ -1103,7 +1235,27 @@ class Dashboard:
                 "last_catalog_refresh": self.last_catalog_refresh,
                 "ultrafast_models": self.config.get("ultrafast_models", []),
                 "speed_policy": self.speed_policy(),
+                "display": self.display(),
                 "inference_url": self.config["inference_url"]}
+
+    def display(self):
+        """Shared display settings. show_fable: whether the web UI and the menu show each Claude account's Fable
+        weekly limit; on unless it was turned off."""
+        try:
+            data = json.loads(self.display_file.read_text())
+        except (OSError, ValueError):
+            data = {}
+        return {"show_fable": not (isinstance(data, dict) and data.get("show_fable") is False)}
+
+    def set_display(self, show_fable):
+        if not isinstance(show_fable, bool):
+            raise ValueError("show_fable must be boolean")
+        with self.speed_lock:
+            settings = {**self.display(), "show_fable": show_fable}
+            temporary = self.display_file.with_name(f".{self.display_file.name}.{os.getpid()}.tmp")
+            temporary.write_text(json.dumps(settings))
+            temporary.replace(self.display_file)
+        return self.display()
 
     def speed_policy(self):
         """The scheduler plugin's live policy file. Fallback is on unless the file says false."""
@@ -1229,12 +1381,35 @@ class Dashboard:
                 # Show the move in /api/status now rather than after the next inventory pass.
                 with self.lock:
                     target = self.passes_started + 1
-                    self.pending_fields[identifier] = (target, fields)
+                    self.pending_fields[identifier] = (target, {**self.pending_fields.get(identifier, (0, {}))[1], **fields})
                     for row in self.snapshot["accounts"]:
                         if row["id"] == identifier:
                             row.update(fields)
                 self.inventory_changed.set()
                 return {"id": identifier, **fields, "settle": target}
+        raise KeyError(identifier)
+
+    def pause(self, identifier, paused):
+        """Take an account out of routing entirely, or put it back. The proxy never selects a disabled credential."""
+        if not isinstance(paused, bool):
+            raise ValueError("paused must be boolean")
+        for file in self.proxy.manage("/credentials")["files"]:
+            if file.get("name") and account_id(file) == identifier:
+                fields = {"paused": paused, "enabled": not paused,
+                          "available": not paused and not file.get("requires_sign_in") and not file.get("unavailable")}
+                with self.status_lock:
+                    self.proxy.manage("/credentials/status", "PATCH", {"name": file["name"], "disabled": paused})
+                    # The operator owns the switch from here: the drain no longer holds the account out, so it never
+                    # switches a paused account back on, and a resumed one joins the drain plan afresh.
+                    self.held_out.set(file["name"], False)
+                    with self.lock:
+                        target = self.passes_started + 1
+                        self.pending_fields[identifier] = (target, {**self.pending_fields.get(identifier, (0, {}))[1], **fields})
+                        for row in self.snapshot["accounts"]:
+                            if row["id"] == identifier:
+                                row.update(fields)
+                self.inventory_changed.set()
+                return {"id": identifier, "paused": paused, "settle": target}
         raise KeyError(identifier)
 
     def use_reset(self, identifier):
@@ -1312,7 +1487,10 @@ class Dashboard:
         return self.describe_trace({**rows[0], "trace": body.decode("utf-8", "replace")})
 
     def tailnet(self):
-        """Tailnet address -> device, refreshed at most every five minutes and never on the request path twice."""
+        """Tailnet address -> device, refreshed at most every five minutes and never on the request path twice.
+
+        Every device ever seen stays in devices.json, so traces keep their machine names after a device leaves the
+        tailnet or while Tailscale is unavailable. A live name replaces a saved one for the same address."""
         with self.tailnet_lock:
             if time.monotonic() - self.tailnet_checked < 300:
                 return self.tailnet_names
@@ -1322,16 +1500,33 @@ class Dashboard:
                 status = json.loads(subprocess.run([binary, "status", "--json"], capture_output=True,
                                                    timeout=4, check=True,
                                                    env={**os.environ, "TAILSCALE_BE_CLI": "1"}).stdout)
-                names = {}
+                live = {}
                 peers = [(status.get("Self") or {}, True)] + [(peer, False) for peer in (status.get("Peer") or {}).values()]
                 for peer, is_self in peers:
                     name = peer.get("HostName") or (peer.get("DNSName") or "").split(".")[0]
                     for address in peer.get("TailscaleIPs") or []:
-                        names[address] = {"name": name or address, "os": peer.get("OS", ""), "self": is_self}
-                self.tailnet_names = names
+                        if name:
+                            live[address] = {"name": name, "os": peer.get("OS", ""), "self": is_self}
             except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
-                pass
+                return self.tailnet_names
+            known = {address: {**entry, "self": False} for address, entry in self.tailnet_names.items()}
+            known.update(live)
+            if known != self.tailnet_names:
+                self.tailnet_names = known
+                self.save_devices()
             return self.tailnet_names
+
+    def save_devices(self):
+        saved = {address: {"name": entry["name"], "os": entry["os"]} for address, entry in sorted(self.tailnet_names.items())}
+        temporary = self.devices_file.with_name(f".{self.devices_file.name}.{os.getpid()}.tmp")
+        try:
+            with open(temporary, "w", opener=lambda name, flags: os.open(name, flags | os.O_TRUNC, 0o600)) as output:
+                json.dump(saved, output, indent=2)
+                output.flush()
+                os.fsync(output.fileno())
+            temporary.replace(self.devices_file)
+        except OSError as error:
+            print(f"Could not save device names: {error}", file=sys.stderr, flush=True)
 
     def device(self, address, agent):
         if not address and not agent:
@@ -1352,16 +1547,17 @@ class Dashboard:
         metadata = f"""(SELECT DISTINCT trace_id, started_at, account, provider, client_ip, user_agent, status, model
                          FROM trace_metadata WHERE {since})"""
         settings = "SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096, optimize_read_in_order = 0, read_in_order_use_buffering = 0, optimize_distinct_in_order = 0, optimize_aggregation_in_order = 0"
+        headline_errors = f"countIf(status >= 400 AND NOT ({HEADLINE_NOISE_SQL})) AS errors"
         grouped = self.db.rows(f"""
             SELECT account, provider, client_ip, user_agent,
-                   count() AS requests, countIf(status >= 400) AS errors,
+                   count() AS requests, {headline_errors},
                    toUInt32(toUnixTimestamp(max(started_at))) AS last_at,
                    argMax(model, started_at) AS last_model
             FROM {metadata}
             GROUP BY account, provider, client_ip, user_agent {settings}""")
         buckets = self.db.rows(f"""
             SELECT intDiv(toUInt32(toUnixTimestamp(started_at)), {int(bucket)}) * {int(bucket)} AS t,
-                   count() AS requests, countIf(status >= 400) AS errors
+                   count() AS requests, {headline_errors}
             FROM {metadata}
             GROUP BY t ORDER BY t {settings}""")
         current = self.db.rows(f"""
@@ -1589,13 +1785,18 @@ class Dashboard:
                 issues.append({"kind": "trace_storage_low", "severity": "error" if share < DISK_CRITICAL_FREE else "warning",
                                "message": f"Trace storage is {round((1 - share) * 100)}% full ({free / 2**30:.1f} GiB free). "
                                           "Traces are kept forever, so grow the disk or delete old traces before it fills."})
-        accounts = [account for account in snapshot.get("accounts", []) if account.get("enabled")]
-        for provider in sorted({account["provider"] for account in accounts}):
+        everyone = snapshot.get("accounts", [])
+        accounts = [account for account in everyone if account.get("enabled")]
+        # Pausing every Codex or Claude account still leaves that pool unable to serve; other providers can rest.
+        providers = {account["provider"] for account in accounts}
+        providers |= {account["provider"] for account in everyone if account["provider"] in ("codex", "claude")}
+        for provider in sorted(providers):
             members = [account for account in accounts if account["provider"] == provider]
             if not any(account.get("available") and not (account.get("drain") or {}).get("out_until")
                        for account in members):
                 name = provider.title()
-                message = (claude_out_message(members) if provider == "claude"
+                message = (claude_out_message(members) if provider == "claude" and members
+                           else f"{name} has every account paused, so {name} requests are failing." if not members
                            else f"{name} has no working account, so {name} requests are failing.")
                 issues.append({"kind": "provider_down", "severity": "error", "provider": provider, "message": message})
         for account in accounts:
@@ -1604,7 +1805,7 @@ class Dashboard:
             if account.get("requires_sign_in"):
                 issues.append({"kind": "sign_in_required", "severity": "warning", **details,
                                "message": f"{who} needs to sign in again."})
-            elif not account.get("available"):
+            elif not account.get("available") and account.get("status") != "Held out":  # held out on purpose
                 issues.append({"kind": "account_unavailable", "severity": "warning", **details,
                                "message": f"{who} is unavailable ({account.get('status') or 'unknown'})."})
         seats = [account for account in accounts if account["provider"] == "codex" and account.get("ultrafast")]
@@ -1615,6 +1816,17 @@ class Dashboard:
                            "fallback": fallback,
                            "message": f"Ultrafast requests are running as Fast because {names} is unavailable." if fallback
                            else f"Ultrafast requests are being rejected because {names} is unavailable."})
+        slow = [account for account in seats if (account.get("ultrafast_check") or {}).get("verdict") == speed_check.NOT_DELIVERING]
+        serving = [account["label"] for account in seats if account not in slow and account.get("available")]
+        for account in slow:
+            check = account["ultrafast_check"]
+            outcome = (f"go to {' and '.join(serving)}" if serving
+                       else "run as Fast" if self.speed_policy()["ultrafast_fallback"] else "are rejected")
+            issues.append({"kind": "ultrafast_not_delivered", "severity": "warning", "provider": "codex",
+                           "account": account["label"], "account_id": account["id"], "tok_s": check.get("tok_s"),
+                           "message": f"{account['label']} isn't getting Ultrafast from OpenAI: its last check ran at "
+                                      f"{check.get('tok_s', 0):.0f} tokens a second on {check.get('model')}. "
+                                      f"Ultrafast requests {outcome} until a check passes."})
         rank = {"error": 0, "warning": 1}
         return sorted(issues, key=lambda issue: rank[issue["severity"]])
 
@@ -1715,7 +1927,23 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def handle_one_request(self):
+        """Alert calls are logged with caller, status, duration and what was handed off, so a bot reporting
+        "fetch failed" can be checked against whether its request ever reached the hub."""
+        started = time.monotonic()
+        self.sent_status, self.handed_off, self.failure = None, None, None
+        super().handle_one_request()
+        path = urlsplit(getattr(self, "path", "") or "").path
+        if path.startswith("/api/alerts"):
+            headers = getattr(self, "headers", None) or {}
+            record = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": "alerts_api", "method": self.command,
+                      "path": path, "status": self.sent_status, "ms": round((time.monotonic() - started) * 1000),
+                      "caller": headers.get("Tailscale-User-Login") or ("events key" if headers.get("Authorization") else None),
+                      "handed_off": self.handed_off, "error": self.failure}
+            print(json.dumps({key: value for key, value in record.items() if value is not None}), file=sys.stderr, flush=True)
+
     def respond(self, status, payload, content_type="application/json; charset=utf-8"):
+        self.sent_status = status
         data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode()
         try:
             self.send_response(status)
@@ -1728,8 +1956,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError) as error:
+            self.failure = f"client hung up before the reply: {type(error).__name__}"
 
     def send_error(self, code, message=None, explain=None):
         messages = {400: "Malformed HTTP request.", 404: "Not found.", 501: "This HTTP method is not supported."}
@@ -1870,7 +2098,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def alert_action(self, body):
         if self.path == "/api/alerts/claim":
-            return self.app.alerts.claim()
+            result = self.app.alerts.claim()
+            self.handed_off = [f"{alert['id']}:{alert['reason']}" for alert in result["alerts"]]
+            return result
         if self.path == "/api/alerts/ack":
             ids = body.get("ids")
             if body.get("all") is not True and not (isinstance(ids, list) and ids):
@@ -1923,9 +2153,20 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.respond(200, self.app.set_ultrafast_fallback(body.get("ultrafast_fallback")))
                 return
+            if self.path == "/api/ultrafast-check":
+                self.app.ultrafast_check_now.set()
+                self.respond(202, {"queued": True})
+                return
+            if self.path == "/api/display":
+                self.respond(200, self.app.set_display(body.get("show_fable")))
+                return
             match = re.fullmatch(r"/api/accounts/([0-9a-f]{24})/reserve", self.path)
             if match:
                 self.respond(200, self.app.reserve(match[1], body.get("reserve")))
+                return
+            match = re.fullmatch(r"/api/accounts/([0-9a-f]{24})/pause", self.path)
+            if match:
+                self.respond(200, self.app.pause(match[1], body.get("paused")))
                 return
             match = re.fullmatch(r"/api/accounts/([0-9a-f]{24})/reset", self.path)
             if match:
@@ -1956,7 +2197,9 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(error.status, {'error': str(error)})
         except ValueError as error:
             messages = {"reserve must be boolean": "The reserve setting must be true or false.",
+                        "paused must be boolean": "The paused setting must be true or false.",
                         "invalid fallback setting": "The Ultrafast fallback setting must be true or false.",
+                        "show_fable must be boolean": "The Fable limit setting must be true or false.",
                         "no policy file configured": "Configure a tier policy file before changing fallback settings.",
                         "no Ultrafast credential in the policy": "Configure an Ultrafast account in the tier policy first.",
                         "Invalid provider": "Provide a model provider.", "ids or all required": "Provide alert ids or set all to true."}

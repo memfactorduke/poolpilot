@@ -7,8 +7,9 @@ import unittest
 from collections import deque
 from pathlib import Path
 from threading import Lock
+from types import SimpleNamespace
 
-from dashboard import FALLBACK_SQL, NOISE_SQL, Dashboard, burn_window, is_fallback, live_window
+from dashboard import FALLBACK_SQL, NOISE_SQL, Dashboard, burn_window, claude_windows, is_fallback, live_window
 
 
 class FakeDB:
@@ -76,6 +77,37 @@ FLOOR = ("Claude Code 2.1.280 does not support this model; version 2.1.290 or ne
          "Run 'claude update', or update the Claude desktop app, then try again.")
 
 
+class FableLimitTest(unittest.TestCase):
+    def test_weekly_scoped_rows_read_as_their_model_and_the_toggle_defaults_on(self):
+        body = {"five_hour": {"utilization": 12.0, "resets_at": "2026-11-18T20:00:00Z"},
+                "seven_day": {"utilization": 40.0, "resets_at": "2026-11-22T00:00:00Z"},
+                "limits": [{"kind": "session", "percent": 12.0, "resets_at": None},
+                           {"kind": "weekly_scoped", "group": "weekly", "percent": 63.0,
+                            "resets_at": "2026-11-21T00:00:00Z", "scope": {"model": {"display_name": "Fable"}}},
+                           {"kind": "weekly_scoped", "scope": {"surface": {"display_name": "Cowork"}}},
+                           {"kind": "weekly_scoped", "scope": None}, "junk"]}
+        windows = claude_windows(body)
+        self.assertEqual(windows["Fable"], {"utilization": 63.0, "resets_at": "2026-11-21T00:00:00Z"})
+        self.assertEqual(sorted(name for name, window in windows.items() if window), ["Fable", "Session", "Weekly"])
+        self.assertEqual(claude_windows({"limits": "nope"})["Weekly"], None)
+        with tempfile.TemporaryDirectory() as directory:
+            app = dashboard()
+            app.display_file = Path(directory) / "display.json"
+            self.assertEqual(app.display(), {"show_fable": True})
+            self.assertEqual(app.set_display(False), {"show_fable": False})
+            app.passes_started = app.passes_done = 0
+            app.policy = SimpleNamespace(read=lambda: ({}, "r1"))
+            app.auth_history.summary = lambda: ({}, None)
+            app.last_import = app.deferred_oversize_traces = app.last_catalog_refresh = None
+            app.config["inference_url"] = "http://hub:8317"
+            self.assertEqual(app.status()["display"], {"show_fable": False})
+            self.assertEqual(app.set_display(True), {"show_fable": True})
+            with self.assertRaises(ValueError):
+                app.set_display("off")
+            app.display_file.write_text("not json")
+            self.assertEqual(app.display(), {"show_fable": True})
+
+
 class SpeedPolicyTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -131,6 +163,21 @@ class EventsTest(unittest.TestCase):
         self.assertEqual(kinds, ["sign_in_required", "ultrafast_degraded"])
         self.assertIn("running as Fast", feed["open_issues"][1]["message"])
         self.assertNotIn(".json", json.dumps(feed))
+
+    def test_paused_accounts_raise_no_issues_until_a_whole_pool_is_paused(self):
+        paused = dict(enabled=False, paused=True, available=False)
+        app = dashboard(accounts=[account("FD_MF", ultrafast=True, requires_sign_in=True, **paused), account("IB-AI")])
+        self.assertEqual(app.open_issues(app.snapshot), [])
+        app = dashboard(accounts=[account("FD_MF", **paused), account("IB-AI", **paused),
+                                  account("Grok", provider="xai", **paused)])
+        issues = app.open_issues(app.snapshot)
+        self.assertEqual([(issue["kind"], issue["provider"]) for issue in issues], [("provider_down", "codex")])
+        self.assertEqual(issues[0]["message"], "Codex has every account paused, so Codex requests are failing.")
+
+    def test_an_account_the_hub_holds_out_on_purpose_raises_no_issue(self):
+        app = dashboard(accounts=[account("Main", provider="claude", available=False, status="Held out"),
+                                  account("ai", provider="claude"), account("IB-AI")])
+        self.assertEqual(app.open_issues(app.snapshot), [])
 
     def test_cursor_is_bounded_to_a_week_and_queries_ingestion_time(self):
         app = dashboard()
@@ -258,6 +305,24 @@ class EventsTest(unittest.TestCase):
         self.assertEqual(next(item for item in app.open_issues(app.snapshot) if item["kind"] == "trace_storage_low")["severity"], "error")
         app.storage_space = (30 * 2**30, 63 * 2**30)
         self.assertNotIn("trace_storage_low", [item["kind"] for item in app.open_issues(app.snapshot)])
+
+    def test_account_not_served_at_ultrafast_is_an_open_issue(self):
+        slow = {"verdict": "not_delivering", "tok_s": 50.2, "model": "gpt-6.2-sol", "checked_at": 1}
+        good = {"verdict": "delivering", "tok_s": 281.0, "model": "gpt-6.2-sol", "checked_at": 1}
+        app = dashboard(accounts=[account("FD_MF", ultrafast=True, ultrafast_check=slow),
+                                  account("Main", ultrafast=True, ultrafast_check=good), account("IB-AI")])
+        issue, = app.open_issues(app.snapshot)
+        self.assertEqual((issue["kind"], issue["account"], issue["severity"]), ("ultrafast_not_delivered", "FD_MF", "warning"))
+        self.assertEqual(issue["message"], "FD_MF isn't getting Ultrafast from OpenAI: its last check ran at 50 tokens "
+                                           "a second on gpt-6.2-sol. Ultrafast requests go to Main until a check passes.")
+        app = dashboard(accounts=[account("FD_MF", ultrafast=True, ultrafast_check=slow),
+                                  account("Main", ultrafast=True, ultrafast_check=slow)])
+        self.assertEqual([issue["account"] for issue in app.open_issues(app.snapshot)], ["FD_MF", "Main"])
+        self.assertIn("Ultrafast requests run as Fast until a check passes.", app.open_issues(app.snapshot)[0]["message"])
+        # A paused account raises nothing.
+        app = dashboard(accounts=[account("FD_MF", ultrafast=True, ultrafast_check=slow, enabled=False, paused=True,
+                                          available=False), account("IB-AI")])
+        self.assertEqual(app.open_issues(app.snapshot), [])
 
     def test_strict_mode_says_requests_are_rejected(self):
         directory = tempfile.TemporaryDirectory()

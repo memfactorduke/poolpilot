@@ -48,6 +48,28 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertEqual(response.status, 503)
         self.assertNotIn("secret", data.decode())
 
+    def test_pause_route_passes_the_flag_and_rejects_a_non_boolean(self):
+        calls = []
+        self.app.pause = lambda identifier, paused: calls.append((identifier, paused)) or {"id": identifier, "paused": paused, "settle": 3}
+        response, data = self.request("POST", "/api/accounts/" + "b" * 24 + "/pause", '{"paused":true}')
+        self.assertEqual((response.status, json.loads(data)["paused"]), (200, True))
+        self.assertEqual(calls, [("b" * 24, True)])
+        self.app.pause = lambda *_: (_ for _ in ()).throw(ValueError("paused must be boolean"))
+        response, data = self.request("POST", "/api/accounts/" + "b" * 24 + "/pause", '{"paused":"yes"}')
+        self.assertEqual(response.status, 400)
+        self.assertIn("paused setting", json.loads(data)["error"])
+
+    def test_display_route_sets_the_fable_toggle_and_rejects_a_non_boolean(self):
+        calls = []
+        self.app.set_display = lambda show: calls.append(show) or {"show_fable": show}
+        response, data = self.request("POST", "/api/display", '{"show_fable":false}')
+        self.assertEqual((response.status, json.loads(data)), (200, {"show_fable": False}))
+        self.assertEqual(calls, [False])
+        self.app.set_display = lambda *_: (_ for _ in ()).throw(ValueError("show_fable must be boolean"))
+        response, data = self.request("POST", "/api/display", '{"show_fable":"no"}')
+        self.assertEqual(response.status, 400)
+        self.assertIn("Fable limit setting", json.loads(data)["error"])
+
     def test_assets_are_not_cached(self):
         for path in ("/", "/app.js", "/style.css"):
             response, data = self.request("GET", path)
@@ -63,6 +85,22 @@ class DashboardHTTPTest(unittest.TestCase):
         response, data = self.request("HEAD", "/")
         self.assertEqual(response.status, 501)
         self.assertEqual(data, b"")
+
+    def test_alert_calls_are_logged_with_caller_status_timing_and_handoff(self):
+        import contextlib
+        import io
+        self.app.alerts = SimpleNamespace(claim=lambda: {"alerts": [{"id": "abc123", "reason": "new"}], "unacknowledged": 1},
+                                          pending=lambda: (_ for _ in ()).throw(OSError("db locked")))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.request("POST", "/api/alerts/claim", "{}")[0].status, 200)
+            self.assertEqual(self.request("GET", "/api/alerts")[0].status, 503)
+            self.assertEqual(self.request("GET", "/app.js")[0].status, 200)  # not an alert call: not logged
+        claim, listing = [json.loads(line) for line in stderr.getvalue().splitlines()]
+        self.assertEqual((claim["event"], claim["path"], claim["status"], claim["caller"], claim["handed_off"]),
+                         ("alerts_api", "/api/alerts/claim", 200, "owner@test", ["abc123:new"]))
+        self.assertIsInstance(claim["ms"], int)
+        self.assertEqual((listing["path"], listing["status"]), ("/api/alerts", 503))
 
     def test_request_limits_and_upstream_failures_are_clear(self):
         response, data = self.request("POST", "/api/models", " " * 16385)

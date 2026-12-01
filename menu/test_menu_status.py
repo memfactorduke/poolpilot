@@ -32,6 +32,16 @@ class MenuStatusTest(unittest.TestCase):
         signed_out = poolpilot.seat_record(row('Out', provider='codex', requires_sign_in=True, resets={'available': 1}))
         self.assertEqual(signed_out['resets']['available'], 0)
 
+    def test_fable_limit_follows_the_hub_setting(self):
+        claude = row('Claude', quota={**row('x')['quota'], 'Fable': {'used': 63.0, 'reset': '2026-11-21T00:00:00Z'}})
+        self.assertEqual([x['name'] for x in poolpilot.seat_record(claude)['scoped']], ['Fable'])
+        self.assertEqual(poolpilot.seat_record(claude, fable=False)['scoped'], [])
+        self.assertTrue(poolpilot.show_fable({}))
+        self.assertTrue(poolpilot.show_fable({'display': {'show_fable': True}}))
+        self.assertFalse(poolpilot.show_fable({'display': {'show_fable': False}}))
+        out = poolpilot.seat_record(row('Out', quota={**claude['quota'], 'Fable': {'used': 100.0}}))
+        self.assertEqual(out['state'], 'ready', 'A spent Fable limit leaves the account serving other models')
+
     def test_rate_limited_account_is_out_not_signed_out(self):
         # The hub before the cooldown status reported a rate-limited account this way.
         seat = poolpilot.seat_record(row('FourBoxes', available=False, status='error', quota={

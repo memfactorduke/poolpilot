@@ -67,6 +67,7 @@ const activityCache = new Map();
 let resetArmed = null; // {id, until}: the reset button asks once more before it spends a credit
 let resetBusy = null;
 const pendingReserve = new Map(); // account id -> reserve, shown while the move is on its way to the hub
+const pendingPause = new Map(); // account id -> paused, shown while the change is on its way to the hub
 const pendingModels = new Map(); // "provider/id" -> enabled, shown while the switch is on its way to the hub
 let modelQueue = Promise.resolve(); // model toggles run one at a time, each with the revision the last one returned
 let settling = 0;
@@ -224,13 +225,17 @@ const PROVIDER_ORDER = ["codex", "claude", "xai"];
 const SIGN_IN_PROVIDERS = ["codex", "claude"];
 // Pools the devices depend on: one of these going fully down is worth a banner. Others (xAI) only list in Issues.
 const ESSENTIAL_PROVIDERS = ["codex", "claude"];
-const STATE_LABEL = {ready: "Ready", reserve: "Reserve", limit: "At limit", signin: "Needs sign-in", down: "Unavailable", off: "Off"};
+const STATE_LABEL = {ready: "Ready", reserve: "Reserve", limit: "At limit", signin: "Needs sign-in", down: "Unavailable", paused: "Paused"};
 const PLAN_NAMES = {
   plus: "Plus", team: "Team", pro: "Pro", prolite: "Pro Lite", promax: "Pro Max", free: "Free", edu: "Edu",
   enterprise: "Enterprise", business: "Business", self_serve_business_prolite: "Business Pro Lite",
   max: "Max", max_5x: "Max 5×", max_20x: "Max 20×", team_premium: "Team Premium",
 };
 const WINDOW_ORDER = ["Session", "Weekly"];
+// The Fable weekly limit, named as Claude Code names it. One hub setting shows or hides it here and in the menu.
+const isFable = (name) => /^fable\b/i.test(name);
+let pendingFable = null; // the Fable setting on its way to the hub
+const fableShown = () => pendingFable ?? snapshot?.display?.show_fable !== false;
 
 const providerInfo = (provider) => PROVIDERS[provider] || {name: provider ? provider[0].toUpperCase() + provider.slice(1) : "Other", glyph: "globe"};
 const providerRank = (provider) => (PROVIDER_ORDER.indexOf(provider) + 1) || 99;
@@ -262,18 +267,23 @@ function findAccount(id) {
 function quotaWindows(account) {
   const rank = (name) => (WINDOW_ORDER.indexOf(name) + 1) || 9;
   return Object.entries(account.quota ?? {})
-    .filter(([, quota]) => quota && quota.used !== null && quota.used !== undefined && Number.isFinite(Number(quota.used)))
+    .filter(([name, quota]) => quota && quota.used !== null && quota.used !== undefined && Number.isFinite(Number(quota.used))
+      && (fableShown() || !isFable(name)))
     .map(([name, quota]) => ({name, left: clamp(100 - Number(quota.used)), reset: toDate(quota.reset)}))
     .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
 }
 
+// Only the 5-hour and weekly windows stop an account; a spent per-model cap (Fable) leaves its other models running.
 function exhaustedWindow(account) {
-  return quotaWindows(account).find((window) => window.left <= 0) ?? null;
+  return quotaWindows(account).find((window) => WINDOW_ORDER.includes(window.name) && window.left <= 0) ?? null;
 }
 
+// A paused account is out of routing whatever else is true of it, so that state wins.
+const isPaused = (account) => account.enabled === false;
+
 function accountState(account) {
+  if (isPaused(account)) return "paused";
   if (account.requires_sign_in) return "signin";
-  if (account.enabled === false) return "off";
   if (exhaustedWindow(account)) return "limit";
   if (!account.available) return "down";
   if (account.reserve) return "reserve";
@@ -319,8 +329,9 @@ function pool(provider) {
   const ready = regular.filter((account) => accountState(account) === "ready");
   return {
     all, regular, weighted, windows, ready, usableReserve,
-    reserve: all.filter((account) => account.reserve),
-    signin: all.filter((account) => account.requires_sign_in),
+    reserve: all.filter((account) => account.reserve && !isPaused(account)),
+    paused: all.filter(isPaused),
+    signin: all.filter((account) => account.requires_sign_in && !isPaused(account)),
     level: !all.length ? "off" : !ready.length && !usableReserve.length ? "down" : ready.length < regular.length ? "degraded" : "ok",
   };
 }
@@ -328,7 +339,7 @@ function pool(provider) {
 function failureCause(account) {
   const state = accountState(account);
   if (state === "signin") return "needs sign-in";
-  if (state === "off") return "is turned off";
+  if (state === "paused") return "is paused";
   if (state === "limit") {
     const back = exhaustedWindow(account)?.reset;
     return back ? `is at its quota limit until ${when(back)}` : "is at its quota limit";
@@ -433,10 +444,11 @@ function issues() {
     const first = failing[0] ?? summary.all[0];
     const text = summary.all.length === 1
       ? `Its only account, ${first.label}, ${failureCause(first)}. ${name} requests fail until it's fixed.`
-      : `None of its ${summary.all.length} accounts can take requests: ${failing.map((account) => `${account.label} ${failureCause(account)}`).join("; ")}.`;
-    list.push({tone: "bad", critical: ESSENTIAL_PROVIDERS.includes(provider), icon: "alert", title: `${name} is down.`, text, action: first.requires_sign_in ? signInAction(first) : inspectAction(first)});
+      : !failing.length ? `All ${summary.all.length} of its accounts are paused. ${name} requests fail until you resume one.`
+        : `None of its ${summary.all.length} accounts can take requests: ${summary.all.map((account) => `${account.label} ${failureCause(account)}`).join("; ")}.`;
+    list.push({tone: "bad", critical: ESSENTIAL_PROVIDERS.includes(provider), icon: "alert", title: `${name} is down.`, text, action: first.requires_sign_in && !isPaused(first) ? signInAction(first) : inspectAction(first)});
   }
-  const needing = accounts().filter((account) => account.requires_sign_in && !down.has(account.provider))
+  const needing = accounts().filter((account) => account.requires_sign_in && !isPaused(account) && !down.has(account.provider))
     .sort((a, b) => (signInSince(a) ?? 0) - (signInSince(b) ?? 0));
   for (const account of needing.slice(0, 3)) {
     const since = signInSince(account);
@@ -457,6 +469,14 @@ function issues() {
   }
   const seats = accounts("codex").filter((account) => account.ultrafast && account.enabled !== false);
   const seatNames = seats.map((account) => account.label).join(", ");
+  const slow = seats.filter((account) => !ultrafastDelivered(account));
+  if (slow.length) {
+    const others = seats.filter(canServeUltrafast).map((account) => account.label).join(" and ");
+    list.push({tone: "warn", icon: "bolt",
+      title: `${slow.map((account) => account.label).join(", ")} ${slow.length === 1 ? "isn't" : "aren't"} getting Ultrafast from OpenAI.`,
+      text: `The last speed check ran at ${slow.map((account) => Math.round(account.ultrafast_check.tok_s ?? 0)).join(" and ")} tokens a second. Ultrafast requests ${others ? `go to ${others}` : fallbackOn() ? "run as Fast" : "are rejected"} until a check passes. The hub checks again every few hours.`,
+      action: inspectAction(slow[0])});
+  }
   if (seats.length && !seats.some((account) => ["ready", "reserve"].includes(accountState(account))) && !down.has("codex")) {
     list.push({tone: "warn", icon: "bolt", title: fallbackOn() ? "Ultrafast is running as Fast." : "Ultrafast requests are being rejected.",
       text: fallbackOn() ? `${seatNames} can't take requests, so Ultrafast requests run as Fast on other accounts. Each one is reported.`
@@ -645,9 +665,11 @@ function renderSummary() {
       : summary.signin.length ? h("span", {class: "right warn-text", text: `${summary.signin.length} needs sign-in`})
         : h("span", {class: "right", text: plural(summary.all.length, "account")});
     const foot = [
-      h("span", {}, "Ready ", h("b", {text: `${summary.ready.length} of ${summary.regular.length}`}), ` · ${summary.reserve.length} reserve`),
+      h("span", {}, "Ready ", h("b", {text: `${summary.ready.length} of ${summary.regular.length}`}), ` · ${summary.reserve.length} reserve`,
+        summary.paused.length ? ` · ${summary.paused.length} paused` : ""),
       ...caps.map((window) => h("span", {}, `${window.name} `, h("b", {text: percent(window.left)}))),
       !summary.weighted && summary.regular.length > 1 && main.length ? h("span", {text: "Weighted equally (plans unknown)"}) : null,
+      provider === "claude" ? fableControl() : null,
     ];
     return h("div", {class: `card sum ${summary.level}`},
       h("div", {class: "sum-h"}, glyph(provider), h("h3", {text: `${providerInfo(provider).name} pool`}), right),
@@ -657,6 +679,34 @@ function renderSummary() {
   const box = element("summary");
   box.style.setProperty("--pools", String(Math.max(1, Math.min(3, cards.length))));
   box.replaceChildren(...cards);
+}
+
+// "Fable limit" switch on the Claude pool card. The hub keeps it, so the menu on every Mac follows it too.
+function fableControl() {
+  const on = fableShown();
+  const toggle = h("button", {class: "switch", type: "button", role: "switch", id: "fable-switch", "aria-checked": String(on),
+    "aria-busy": pendingFable === null ? null : "true", "aria-label": "Show the Fable weekly limit",
+    title: "Show each Claude account's Fable weekly limit here and in the menu bar"});
+  toggle.addEventListener("click", () => setFable(!on));
+  return h("span", {class: "fable-ctl"}, h("label", {for: "fable-switch", text: "Fable limit"}), toggle);
+}
+
+async function setFable(show) {
+  if (pendingFable !== null || fableShown() === show) return;
+  const previous = snapshot.display;
+  pendingFable = show;
+  renderPage();
+  try {
+    snapshot.display = await request("/api/display", {show_fable: show});
+    notice(show ? "Showing the Fable weekly limit here and in the menu bar." : "Hiding the Fable weekly limit here and in the menu bar.", "success");
+  } catch (error) {
+    snapshot.display = previous;
+    notice(error);
+  }
+  pendingFable = null;
+  ++refreshGeneration; // a status read that left before the change would show it undone
+  renderPage();
+  document.getElementById("fable-switch")?.focus();
 }
 
 function meter(label, window) {
@@ -675,21 +725,20 @@ function trafficPhrase(account) {
 function accountNode(account) {
   const state = accountState(account);
   const windows = quotaWindows(account);
-  const chip = {limit: "At limit", signin: "Needs sign-in", down: "Unavailable", off: "Off"}[state];
+  const chip = {limit: "At limit", signin: "Needs sign-in", down: "Unavailable", paused: "Paused"}[state];
   let body;
   if (state === "signin") {
     const since = signInSince(account);
     body = h("div", {class: "acct-alert"}, icon("alert", "i xs"), h("span", {text: "Signed out"}), since ? h("span", {class: "muted", text: `since ${when(since)}`}) : null);
   } else if (state === "down") {
     body = h("div", {class: "acct-alert"}, icon("alert", "i xs"), h("span", {text: failureCause(account).replace(/^is /, "").replace(/^failing \((.*)\)$/, "$1")}));
-  } else if (state === "off") {
-    body = h("div", {class: "acct-alert quiet"}, h("span", {text: "Turned off on the proxy"}));
   } else if (!windows.length) {
-    body = h("div", {class: "acct-alert quiet"}, h("span", {text: "No quota reported"}));
+    body = h("div", {class: "acct-alert quiet"}, h("span", {text: state === "paused" ? "Takes no requests" : "No quota reported"}));
   } else {
     const session = windows.find((window) => window.name === "Session");
     const weekly = windows.find((window) => window.name === "Weekly");
-    const shown = [session && meter("5 h", session), weekly && meter("Week", weekly)].filter(Boolean);
+    const fable = windows.find((window) => isFable(window.name));
+    const shown = [session && meter("5 h", session), weekly && meter("Week", weekly), fable && meter("Fable", fable)].filter(Boolean);
     if (!shown.length) shown.push(meter(windows[0].name, windows[0]));
     body = h("div", {class: `mms ${shown.length === 1 ? "one" : ""}`.trim()}, shown);
   }
@@ -702,7 +751,7 @@ function accountNode(account) {
   },
   h("div", {class: "acct-top"}, h("span", {class: `sdot ${state}`}), h("span", {class: "acct-name", text: account.label}),
     account.ultrafast ? h("span", {class: "uf", title: "Ultrafast account"}, icon("bolt", "")) : null,
-    bankedResets(account) && !["signin", "off"].includes(state) ? h("span", {class: `rst${state === "limit" ? " hot" : ""}`, title: resetTitle(account)}, icon("reset", ""), String(bankedResets(account).available)) : null,
+    bankedResets(account) && !["signin", "paused"].includes(state) ? h("span", {class: `rst${state === "limit" ? " hot" : ""}`, title: resetTitle(account)}, icon("reset", ""), String(bankedResets(account).available)) : null,
     chip ? h("span", {class: `chip ${state}`, text: chip}) : null,
     plan ? h("span", {class: "acct-plan", text: plan}) : null),
   body);
@@ -711,14 +760,17 @@ function accountNode(account) {
 function renderAccounts() {
   const groups = providers().map((provider) => {
     const list = sortAccounts(accounts(provider));
-    const regular = list.filter((account) => !account.reserve);
-    const reserve = list.filter((account) => account.reserve);
+    const regular = list.filter((account) => !account.reserve && !isPaused(account));
+    const reserve = list.filter((account) => account.reserve && !isPaused(account));
+    const paused = list.filter(isPaused);
     return h("div", {class: "group", dataset: {provider}},
       h("div", {class: "colcap"}, glyph(provider, "tiny"), providerInfo(provider).name, h("span", {class: "n", text: plural(list.length, "account")})),
       regular.map(accountNode),
       reserve.length ? h("div", {class: "rsv"}, h("b", {text: "Reserve"}),
         provider === "claude" ? "· in its last 2 days, or when regular accounts are out" : "· only when regular accounts are out") : null,
-      reserve.map(accountNode));
+      reserve.map(accountNode),
+      paused.length ? h("div", {class: "rsv"}, h("b", {text: "Paused"}), "· never used for requests") : null,
+      paused.map(accountNode));
   });
   element("accounts").replaceChildren(...(groups.length ? groups : [h("div", {class: "empty-col"}, h("b", {text: "No accounts yet"}), "Add a Codex or Claude account to start the pool.")]));
 }
@@ -895,7 +947,7 @@ function drawWires() {
       const nodeElement = element(`account-${account.id}`);
       if (!nodeElement) return;
       const state = accountState(account);
-      if (state === "off") return;
+      if (state === "paused") return;
       const n = rel(nodeElement);
       const lit = selectedAccount === account.id;
       const x1 = n.r;
@@ -937,7 +989,7 @@ function drawWires() {
         width = 1.6;
         wire("limit", points, width, lit);
         const back = exhaustedWindow(account)?.reset;
-        tag(`limit${lit ? " hl" : ""}`, labelX, y1, title, icon("clock", "i"), back ? `back ${clockTime(back)}` : "at limit");
+        tag(`limit${lit ? " hl" : ""}`, labelX, y1, title, icon("clock", "i"), back ? `back ${when(back)}` : "at limit");
         portClass = "limit";
       } else {
         wire("reserve", points, width, lit);
@@ -1073,8 +1125,8 @@ function renderInspector() {
     banner = callout("plain", "archive", "Reserve account.", account.provider === "claude"
       ? "Joins the drain queue in the last 2 days before its weekly reset and keeps its last 30% for when every regular Claude account is out."
       : `Takes work only when every regular ${name} account is out of quota or signed out.`);
-  } else if (state === "off") {
-    banner = callout("plain", "info", "Turned off.", "The proxy has this credential disabled.");
+  } else if (state === "paused") {
+    banner = callout("plain", "pause", "Paused.", `Never takes requests, even when every other ${name} account is out. Resume puts it back${account.reserve ? " in reserve" : " in the pool"}.${account.requires_sign_in ? " It also needs sign-in." : ""}`);
   } else if (usage) {
     banner = callout("plain", "arrow", `Took ${percent(share)} of ${name} requests`, `in the ${windowWords()} (${plural(usage.requests, "request")})${account.ultrafast ? ". It's the Ultrafast account" : ""}.`);
   }
@@ -1095,7 +1147,11 @@ function renderInspector() {
     "aria-busy": pendingReserve.has(account.id) ? "true" : null, disabled: pendingReserve.has(account.id), onclick: () => toggleReserve(account.id)},
     icon("archive", "i sm"), account.reserve ? "Move to regular" : "Move to reserve") : null;
   const openHistory = () => { historyQuery = account.id; historyPaged = false; };
-  const resetButton = bankedResets(account) && !["signin", "off"].includes(state) ? resetControl(account, state) : null;
+  const resetButton = bankedResets(account) && !["signin", "paused"].includes(state) ? resetControl(account, state) : null;
+  const paused = isPaused(account);
+  const pauseButton = h("button", {class: "btn", type: "button", id: `inspector-${account.id}-pause`, "aria-pressed": String(paused),
+    "aria-busy": pendingPause.has(account.id) ? "true" : null, disabled: pendingPause.has(account.id), onclick: () => togglePause(account.id)},
+    icon(paused ? "play" : "pause", "i sm"), paused ? "Resume" : "Pause");
 
   element("inspector").replaceChildren(
     h("div", {class: "insp-h"},
@@ -1108,7 +1164,7 @@ function renderInspector() {
         account.weight !== null && account.weight !== undefined
           ? [" · weight ", h("span", {class: "mono", text: account.weight}), account.reserve || !totalWeight ? "" : [" of ", h("span", {class: "mono", text: totalWeight}), ` in the ${name} pool`]]
           : " · weight not set",
-        account.reserve ? " (not counted while in reserve)" : ""),
+        paused ? " (not counted while paused)" : account.reserve ? " (not counted while in reserve)" : ""),
       banner),
     h("div", {class: "insp-b"},
       h("div", {class: "isec"}, h("h3", {text: "Quota windows"}), quota),
@@ -1121,6 +1177,9 @@ function renderInspector() {
             : expiry ? h("span", {class: expiry < new Date() ? "bad-text" : ""}, `${expiry < new Date() ? "Expired" : "Expires"} ${when(expiry)} · `, poolTime(expiry)) : h("span", {class: "muted", text: "Unknown"})),
           canSignIn ? [h("dt", {text: "Sign-ins · 30 days"}), h("dd", {class: "num", text: String(account.auth?.reauth_count_30d ?? 0)})] : null,
           ["codex", "claude"].includes(account.provider) ? [h("dt", {text: "Banked resets"}), h("dd", {}, resetLine(account))] : null,
+          account.ultrafast_check?.checked_at ? [h("dt", {text: "Ultrafast check"}), h("dd", {},
+            h("span", {class: ultrafastDelivered(account) ? "" : "bad-text", text: `${ultrafastDelivered(account) ? "Delivered" : "Not delivered"}: ${Math.round(account.ultrafast_check.tok_s ?? 0)} tokens a second`}),
+            ` · ${when(new Date(account.ultrafast_check.checked_at * 1000))}`)] : null,
           h("dt", {text: "Models"}), h("dd", {}, `${offered.length} offered`, catalog.length ? h("span", {class: "muted", text: `· ${onCount} on in the catalog`}) : null)),
         offered.length ? h("div", {class: "modelchips"}, offered.slice(0, 24).map((model) => h("span", {class: enabled.get(model) === false ? "off" : "", text: model})),
           offered.length > 24 ? h("span", {text: `+${offered.length - 24}`}) : null) : null),
@@ -1137,15 +1196,17 @@ function renderInspector() {
               return h("div", {class: "cl"}, h("span", {class: "ci"}, icon(appIcon(client.app), "i")), h("span", {text: client.app}),
                 h("span", {class: "muted dname", text: `${client.device.name} · ${formatCount(edge.requests)}`}));
             })) : null,
-          ] : h("p", {class: "note-p", text: state === "reserve" ? "No requests. Reserve accounts wait until regular accounts run out." : `No requests in the ${windowWords()}.`})),
+          ] : h("p", {class: "note-p", text: state === "reserve" ? "No requests. Reserve accounts wait until regular accounts run out."
+            : state === "paused" ? "No requests. Paused accounts take none." : `No requests in the ${windowWords()}.`})),
       canSignIn ? h("div", {class: "isec"}, h("h3", {}, h("span", {text: "Recent sign-in activity"}), h("a", {href: "#signins", id: "inspector-view-activity", class: "muted", onclick: openHistory}, "View all")),
         h("div", {id: "inspector-activity"}, activityList(account.id))) : null),
     h("div", {class: "insp-f"},
       resetButton,
       canSignIn ? h("button", {class: `btn ${state === "signin" ? "primary" : ""}`.trim(), type: "button", id: `inspector-${account.id}-signin`, onclick: () => openSignIn(account)}, icon("key", "i sm"), "Sign in again") : null,
       reserveButton,
+      pauseButton,
       canSignIn ? h("a", {class: "btn fit", id: "inspector-history", href: "#signins", onclick: openHistory}, icon("history", "i sm"), "History") : null,
-      !canSignIn && !movable ? h("p", {class: "note-p", text: "Fix this account on the hub; it has no actions here."}) : null));
+      !canSignIn && !movable ? h("p", {class: "note-p", text: "Fix this account on the hub."}) : null));
   inspector.querySelector(".insp-b").scrollTop = scroll;
   if (focused) {
     const target = element(focused);
@@ -1260,6 +1321,29 @@ async function toggleReserve(id) {
   if (result) settle(result.settle); else refresh(true);
 }
 
+// Pauses or resumes the account on screen at once, then asks the hub; a failure puts it back.
+async function togglePause(id) {
+  const account = findAccount(id);
+  if (!account || pendingPause.has(id)) return;
+  const paused = !isPaused(account);
+  pendingPause.set(id, paused);
+  account.enabled = !paused;
+  renderPage();
+  let result = null;
+  try {
+    result = await request(`/api/accounts/${id}/pause`, {paused});
+    notice(paused ? `${account.label} paused. It takes no requests until you resume it.` : `${account.label} resumed.`, "success");
+  } catch (error) {
+    notice(error);
+  }
+  pendingPause.delete(id);
+  const current = findAccount(id);
+  if (current && !result) current.enabled = paused;
+  ++refreshGeneration; // a status read that left before the change would show it undone
+  renderPage();
+  if (result) settle(result.settle); else refresh(true);
+}
+
 // ---------------------------------------------------------------------------
 // Models page: one table per provider, with only that provider's accounts as columns.
 // ---------------------------------------------------------------------------
@@ -1267,6 +1351,13 @@ async function toggleReserve(id) {
 function ultrafastAccounts(provider, id) {
   return accounts(provider).filter((account) => account.enabled !== false && (account.ultrafast_models ?? []).includes(id));
 }
+
+// Whether the hub's morning speed check found the account is really served at Ultrafast. Unchecked counts as yes.
+function ultrafastDelivered(account) {
+  return account.ultrafast_check?.verdict !== "not_delivering";
+}
+
+const canServeUltrafast = (account) => ["ready", "reserve"].includes(accountState(account)) && ultrafastDelivered(account);
 
 function speedPill(kind, label, title, glyphPath) {
   const pill = h("span", {class: `speed ${kind}`, title});
@@ -1295,10 +1386,11 @@ function modelSpeeds(provider, id, model) {
       // The hub drops the tier from the Codex catalog until the account signs in again.
       pills.push(speedPill("uf blocked", "Ultrafast", `Hidden from the Codex speed menu until ${names} signs in again`, "bolt"));
     } else {
-      const usable = states.some((state) => ["ready", "reserve"].includes(state));
+      const serving = entitled.filter(ultrafastDelivered).map((account) => account.label).join(", ");
+      const usable = entitled.some(canServeUltrafast);
       const paused = fallbackOn() ? `${names} isn't ready, so Ultrafast requests run as Fast on another account`
         : `Still in the speed menu, but requests are rejected until ${names} is ready`;
-      pills.push(speedPill(usable ? "uf" : "uf paused", "Ultrafast", usable ? `Ultrafast · routed only to ${names}` : paused, "bolt"));
+      pills.push(speedPill(usable ? "uf" : "uf paused", "Ultrafast", usable ? `Ultrafast · routed only to ${serving}` : paused, "bolt"));
     }
   }
   if (pills.length === 1) return h("span", {class: "std-only", text: "Standard only"});
@@ -1314,10 +1406,10 @@ function ultrafastNote(provider, models, names) {
   const seats = accounts(provider).filter((account) => names.includes(account.label));
   const states = seats.map(accountState);
   if (states.every((state) => state === "signin")) return `Hidden from Codex until ${names.join(", ")} signs in again`;
-  if (!states.some((state) => ["ready", "reserve"].includes(state))) {
+  if (!seats.some(canServeUltrafast)) {
     return fallbackOn() ? `${names.join(", ")} isn't ready, so it runs as Fast` : `${names.join(", ")} isn't ready, so requests are rejected`;
   }
-  return `Routed only to ${names.join(", ")}`;
+  return `Routed only to ${seats.filter(ultrafastDelivered).map((account) => account.label).join(", ")}`;
 }
 
 // "When FD_MF can't take an Ultrafast request": run it as Fast elsewhere, or reject it.
@@ -2313,6 +2405,10 @@ async function performRefresh(statusOnly, generation) {
     for (const [id, reserve] of pendingReserve) {
       const account = data.accounts?.find((item) => item.id === id);
       if (account) account.reserve = reserve;
+    }
+    for (const [id, paused] of pendingPause) {
+      const account = data.accounts?.find((item) => item.id === id);
+      if (account) account.enabled = !paused;
     }
     for (const [key, enabled] of pendingModels) {
       const [provider, id] = [key.slice(0, key.indexOf("/")), key.slice(key.indexOf("/") + 1)];

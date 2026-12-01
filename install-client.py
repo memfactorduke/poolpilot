@@ -21,6 +21,8 @@ def main():
     parser.add_argument('--hub', required=True, help='Private HTTPS dashboard URL, including its port')
     parser.add_argument('--key-file', type=Path, help='Existing inference client key file, required for CLI configuration')
     parser.add_argument('--menu-only', action='store_true')
+    parser.add_argument('--chatgpt-login', choices=('use', 'skip'),
+                        help="Passed to install-clients.py: rely on this Mac's ChatGPT sign-in, or skip it")
     args = parser.parse_args()
     hub = args.hub.rstrip('/')
     parsed = urlsplit(hub)
@@ -52,7 +54,8 @@ def main():
         # Configure clients before stopping the running menu, so a config error leaves it running.
         if not args.menu_only:
             subprocess.run([sys.executable, str(ROOT / 'install-clients.py'), str(args.key_file.resolve()),
-                            '--defaults', '--catalog', hub + '/codex/models', '--inference', inference], check=True)
+                            '--defaults', '--catalog', hub + '/codex/models', '--inference', inference,
+                            *(['--chatgpt-login', args.chatgpt_login] if args.chatgpt_login else [])], check=True)
         subprocess.run(['launchctl', 'bootout', f'gui/{os.getuid()}/local.poolpilot.menu'], capture_output=True)
         subprocess.run(['pkill', '-TERM', '-f', str(destination / 'Contents/MacOS/PoolPilot')], capture_output=True)
         deadline = time.monotonic() + 5

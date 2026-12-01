@@ -88,6 +88,14 @@ test("slow status reads are shared and a mutation invalidates their result", asy
   assert.equal(app.run("snapshot.marker"), "current");
 });
 
+test("a status read that lands mid-pause still shows the pause", async () => {
+  const app = dashboard();
+  app.request = async () => ({accounts: [{id: "a", provider: "codex", enabled: true}]});
+  app.run('pendingPause.set("a", true)');
+  await app.refresh(true);
+  assert.equal(app.run('accountState(findAccount("a"))'), "paused");
+});
+
 test("status renders before slow secondary data and full refreshes share work", async () => {
   const app = dashboard();
   const pending = [];

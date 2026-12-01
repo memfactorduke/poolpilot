@@ -138,13 +138,19 @@ class Alerts:
         if row["closed"]:
             return None
         told_long_ago = row["notified_at"] is None or now - row["notified_at"] >= REMIND_SECONDS
+        grace = ISSUE_GRACE.get(row["severity"], 600)
         if not row["open"] and row["acked_at"] is None:
-            return "resolved" if row["notified_at"] is not None else None
+            if row["notified_at"] is not None:
+                return "resolved"
+            # Never told. Inside its grace that's a routine blip; past it, it was due but nobody claimed (the bot
+            # couldn't reach the hub), so it's told once rather than lost.
+            lasted = (row["resolved_at"] or now) - row["first_seen"]
+            return "resolved" if row["fingerprint"].startswith(ISSUE_PREFIX) and lasted >= grace else None
         if row["acked_at"] is not None:
             return "recurred" if row["last_seen"] > row["acked_at"] and told_long_ago else None
         if row["notified_at"] is None:
             standing = row["fingerprint"].startswith(ISSUE_PREFIX)
-            if standing and now - row["first_seen"] < ISSUE_GRACE.get(row["severity"], 600):
+            if standing and now - row["first_seen"] < grace:
                 return None
             return "new"
         return "reminder" if told_long_ago else None

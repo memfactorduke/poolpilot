@@ -82,7 +82,16 @@ def pin_catalog_discovery(raw):
     return updated
 
 
-def provider(client_key, catalog, inference=INFERENCE):
+CHATGPT_LOGIN_AUTH = '''# Use this Mac's ChatGPT sign-in for the desktop's native speed controls and the built-in image_gen tool.
+# The gateway key below authenticates every request; the ChatGPT token is never sent to the hub.
+# Codex refreshes that sign-in, so a revoked one fails account reads (and T3 Code's probe) until `codex login`.
+requires_openai_auth = true'''
+GATEWAY_ONLY_AUTH = '''# Authenticate with the gateway key alone: Codex never reads or refreshes a ChatGPT sign-in here.
+# Requests still carry service_tier (Fast, Ultrafast). Codex hides image_gen and the desktop's speed picker.
+requires_openai_auth = false'''
+
+
+def provider(client_key, catalog, inference=INFERENCE, chatgpt_login=True):
     return f'''
 [model_providers.poolpilot]
 name = "PoolPilot"
@@ -90,10 +99,17 @@ base_url = "{inference}/v1"
 model_catalog_url = "{catalog}"
 wire_api = "responses"
 supports_websockets = true
-# Preserve the desktop's native speed controls while authenticating gateway traffic separately.
-requires_openai_auth = true
+{CHATGPT_LOGIN_AUTH if chatgpt_login else GATEWAY_ONLY_AUTH}
 experimental_bearer_token = {json.dumps(client_key)}
 '''
+
+
+def installed_chatgpt_login(raw):
+    """The ChatGPT sign-in choice an installed PoolPilot provider made, or None, so a reinstall keeps it."""
+    if not raw:
+        return None
+    value = tomllib.loads(raw).get("model_providers", {}).get("poolpilot", {}).get("requires_openai_auth")
+    return value if isinstance(value, bool) else None
 
 
 def select_default_provider(raw):
@@ -115,19 +131,41 @@ def select_default_provider(raw):
     return candidate
 
 
-def codex_config(raw, client_key, catalog, inference=INFERENCE):
+def remove_managed_block(raw, begin, end):
+    """Drop the managed provider, keeping any tables Codex appended inside the markers.
+
+    Codex appends new tables (for example `[hooks.state]` trust entries) at the end of
+    config.toml, which is inside the managed block. Deleting them would untrust hooks.
+    """
+    match = re.search(re.escape(begin) + r"\n?([\s\S]*?)" + re.escape(end) + r"\n?", raw)
+    if match is None:
+        return raw
+    lines = match.group(1).splitlines(keepends=True)
+    header = re.compile(r"^\s*\[")
+    ours = re.compile(r"^\s*\[\s*model_providers\s*\.\s*poolpilot\s*\]")
+    foreign = next((index for index, text in enumerate(lines) if header.match(text) and not ours.match(text)), len(lines))
+    kept = "".join(lines[foreign:]).strip()
+    before, after = raw[:match.start()], raw[match.end():]
+    return before.rstrip() + ("\n\n" + kept + "\n" if kept else "\n") + (("\n" + after) if after.strip() else "")
+
+
+def codex_config(raw, client_key, catalog, inference=INFERENCE, chatgpt_login=None):
     begin = "# BEGIN POOLPILOT MANAGED PROVIDER"
     end = "# END POOLPILOT MANAGED PROVIDER"
     original = tomllib.loads(raw)
     if original.get("model_catalog_json"):
         raise ValueError("A local Codex catalog is configured and overrides remote discovery.")
+    if chatgpt_login is None:
+        installed = installed_chatgpt_login(raw) if begin in raw else None
+        chatgpt_login = True if installed is None else installed
     if begin in raw:
-        raw = re.sub(re.escape(begin) + r"[\s\S]*?" + re.escape(end) + r"\n?", "", raw, count=1)
+        raw = remove_managed_block(raw, begin, end)
     elif "poolpilot" in original.get("model_providers", {}):
         raise ValueError("A different PoolPilot provider already exists.")
     raw = select_default_provider(raw)
     raw = pin_catalog_discovery(raw)
-    updated = raw.rstrip() + "\n\n" + begin + "\n" + provider(client_key, catalog, inference).lstrip() + end + "\n"
+    block = provider(client_key, catalog, inference, chatgpt_login).lstrip()
+    updated = raw.rstrip() + "\n\n" + begin + "\n" + block + end + "\n"
     tomllib.loads(updated)
     return updated
 
@@ -138,6 +176,10 @@ def main():
     parser.add_argument("--defaults", action="store_true", help="Select PoolPilot for normal Codex and Claude Code launches.")
     parser.add_argument("--catalog", default=CATALOG)
     parser.add_argument('--inference', default=INFERENCE)
+    parser.add_argument("--chatgpt-login", choices=("use", "skip"),
+                        help="use: rely on this Mac's ChatGPT sign-in (desktop speed picker, image_gen). "
+                             "skip: the gateway key alone, never needing `codex login`. "
+                             "Default: keep the installed choice, or use on a first install.")
     args = parser.parse_args()
     key = args.key_file.read_text().strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{24,256}", key):
@@ -149,11 +191,17 @@ def main():
     global_config = codex / "config.toml"
     profile = codex / "poolpilot.config.toml"
     claude_config = home / ".claude" / "settings.json"
-    profile_text = pin_catalog_discovery('model_provider = "poolpilot"\n' + provider(key, args.catalog, args.inference))
+    global_raw = global_config.read_text() if global_config.exists() else ""
+    if args.chatgpt_login:
+        chatgpt_login = args.chatgpt_login == "use"
+    else:
+        installed = [installed_chatgpt_login(path.read_text()) for path in (global_config, profile) if path.exists()]
+        chatgpt_login = next((value for value in installed if value is not None), True)
+    profile_text = pin_catalog_discovery('model_provider = "poolpilot"\n'
+                                         + provider(key, args.catalog, args.inference, chatgpt_login))
     updated_codex = updated_claude = None
     if args.defaults:
-        updated_codex = codex_config(global_config.read_text() if global_config.exists() else "",
-                                     key, args.catalog, args.inference)
+        updated_codex = codex_config(global_raw, key, args.catalog, args.inference, chatgpt_login)
         settings = json.loads(claude_config.read_text()) if claude_config.exists() else {}
         env = settings.setdefault("env", {})
         header = env.get("ANTHROPIC_CUSTOM_HEADERS", "")
