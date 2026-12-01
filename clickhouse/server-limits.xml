@@ -1,8 +1,10 @@
 <clickhouse>
-  <max_server_memory_usage>805306368</max_server_memory_usage>
+  <!-- 1.5 GiB in a 2 GiB container. At 768 MiB, with about 20 GB of traces, the server sat at its cap even
+       when idle, so merges failed, the traces table hit 3,000 parts and every insert was refused. -->
+  <max_server_memory_usage>1610612736</max_server_memory_usage>
   <mark_cache_size>67108864</mark_cache_size>
   <uncompressed_cache_size>33554432</uncompressed_cache_size>
-  <!-- A 768 MiB server cannot afford ClickHouse's own diagnostics tables: their merges ran out of memory
+  <!-- A small server cannot afford ClickHouse's own diagnostics tables: their merges ran out of memory
        and starved trace ingestion. crash_log stays for troubleshooting; errors still reach clickhouse-server.err.log. -->
   <asynchronous_insert_log remove="1"/>
   <asynchronous_metric_log remove="1"/>
