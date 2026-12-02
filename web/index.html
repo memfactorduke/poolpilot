@@ -172,11 +172,7 @@
     <div class="tl" id="timeline"></div>
     <div class="cfoot tl-legend">
       <span class="tl-note">Tokens renew on their own. “Needs sign-in” means the provider wants you to sign in again.</span>
-      <span><i class="evd good"></i>Signed in</span>
-      <span><i class="evd acc"></i>Sign-in step</span>
-      <span><i class="evd warn"></i>Cancelled or expired</span>
-      <span><i class="evd bar"></i>Needs sign-in</span>
-      <span><i class="evd hollow"></i>Token update</span>
+      <span class="tl-keys" id="timeline-legend"></span>
     </div>
   </div>
   <div class="card">
@@ -187,7 +183,7 @@
       </div>
     </div>
     <div class="tbl-wrap"><table class="tbl hist">
-      <thead><tr><th class="w-when">When</th><th class="w-acct">Account</th><th>Event</th><th class="w-act"><span class="sr">Action</span></th></tr></thead>
+      <thead><tr><th class="w-when">When</th><th class="w-acct">Account</th><th>Event</th><th class="w-det"><span class="sr">Details</span></th><th class="w-act"><span class="sr">Action</span></th></tr></thead>
       <tbody id="history-rows"></tbody>
     </table></div>
     <div class="tfoot">
@@ -227,6 +223,7 @@
       <thead><tr><th>Model</th><th>Asked for</th><th class="num">Tokens/s · 24 h</th><th class="num">Tokens/s · 7 days</th><th class="num">First output · 7 days</th><th class="num">Turns · 7 days</th></tr></thead>
       <tbody id="speed-rows"></tbody>
     </table></div>
+    <p class="fold-note" id="speed-note" hidden>* End to end, including the time before the first token: HTTP traces don't time the first token.</p>
   </details>
   <div class="toolbar">
     <span class="seg" role="group" aria-label="Provider" id="trace-provider">

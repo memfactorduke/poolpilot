@@ -2057,6 +2057,11 @@ function renderTimeline() {
       h("div", {class: "track"}, marks));
   });
   box.replaceChildren(axis, h("div", {class: "lanes"}, grid, lanes.length ? lanes : h("p", {class: "note-p", text: "No Codex or Claude accounts yet."})));
+  // The legend keys only the marks drawn in this range, as on Models.
+  const drawn = new Set([...box.querySelectorAll(".ev")].map((mark) => [...mark.classList].find((name) => name !== "ev")));
+  if (box.querySelector(".need")) drawn.add("bar");
+  const keys = [["good", "Signed in"], ["acc", "Sign-in step"], ["warn", "Cancelled or expired"], ["bar", "Needs sign-in"], ["hollow", "Token update"], ["bad", "Signed out"]];
+  element("timeline-legend").replaceChildren(...keys.filter(([tone]) => drawn.has(tone)).map(([tone, label]) => h("span", {}, h("i", {class: `evd ${tone}`}), label)));
 }
 
 function renderHistoryChips() {
@@ -2140,12 +2145,15 @@ function loadHistory(append) {
         // The proxy is the usual source, so only the others are named.
         if (event.source && event.source !== "proxy") subs.push(`Via ${source}`);
         const actionable = account?.requires_sign_in && latestRequired.get(event.account_id) === event.id && SIGN_IN_PROVIDERS.includes(account.provider);
-        // Routine rows (token updates) keep their detail in the tooltip on a phone, where the account leads each row.
-        rows.push(h("tr", {dataset: {event: event.id}, class: tone === "hollow" ? "routine" : "", title: subs.length ? subs.join("\n") : null},
+        // A routine row (a token update) is one quiet line: its detail sits in a muted column on the right on desktop and
+        // in the tooltip on a phone. Other events keep their detail as lines under the event.
+        const routine = tone === "hollow";
+        rows.push(h("tr", {dataset: {event: event.id}, class: routine ? "routine" : "", title: subs.length ? subs.join("\n") : null},
           h("td", {class: "t", text: when(toDate(event.occurred_at))}),
           h("td", {}, h("span", {class: "acc-cell"}, glyph(event.provider || account?.provider, "tiny"), h("span", {text: event.label || account?.label || "Account"}))),
           h("td", {class: "ev-cell"}, h("span", {class: `evtag ${tone}`}, h("i", {class: `evd ${tone}`}), h("b", {text: historyEvent(event)})),
-            subs.map((text) => h("span", {class: "ev-sub", text}))),
+            routine ? null : subs.map((text) => h("span", {class: "ev-sub", text}))),
+          h("td", {class: "det"}, routine ? subs.join(". ") : null),
           h("td", {class: "act"}, actionable ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(account)}, "Sign in again") : null)));
       }
       const capped = rows.length >= cap && lastShown !== null;
@@ -2154,7 +2162,7 @@ function loadHistory(append) {
       historyView.ids = ids;
       historyView.loadedQuery = query;
       if (!append && !shown.length) {
-        rows.push(h("tr", {dataset: {empty: "true"}}, h("td", {class: "empty", colspan: 4, text: events.length
+        rows.push(h("tr", {dataset: {empty: "true"}}, h("td", {class: "empty", colspan: 5, text: events.length
           ? "Only token updates on this page. Choose Include token updates under Show to see them." : "No sign-in events recorded yet."})));
       }
       if (append) {
@@ -2194,7 +2202,7 @@ function renderTraceKpis() {
   const cached = live?.input_tokens ? Math.round(100 * live.cached_input_tokens / live.input_tokens) : 0;
   const liveCell = live
     ? kpi(`Tokens\u00a0·\u00a0last\u00a0${live.seconds / 60}\u00a0min`, rateCount(live.per_second), "tokens/s",
-      live.turns ? [`${compactCount(live.tokens)} in ${plural(live.turns, "turn")}`, `In ${rateCount(live.input_tokens_per_second)}/s, out ${rateCount(live.output_tokens_per_second)}/s, ${cached}% cached`] : "Idle, no turns finished", live.message)
+      live.turns ? [`${compactCount(live.tokens)} in ${plural(live.turns, "turn")}`, `${rateCount(live.output_tokens_per_second)}/s out, ${cached}%\u00a0cached`] : "Idle, no turns finished", live.message)
     : kpi("Tokens\u00a0·\u00a0last\u00a05\u00a0min", "—", "", stats ? "Unavailable right now" : "Loading…");
   const hour = traffic["1h"];
   const hourErrors = hour ? (hour.clients ?? []).reduce((sum, client) => sum + client.errors, 0) : 0;
@@ -2239,7 +2247,9 @@ function renderSpeeds() {
     : window.end_to_end_tps !== null ? h("span", {title: "End to end, including time before the first token. HTTP traces don't time the first token.", text: `${window.end_to_end_tps.toFixed(1)}*`})
     : h("span", {class: "muted", text: "—"});
   const seconds = (ms) => ms === null ? h("span", {class: "muted", text: "—"}) : h("span", {text: `${(ms / 1000).toFixed(1)} s`});
-  element("speed-meta").textContent = `Output tokens a second on turns of ${report.min_tokens}+ tokens. * end to end`;
+  element("speed-meta").textContent = `Output tokens a second on turns of ${report.min_tokens}+ tokens`;
+  // The footnote for starred rates sits inside the fold, under the table it explains.
+  element("speed-note").hidden = !report.groups.some((group) => Object.values(group.windows).some((window) => window.tps === null && window.end_to_end_tps !== null));
   element("speed-rows").replaceChildren(...report.groups.map((group) => {
     const day = group.windows["24h"], week = group.windows["7d"];
     return h("tr", {title: group.message},
@@ -2313,7 +2323,7 @@ function renderTraceChrome() {
   if (!snapshot) return;
   const [size, unit] = gigabytes(stats?.bytes);
   element("traces-subtitle").textContent = stats
-    ? `Every request through the hub, with its full payload: ${formatCount(stats.requests)} in the last 24 h, ${formatCount(stats.ultrafast)} of them Ultrafast, and ${size}\u00a0${unit} stored.`
+    ? `Every request through the hub, with its full payload: ${formatCount(stats.requests)} traced in the last 24 h, ${formatCount(stats.ultrafast)} of them Ultrafast, and ${size}\u00a0${unit} stored.`
     : snapshot.trace_storage_ok ? "Every request through the hub, captured with its full payload." : "Trace storage is unavailable right now.";
   element("live-pill").replaceChildren(h("span", {class: `sdot ${traceLive ? "ok pulse" : ""}`.trim()}), traceLive ? "Live" : "Paused");
   const toggle = element("live-toggle");
@@ -3139,7 +3149,7 @@ async function pollSignIn() {
         session.nativeOpenedAt = null;
         // PoolPilot already has this sign-in, so its button would only repeat what the message says.
         element("signin-native").hidden = true;
-        signInStage("waiting", "PoolPilot is open. Finish sign-in in your browser. This window will update automatically.");
+        signInStage("waiting", "The PoolPilot Mac app is open. Finish signing in in your browser; this window updates by itself.");
       } else if (state.native_error && session.nativeOpenedAt) {
         startBrowserSignIn(nativeFailures[state.native_error] || "PoolPilot could not take this sign-in.");
       } else if (session.nativeOpenedAt && Date.now() - session.nativeOpenedAt > 6000) {
@@ -3195,7 +3205,7 @@ element("signin-native").addEventListener("click", (event) => {
   signInSession.nativeOpenedAt = Date.now();
   element("signin-manual").hidden = true;
   element("signin-browser").hidden = false;
-  signInStage("waiting", "Opening PoolPilot… Finish sign-in in your browser.");
+  signInStage("waiting", "Opening the PoolPilot Mac app… Finish signing in in your browser.");
 });
 element("signin-browser").addEventListener("click", () => startBrowserSignIn());
 element("signin-link").addEventListener("click", () => {
