@@ -128,13 +128,14 @@
       </div>
       <div class="col devs" id="devices" aria-label="Devices"></div>
     </div>
-    <div class="cfoot">
+    <div class="cfoot rlegend">
       <span class="lgd"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-active" d="M1 4h20"/></svg>Traffic</span>
       <span class="lgd"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-base" d="M1 4h20"/></svg>Idle</span>
       <span class="lgd"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-reserve" d="M1 4h20"/></svg>Reserve</span>
+      <span class="lgd"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-limit" d="M1 4h20"/></svg>At limit</span>
+      <span class="lgd"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-broken" d="M1 4h11"/><circle class="lg-break" cx="16" cy="4" r="2.8"/></svg>Signed out or unavailable</span>
       <span class="lgd"><svg viewBox="0 0 10 10" class="dot" aria-hidden="true"><circle class="lg-last" cx="5" cy="5" r="3"/></svg>Last request</span>
-      <span class="cfoot-note" id="routing-foot" title="Hover a line for its share and request count">Line weight shows each account's share of its pool's traffic</span>
-      <span class="cfoot-hint">Select an account for details</span>
+      <span class="cfoot-note" id="routing-foot" title="Hover a line for its share and request count">Line weight is each account's share of its pool</span>
     </div>
   </div>
 </section>
@@ -177,6 +178,7 @@
     <div class="cardh"><h2 id="timeline-title">Last 7 days</h2><span class="meta" id="timeline-range"></span></div>
     <div class="tl" id="timeline"></div>
     <div class="cfoot tl-legend">
+      <span class="tl-note">Tokens renew on their own. “Needs sign-in” means the provider wants you to sign in again.</span>
       <span><i class="evd good"></i>Signed in</span>
       <span><i class="evd acc"></i>Sign-in step</span>
       <span><i class="evd warn"></i>Cancelled or expired</span>
@@ -185,7 +187,12 @@
     </div>
   </div>
   <div class="card">
-    <div class="cardh act-h"><h2>Activity</h2><div class="fchips" id="history-chips" role="group" aria-label="Filter by account"></div></div>
+    <div class="cardh act-h"><h2>Activity</h2>
+      <div class="fmenu" id="history-filter">
+        <button class="select fbtn" id="history-filter-btn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="history-chips">Show <b id="history-filter-label">All accounts</b><svg class="i xs" aria-hidden="true"><use href="#i-chev"/></svg></button>
+        <div class="fchips menu" id="history-chips" role="group" aria-label="Filter by account" hidden></div>
+      </div>
+    </div>
     <div class="tbl-wrap"><table class="tbl hist">
       <thead><tr><th class="w-when">When</th><th class="w-acct">Account</th><th>Event</th><th class="w-src">Source</th><th class="w-act"><span class="sr">Action</span></th></tr></thead>
       <tbody id="history-rows"></tbody>
