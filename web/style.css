@@ -559,7 +559,7 @@ button.pill:hover{background:var(--hover);border-color:var(--line-3)}
 .cell.uf-cell.off{background:var(--amber-soft);color:var(--amber-text);box-shadow:inset 0 0 0 1px var(--amber-line);position:relative}
 .cell.uf-cell.off::after{content:"";position:absolute;left:3px;right:3px;top:50%;height:1px;background:currentColor;transform:rotate(-45deg)}
 .served{white-space:nowrap;color:var(--text-2)}
-.mx.same-avail .served,.mx.same-avail .w-avail{display:none}
+.mx.same-avail .served,.mx.same-avail .w-avail,.mx.no-speeds .speeds-cell,.mx.no-speeds .w-speed{display:none}
 .served b{font-weight:500;color:var(--text)}
 .speeds{display:inline-flex;align-items:center;gap:12px;white-space:nowrap}
 .speed{display:inline-flex;align-items:center;gap:4px;font-size:var(--fs-sm);color:var(--text-2);white-space:nowrap;flex:none}
@@ -588,6 +588,7 @@ button.pill:hover{background:var(--hover);border-color:var(--line-3)}
 .mx-legend{display:flex;flex-wrap:wrap;align-items:center;gap:8px 20px;padding:16px 4px 0;font-size:var(--fs-xs);color:var(--text-3)}
 .mx-legend .lg{display:inline-flex;align-items:center;gap:8px}
 .mx-legend .note{display:inline-flex;align-items:center;gap:6px;margin-left:auto}
+.mx-legend .std-note{flex-basis:100%}
 
 /* ---------- Sign-ins ---------- */
 .kpis{display:grid;min-width:0}
@@ -881,7 +882,7 @@ dialog.modal::backdrop{background:var(--scrim);backdrop-filter:blur(3px);-webkit
   .rhead .meta{display:none}
   .windows{gap:16px}
   .insp{top:0;width:100vw;z-index:45}
-  .mx-legend .lg{display:none}
+  .mx-legend .lg:not(.std-note){display:none}
   .mx thead,.mx td.acc{display:none}
   .mx,.mx tbody{display:block}
   .mx tr{display:grid;grid-template-columns:56px minmax(0,1fr);align-items:center;border-bottom:1px solid var(--line)}
@@ -903,8 +904,8 @@ dialog.modal::backdrop{background:var(--scrim);backdrop-filter:blur(3px);-webkit
   .kpis.three .kpi + .kpi{border-left:0;border-top:1px solid var(--line)}
   .kpi .d{white-space:normal}
   .tl{padding-left:16px;padding-right:16px}
-  .tl-axis,.lane{grid-template-columns:128px 1fr}
-  .gridlines{left:128px}
+  .tl-axis,.lane{grid-template-columns:148px 1fr}
+  .gridlines{left:148px}
   .ln{gap:6px;padding-right:8px}
   .fbtn b{max-width:150px}
   .hist thead{display:none}
@@ -915,8 +916,7 @@ dialog.modal::backdrop{background:var(--scrim);backdrop-filter:blur(3px);-webkit
   .hist tbody td:nth-child(1){grid-area:t;font-size:var(--fs-xs)}
   .hist tbody td:nth-child(2){grid-area:c;font-size:var(--fs-xs)}
   .hist tbody td:nth-child(3){grid-area:e;min-width:0}
-  .hist tbody td:nth-child(4){display:none}
-  .hist tbody td:nth-child(5){grid-area:a}
+  .hist tbody td:nth-child(4){grid-area:a}
   .hist tbody td.empty{grid-column:1/-1;padding:28px 0!important}
   .hist .acc-cell .pg{display:none}
   .hist tbody td:nth-child(1){padding-left:15px!important}
@@ -926,7 +926,10 @@ dialog.modal::backdrop{background:var(--scrim);backdrop-filter:blur(3px);-webkit
   .bars{gap:1px}
   .fb-pre{display:none}
   .sl-grid{grid-template-columns:max-content minmax(0,1fr);gap:8px 12px}
-  .mx-common{display:none}
+  .mx-card .cardh{flex-wrap:wrap}
+  .mx-common{flex-basis:100%;margin-left:30px;white-space:normal}
+  .cell-key{display:none!important}
+  .mx td.speeds-cell:empty{display:none}
   .toolbar .search,.toolbar .search.push{margin-left:0;flex:1 1 100%}
   .ipop-item{grid-template-columns:24px 1fr}
   .ipop-item .btn{grid-column:2;justify-self:start}

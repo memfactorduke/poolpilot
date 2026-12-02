@@ -1081,25 +1081,29 @@ function drawWires() {
     if (trunk || busy) ports.push(svg("circle", {class: `port ${busy ? "active" : ""}`.trim(), cx: hub.l, cy: rowY, r: 3}));
   }
 
-  // Right side: one output port, one wire per app, weighted by its share of all requests. Leaving from one point, the
-  // wires can't cross; the providers each app used are in its row's tooltip.
+  // Right side: one output port per hub row; each app's wire leaves from the rows of the providers it used, weighted by
+  // its share of all requests. Apps are listed in source-row order (renderDevices), so the wires fan out without crossing.
   const total = currentTraffic()?.total || 0;
-  const routes = element("routes");
-  const outY = routes ? rel(routes).cy : (hub.t + hub.b) / 2;
-  let outputs = 0;
+  const split = clientProviderRequests();
+  const used = new Set();
   for (const row of rows) {
     const client = currentTraffic()?.clients.find((entry) => entry.key === row.dataset.client);
     if (!client) continue;
     const card = rel(row.closest(".dev"));
     const target = rel(row);
     const lit = highlight.has(client.key);
-    const points = bezier(hub.r, outY, card.l, target.cy);
-    const width = strokeFor(total ? (client.requests / total) * 100 : 0);
-    wire("client", points, width, lit);
-    tip(paths.at(-1), `${client.app} · ${client.device.name}: ${percent(total ? (client.requests / total) * 100 : 0)} of requests`);
-    outputs += 1;
+    const byProvider = split.get(client.key);
+    const legs = byProvider?.size ? [...byProvider.entries()].sort((x, y) => providerRank(x[0]) - providerRank(y[0])) : [[null, client.requests]];
+    for (const [provider, count] of legs) {
+      const anchor = provider ? element(`route-${provider}`) : null;
+      const y1 = anchor ? rel(anchor).cy : (hub.t + hub.b) / 2;
+      used.add(y1);
+      const width = strokeFor(total ? (count / total) * 100 : 0);
+      wire("client", bezier(hub.r, y1, card.l, target.cy), width, lit);
+      tip(paths.at(-1), `${client.app} · ${client.device.name}: ${formatCount(count)} ${provider ? `${providerInfo(provider).name} ` : ""}requests`);
+    }
   }
-  if (outputs) ports.push(svg("circle", {class: "port active", cx: hub.r, cy: outY, r: 3}));
+  for (const y of used) ports.push(svg("circle", {class: "port active", cx: hub.r, cy: y, r: 3}));
   wires.replaceChildren(...paths, ...ports);
   wires.classList.toggle("dim", Boolean(selectedAccount));
   labels.replaceChildren(...tags);
@@ -1164,7 +1168,9 @@ function ultrafastBadge(account) {
 // One primary action for the account's state; the rest wait in a More menu, so the footer reads at a glance.
 function inspectorFooter(account, state, {resetButton, fableButton, reserveButton, pauseButton, canSignIn, movable, openHistory}) {
   const signInButton = canSignIn ? h("button", {class: "btn", type: "button", id: `inspector-${account.id}-signin`, onclick: () => openSignIn(account)}, icon("key", "i sm"), "Sign in again") : null;
-  const primary = ["signin", "down"].includes(state) && signInButton ? signInButton
+  const armed = resetArmed?.id === account.id && resetArmed.until > Date.now() ? (resetArmed.kind === "fable" ? fableButton : resetButton) : null;
+  const primary = armed ? armed
+    : ["signin", "down"].includes(state) && signInButton ? signInButton
     : state === "limit" && resetButton ? resetButton
       : state === "limit" && fableButton && fableRefills(account).length ? fableButton
         : state === "paused" ? pauseButton : null;
@@ -1172,6 +1178,7 @@ function inspectorFooter(account, state, {resetButton, fableButton, reserveButto
   const rest = [resetButton, fableButton, signInButton, reserveButton, pauseButton].filter((button) => button && button !== primary);
   const menu = h("div", {class: "more-menu", role: "group", "aria-label": "More actions", hidden: !inspectorMoreOpen}, rest);
   // An action closes the menu; the render it triggers then draws it shut.
+  // A reset asks twice; its confirming render moves it to the primary slot, so the menu can close either way.
   menu.addEventListener("click", (event) => { if (event.target.closest?.("button")) inspectorMoreOpen = false; }, true);
   return h("div", {class: "insp-f"},
     primary,
@@ -1617,16 +1624,15 @@ function speedLegend(provider, models) {
   const seatsFor = (model) => ultrafastAccounts(provider, model.slug ?? model.id);
   const stuck = models.some((model) => { const seats = seatsFor(model); return seats.length && !seats.some(canServeUltrafast) && !seats.every((seat) => accountState(seat) === "signin"); });
   const lacking = accounts(provider).some((account) => account.ultrafast && ["ready", "reserve"].includes(accountState(account)) && !ultrafastDelivered(account));
-  const item = (mark, text) => [h("span", {class: "sl-k"}, mark), h("span", {class: "sl-v", text})];
+  const item = (mark, text, extra = "") => [h("span", {class: `sl-k ${extra}`.trim()}, mark), h("span", {class: `sl-v ${extra}`.trim(), text})];
   // Two columns: every mark on the left, what it means on the right, so descriptions start at one x position.
   return h("div", {class: "speed-legend"},
     h("div", {class: "sl-grid"},
-      item(h("span", {class: "speed std", text: "Standard"}), "Every model runs at Standard on every account; only extra speeds are tagged"),
       fast ? item(speedPill("fast", "Fast", "", "M3 4.5 7 8l-4 3.5M8.5 4.5l4 3.5-4 3.5"), "Priority processing, on every account") : null,
       entitled.length ? item(speedPill("uf", "Ultrafast", "", "bolt"), ultrafastNote(provider, models, entitled)) : null,
       stuck ? item(speedPill("uf paused", fallbackOn() ? "Ultrafast → Fast" : "Ultrafast rejected", "", "bolt"), fallbackOn() ? "No seat can serve it right now, so it runs as Fast" : "No seat can serve it right now, so it's rejected") : null,
-      entitled.length ? item(h("span", {class: "cell on uf-cell"}, icon("bolt", "")), "This account serves Ultrafast") : null,
-      lacking ? item(h("span", {class: "cell on uf-cell off"}, icon("bolt", "")), "Entitled to Ultrafast, but OpenAI isn't delivering it") : null),
+      entitled.length ? item(h("span", {class: "cell on uf-cell"}, icon("bolt", "")), "This account serves Ultrafast", "cell-key") : null,
+      lacking ? item(h("span", {class: "cell on uf-cell off"}, icon("bolt", "")), "Entitled to Ultrafast, but OpenAI isn't delivering it", "cell-key") : null),
     h("div", {class: "sl-row"},
       entitled.length ? fallbackControl(entitled) : null,
       h("span", {class: "note", text: client})));
@@ -1677,6 +1683,7 @@ function renderModels(anchorId = "") {
     const common = [...tally.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
     const notReady = columns.filter((account) => !["ready", "reserve"].includes(accountState(account)));
     let differs = false;
+    let tagged = false;
     const rows = [];
     const folded = [];
     const grouping = modelView.show === "all" && !term;
@@ -1715,10 +1722,11 @@ function renderModels(anchorId = "") {
       const row = h("tr", {class: model.enabled ? "" : "off"},
         h("td", {class: "stick s1"}, toggle),
         h("td", {class: "stick s2 dimmable"}, h("div", {class: "mname"}, h("b", {text: model.display_name || id}), h("span", {class: "mono", text: id}))),
-        h("td", {class: "dimmable"}, model.enabled ? modelSpeeds(provider, id, model) : null),
+        h("td", {class: "dimmable speeds-cell"}, model.enabled ? modelSpeeds(provider, id, model) : null),
         cells,
         h("td", {class: "served dimmable"}, availability));
       if (availability) differs = true;
+      if (row.querySelector(".speeds-cell")?.children.length) tagged = true;
       (grouping && group === "off" ? folded : rows).push(row);
     }
     if (!rows.length && !folded.length) continue;
@@ -1732,7 +1740,7 @@ function renderModels(anchorId = "") {
       if (open) rows.push(...folded);
     }
     const head = h("thead", {}, h("tr", {},
-      h("th", {class: "stick s1 w-on", text: "On"}), h("th", {class: "stick s2", text: "Model"}), h("th", {class: "w-speed", text: "Speeds"}),
+      h("th", {class: "stick s1 w-on", text: "On"}), h("th", {class: "stick s2", text: "Model"}), h("th", {class: "w-speed", text: "Extra speeds"}),
       columns.map((account) => {
         const state = accountState(account);
         // Accounts that can't serve right now are dimmed, and their state is said here once rather than on every row.
@@ -1745,8 +1753,8 @@ function renderModels(anchorId = "") {
     cards.push(h("div", {class: "card mx-card", dataset: {provider}},
       h("div", {class: "cardh"}, glyph(provider, "tiny"), h("h2", {text: providerInfo(provider).name}),
         h("span", {class: "meta", text: `${onCount} of ${plural(models.length, "model")} on · ${plural(columns.length, "account")}`}),
-        common && onCount ? h("span", {class: "mx-common"}, h("span", {class: "muted", text: "On models: "}), h("b", {text: common}), h("span", {class: "muted", text: tally.get(common) < onCount ? " unless noted" : ""})) : null),
-      h("div", {class: "mx-wrap"}, h("table", {class: `mx${differs ? "" : " same-avail"}`}, head, h("tbody", {}, rows))),
+        common && onCount ? h("span", {class: "mx-common"}, h("span", {class: "muted", text: "Models that are on: "}), h("b", {text: common}), h("span", {class: "muted", text: tally.get(common) < onCount ? " unless noted" : ""})) : null),
+      h("div", {class: "mx-wrap"}, h("table", {class: `mx${differs ? "" : " same-avail"}${tagged ? "" : " no-speeds"}`}, head, h("tbody", {}, rows))),
       speedLegend(provider, models)));
   }
   if (!cards.length) {
@@ -2084,21 +2092,21 @@ function loadHistory(append) {
         if (["completed", "cancelled", "expired", "failed", "interrupted"].includes(event.event)) settled.add(event.account_id);
         if (event.event === "started") settled.delete(event.account_id);
         const account = findAccount(event.account_id);
-        const [source, sourceIcon] = SOURCES[event.source] || SOURCES.proxy;
+        const [source] = SOURCES[event.source] || SOURCES.proxy;
         const tone = eventTone(event);
         const subs = [];
         if (event.expires_at && event.action === "observation" && event.event !== "access_token_expired") subs.push(`Access token expires ${when(toDate(event.expires_at))}`);
         if (event.expires_at && event.event === "started" && !finished) subs.push(`Sign-in window closes ${when(toDate(event.expires_at))}`);
         subs.push(...signOutLines(event));
         if (Math.abs(event.observed_at - event.occurred_at) > 30) subs.push(`Observed ${when(toDate(event.observed_at))}`);
+        // The proxy is the usual source, so only the others are named.
+        if (event.source && event.source !== "proxy") subs.push(`Via ${source}`);
         const actionable = account?.requires_sign_in && latestRequired.get(event.account_id) === event.id && SIGN_IN_PROVIDERS.includes(account.provider);
         rows.push(h("tr", {dataset: {event: event.id}},
           h("td", {class: "t", text: when(toDate(event.occurred_at))}),
           h("td", {}, h("span", {class: "acc-cell"}, glyph(event.provider || account?.provider, "tiny"), h("span", {text: event.label || account?.label || "Account"}))),
           h("td", {class: "ev-cell"}, h("span", {class: `evtag ${tone}`}, h("i", {class: `evd ${tone}`}), h("b", {text: historyEvent(event)})),
             subs.map((text) => h("span", {class: "ev-sub", text}))),
-          // The proxy is the usual source, so only the others are named.
-          h("td", {}, event.source && event.source !== "proxy" ? h("span", {class: "src"}, icon(sourceIcon, "i sm"), source) : null),
           h("td", {class: "act"}, actionable ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(account)}, "Sign in again") : null)));
       }
       const capped = rows.length >= cap && lastShown !== null;
@@ -2107,7 +2115,7 @@ function loadHistory(append) {
       historyView.ids = ids;
       historyView.loadedQuery = query;
       if (!append && !shown.length) {
-        rows.push(h("tr", {dataset: {empty: "true"}}, h("td", {class: "empty", colspan: 5, text: events.length
+        rows.push(h("tr", {dataset: {empty: "true"}}, h("td", {class: "empty", colspan: 4, text: events.length
           ? "Only token updates on this page. Choose Include token updates under Show to see them." : "No sign-in events recorded yet."})));
       }
       if (append) {
