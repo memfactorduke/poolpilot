@@ -1271,8 +1271,8 @@ function renderInspector() {
           ["codex", "claude"].includes(account.provider) ? [h("dt", {text: "Banked resets"}), h("dd", {}, resetLine(account))] : null,
           account.provider === "claude" ? [h("dt", {text: "Fable resets"}), h("dd", {}, fableLine(account))] : null,
           account.ultrafast_check?.checked_at ? [h("dt", {text: "Ultrafast check"}), h("dd", {},
-            h("span", {class: "nw", text: `${Math.round(account.ultrafast_check.tok_s ?? 0)} tokens a second`}), " · ",
-            h("span", {class: "nw muted", text: `checked ${when(new Date(account.ultrafast_check.checked_at * 1000))}`}))] : null,
+            h("span", {class: "nw", text: `${Math.round(account.ultrafast_check.tok_s ?? 0)} tokens a second`}), " ",
+            h("span", {class: "nw muted", text: `· checked ${when(new Date(account.ultrafast_check.checked_at * 1000))}`}))] : null,
           h("dt", {text: "Models"}), h("dd", {}, offered.length ? h("details", {class: "models-fold", open: inspectorModelsOpen, ontoggle: (event) => { inspectorModelsOpen = event.currentTarget.open; }},
             h("summary", {}, `${offered.length} offered`, catalog.length ? h("span", {class: "muted", text: ` · ${onCount} on in the catalog`}) : null, icon("chev", "i xs chev")),
             h("div", {class: "modelchips"}, offered.slice(0, 24).map((model) => h("span", {class: enabled.get(model) === false ? "off" : "", title: enabled.get(model) === false ? "Off in the catalog" : "", text: model})),
@@ -1676,6 +1676,7 @@ function renderModels(anchorId = "") {
     for (const model of models) if (model.enabled) { const key = availabilityOf(model.slug ?? model.id); tally.set(key, (tally.get(key) ?? 0) + 1); }
     const common = [...tally.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
     const notReady = columns.filter((account) => !["ready", "reserve"].includes(accountState(account)));
+    let differs = false;
     const rows = [];
     const folded = [];
     const grouping = modelView.show === "all" && !term;
@@ -1707,8 +1708,7 @@ function renderModels(anchorId = "") {
         return h("td", {class: `acc dimmable${notReady.includes(account) ? " idle" : ""}`}, mark);
       });
       const phrase = model.enabled ? availabilityOf(id) : null;
-      const availability = !model.enabled ? h("span", {class: "muted", text: "Off"})
-        : phrase === common ? null
+      const availability = !model.enabled || phrase === common ? null
           : phrase === "None ready" ? h("span", {class: "bad-text", text: phrase})
             : !offering.length ? h("span", {class: "muted", text: phrase})
               : [h("b", {text: `${ready} ready`}), reserve ? h("span", {class: "muted", text: ` + ${reserve} reserve`}) : null];
@@ -1718,6 +1718,7 @@ function renderModels(anchorId = "") {
         h("td", {class: "dimmable"}, model.enabled ? modelSpeeds(provider, id, model) : null),
         cells,
         h("td", {class: "served dimmable"}, availability));
+      if (availability) differs = true;
       (grouping && group === "off" ? folded : rows).push(row);
     }
     if (!rows.length && !folded.length) continue;
@@ -1739,13 +1740,13 @@ function renderModels(anchorId = "") {
           h("span", {class: "an"}, h("span", {class: `sdot ${state}`}), h("span", {class: "an-t", text: account.label})),
           notReady.includes(account) ? h("span", {class: `an-s ${state}`, text: STATE_LABEL[state]}) : h("span", {class: `as ${state}`, text: STATE_LABEL[state]}));
       }),
-      h("th", {class: "w-avail", text: common ? "Availability" : ""})));
+      h("th", {class: "w-avail", text: "Availability"})));
     const onCount = models.filter((model) => model.enabled).length;
     cards.push(h("div", {class: "card mx-card", dataset: {provider}},
       h("div", {class: "cardh"}, glyph(provider, "tiny"), h("h2", {text: providerInfo(provider).name}),
         h("span", {class: "meta", text: `${onCount} of ${plural(models.length, "model")} on · ${plural(columns.length, "account")}`}),
         common && onCount ? h("span", {class: "mx-common"}, h("span", {class: "muted", text: "On models: "}), h("b", {text: common}), h("span", {class: "muted", text: tally.get(common) < onCount ? " unless noted" : ""})) : null),
-      h("div", {class: "mx-wrap"}, h("table", {class: "mx"}, head, h("tbody", {}, rows))),
+      h("div", {class: "mx-wrap"}, h("table", {class: `mx${differs ? "" : " same-avail"}`}, head, h("tbody", {}, rows))),
       speedLegend(provider, models)));
   }
   if (!cards.length) {
