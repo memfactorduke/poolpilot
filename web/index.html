@@ -51,9 +51,7 @@
 </svg>
 
 <header class="top">
-  <a class="brand" href="#pool" aria-label="PoolPilot home"><span class="brand-mark"><svg aria-hidden="true"><use href="#i-logo"/></svg></span>PoolPilot</a>
-  <span class="crumb-sep" aria-hidden="true">/</span>
-  <span class="hubpick"><span class="sdot" id="hub-dot"></span><span id="hub-title">Hub</span> <span class="mono" id="hub-host"></span></span>
+  <a class="brand" href="#pool" aria-label="PoolPilot home"><span class="brand-mark"><svg aria-hidden="true"><use href="#i-logo"/></svg></span><span class="brand-name">PoolPilot</span></a>
   <nav class="tabs" aria-label="Sections">
     <a class="tab" href="#pool" data-page="pool">Pool</a>
     <a class="tab" href="#models" data-page="models">Models</a>
@@ -62,7 +60,7 @@
   </nav>
   <div class="top-right">
     <span class="fresh" id="freshness">Connecting…</span>
-    <button class="pill" id="health" type="button" aria-label="Checking hub health" aria-haspopup="dialog" aria-expanded="false" aria-controls="issues-pop"><span class="sdot"></span><span class="health-label">Checking</span></button>
+    <button class="pill health" id="health" type="button" aria-label="Checking hub health" aria-haspopup="dialog" aria-expanded="false" aria-controls="issues-pop"><span class="sdot"></span><span class="health-label">Checking</span></button>
     <div class="issues-pop" id="issues-pop" role="dialog" aria-label="Issues" tabindex="-1" hidden></div>
   </div>
 </header>
@@ -74,9 +72,9 @@
 
 <section class="view" id="pool" aria-labelledby="pool-title">
   <div class="phead">
-    <div>
+    <div class="ptitle">
       <h1 id="pool-title">Pool</h1>
-      <p class="status-line" id="status-line">Loading the hub…</p>
+      <p class="sub status-line" id="status-line">Loading the hub…</p>
     </div>
     <div class="actions">
       <button class="btn" id="refresh-pool" type="button"><svg class="i sm" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button>
@@ -91,17 +89,9 @@
     <div class="rhead">
       <h2>Routing</h2>
       <span class="meta" id="routing-meta"></span>
-      <div class="legend">
-        <span class="opt"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-active" d="M1 4h20"/></svg>Carrying traffic</span>
-        <span class="opt"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-base" d="M1 4h20"/></svg>Idle</span>
-        <span class="opt"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-limit" d="M1 4h20"/></svg>At limit</span>
-        <span class="opt"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-reserve" d="M1 4h20"/></svg>Reserve</span>
-        <span class="opt"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-broken" d="M1 4h12"/><circle class="lg-break" cx="16" cy="4" r="2.6"/></svg>Broken</span>
-        <span class="opt"><svg viewBox="0 0 10 10" class="dot" aria-hidden="true"><circle class="lg-last" cx="5" cy="5" r="3"/></svg>Last request</span>
-        <span class="seg" role="group" aria-label="Traffic window" id="window-seg">
-          <button type="button" data-window="1h" aria-pressed="true">1 h</button><button type="button" data-window="24h" aria-pressed="false">24 h</button>
-        </span>
-      </div>
+      <span class="seg" role="group" aria-label="Traffic window" id="window-seg">
+        <button type="button" data-window="1h" aria-pressed="true">1 h</button><button type="button" data-window="24h" aria-pressed="false">24 h</button>
+      </span>
     </div>
     <p class="canvas-note" id="canvas-note" role="status" hidden></p>
     <div class="canvas" id="canvas">
@@ -116,44 +106,47 @@
               <div class="hub-name" id="hub-name">Hub</div>
               <div class="hub-host" id="hub-node-host"></div>
             </div>
-            <span class="online" id="hub-online"><span class="sdot"></span>Checking</span>
+            <span class="online" id="hub-online"><span class="sdot"></span><span class="online-t">Checking</span></span>
+          </div>
+          <div class="hub-sec routes-sec">
+            <div class="eyebrow"><span>Busiest account</span><span>Requests</span></div>
+            <div class="hub-routes" id="routes"></div>
           </div>
           <div class="hub-sec">
-            <div class="eyebrow"><span>Inference endpoint</span><span class="mono">Tailscale</span></div>
-            <div class="endpoint"><code id="endpoint"></code><button class="copy" type="button" id="copy-endpoint" aria-label="Copy inference endpoint"><svg class="i sm" aria-hidden="true"><use href="#i-copy"/></svg></button></div>
-          </div>
-          <div class="hub-sec">
-            <div class="eyebrow"><span>Busiest account</span><span class="mono" id="routing-window-label">last hour</span></div>
-            <div id="routes"></div>
-          </div>
-          <div class="hub-sec">
-            <div class="eyebrow"><span id="stats-window">Last hour</span></div>
-            <div class="stats three">
+            <div class="eyebrow" id="stats-window">Last hour</div>
+            <div class="stats two">
               <div class="stat"><div class="k">Requests</div><div class="v num" id="stat-requests">—</div></div>
               <div class="stat"><div class="k">Errors</div><div class="v num" id="stat-errors">—</div></div>
-              <div class="stat"><div class="k">Last request</div><div class="v" id="stat-last">—</div></div>
             </div>
+          </div>
+          <div class="hub-sec">
+            <div class="eyebrow"><span>Inference endpoint</span><span>Tailscale</span></div>
+            <div class="endpoint"><code id="endpoint"></code><button class="copy" type="button" id="copy-endpoint" aria-label="Copy inference endpoint" title="Copy inference endpoint"><svg class="i sm" aria-hidden="true"><use href="#i-copy"/></svg></button></div>
           </div>
           <div class="hub-f" id="hub-footer"></div>
         </div>
       </div>
       <div class="col devs" id="devices" aria-label="Devices"></div>
     </div>
-    <div class="cfoot">
-      <span id="routing-foot">Line weight shows each account's share of its pool's traffic</span><span class="sep opt"></span>
-      <span class="opt">Select an account to inspect it</span>
+    <div class="cfoot rlegend">
+      <span class="lgd"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-active" d="M1 4h20"/></svg>Traffic</span>
+      <span class="lgd"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-base" d="M1 4h20"/></svg>Idle</span>
+      <span class="lgd"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-reserve" d="M1 4h20"/></svg>Reserve</span>
+      <span class="lgd"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-limit" d="M1 4h20"/></svg>At limit</span>
+      <span class="lgd"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-broken" d="M1 4h11"/><circle class="lg-break" cx="16" cy="4" r="2.8"/></svg>Signed out or unavailable</span>
+      <span class="cfoot-note" id="routing-foot" title="Hover a line for its share and request count">Line weight is each account's share of its pool</span>
     </div>
   </div>
 </section>
 
 <section class="view" id="models" aria-labelledby="models-title" hidden>
   <div class="phead">
-    <div>
+    <div class="ptitle">
       <h1 id="models-title">Models</h1>
-      <p id="models-subtitle">One catalog for every device.</p>
+      <p class="sub" id="models-subtitle">One catalog for every device.</p>
     </div>
     <div class="actions">
-      <span class="muted mono small" id="catalog-time"></span>
+      <span class="stamp" id="catalog-time"></span>
       <button class="btn" id="refresh" type="button"><svg class="i sm" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh catalog</button>
     </div>
   </div>
@@ -162,59 +155,76 @@
     <span class="seg" role="group" aria-label="Show models" id="model-show"></span>
   </div>
   <div id="matrices" class="matrices"></div>
-  <div class="mx-legend">
-    <span class="lg"><span class="cell on"></span>Ready account offers it</span>
-    <span class="lg"><span class="cell on reserve"></span>Reserve account offers it</span>
-    <span class="lg"><span class="cell hollow"></span>Account not ready</span>
-    <span class="lg"><span class="cell none"></span>Not offered</span>
-    <span class="note"><svg class="i sm" aria-hidden="true"><use href="#i-info"/></svg>Changes apply to every device. Restart apps with a cached model picker, such as Codex desktop.</span>
-  </div>
+  <div class="mx-legend" id="mx-legend"></div>
 </section>
 
 <section class="view" id="signins" aria-labelledby="signins-title" hidden>
   <div class="phead">
-    <div>
+    <div class="ptitle">
       <h1 id="signins-title">Sign-ins</h1>
-      <p id="signins-subtitle">Sign-ins and token renewals across every account.</p>
+      <p class="sub" id="signins-subtitle">Sign-ins and token renewals across every account.</p>
     </div>
     <div class="actions"><button class="btn" id="history-refresh" type="button"><svg class="i sm" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh history</button></div>
   </div>
-  <div class="tiles" id="signin-tiles"></div>
-  <div class="card gap-below">
-    <div class="cardh"><h2 id="timeline-title">Last 7 days</h2><span class="muted mono small" id="timeline-range"></span>
-      <div class="right tl-legend">
-        <span><i class="evd good"></i>Signed in</span>
-        <span><i class="evd acc"></i>Sign-in step</span>
-        <span><i class="evd hollow"></i>Token update</span>
-        <span><i class="evd warn"></i>Cancelled or expired</span>
-        <span><i class="evd bar"></i>Needs sign-in</span>
-      </div>
-    </div>
+  <div class="card kpis three" id="signin-tiles"></div>
+  <div class="card">
+    <div class="cardh"><h2 id="timeline-title">Last 7 days</h2><span class="meta" id="timeline-range"></span></div>
     <div class="tl" id="timeline"></div>
+    <div class="cfoot tl-legend">
+      <span class="tl-note">Tokens renew on their own. “Needs sign-in” means the provider wants you to sign in again.</span>
+      <span class="tl-keys" id="timeline-legend"></span>
+    </div>
   </div>
   <div class="card">
-    <div class="cardh"><h2>Activity</h2><div class="right fchips" id="history-chips" role="group" aria-label="Filter by account"></div></div>
-    <p class="tracking muted small" id="auth-tracking"></p>
-    <div class="tbl-wrap"><table class="tbl">
-      <thead><tr><th class="w-when">When</th><th class="w-acct">Account</th><th>Event</th><th class="w-src">Source</th><th class="w-act"><span class="sr">Action</span></th></tr></thead>
+    <div class="cardh act-h"><h2>Activity</h2>
+      <div class="fmenu" id="history-filter">
+        <button class="select fbtn" id="history-filter-btn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="history-chips"><span class="fb-pre">Show</span> <b id="history-filter-label">All accounts</b><span class="fb-extra" id="history-filter-extra" hidden>+ token updates</span><svg class="i xs" aria-hidden="true"><use href="#i-chev"/></svg></button>
+        <div class="fchips menu" id="history-chips" role="group" aria-label="Filter by account" hidden></div>
+      </div>
+    </div>
+    <div class="tbl-wrap"><table class="tbl hist">
+      <thead><tr><th class="w-when">When</th><th class="w-acct">Account</th><th>Event</th><th class="w-det"><span class="sr">Details</span></th><th class="w-act"><span class="sr">Action</span></th></tr></thead>
       <tbody id="history-rows"></tbody>
     </table></div>
-    <p id="history-status" class="tracking muted small" role="status" aria-live="polite"></p>
-    <div class="more"><button class="btn" id="history-more" type="button" hidden>Load earlier activity</button></div>
+    <div class="tfoot">
+      <p id="history-status" class="tracking" role="status" aria-live="polite"></p>
+      <button class="btn" id="history-more" type="button" hidden>Load earlier activity</button>
+    </div>
   </div>
 </section>
 
 <section class="view" id="traces" aria-labelledby="traces-title" hidden>
   <div class="phead">
-    <div>
+    <div class="ptitle">
       <h1 id="traces-title">Traces</h1>
-      <p id="traces-subtitle">Every request through the hub, captured with its full payload.</p>
+      <p class="sub" id="traces-subtitle">Every request through the hub, captured with its full payload.</p>
     </div>
     <div class="actions">
-      <span class="pill" id="live-pill"><span class="sdot ok pulse"></span>Live</span>
+      <span class="pill live" id="live-pill"><span class="sdot ok pulse"></span>Live</span>
       <button class="btn icon" id="live-toggle" type="button" aria-pressed="false" aria-label="Pause live updates"><svg class="i sm" aria-hidden="true"><use href="#i-pause"/></svg></button>
     </div>
   </div>
+  <div class="card overview">
+    <div class="kpis three-k" id="trace-kpis"></div>
+    <div class="strip">
+      <div class="strip-h"><b>Requests per minute</b><span class="meta" id="strip-meta"></span>
+        <span class="strip-lg"><span><i class="sw"></i>OK</span><span><i class="sw err"></i>Error</span></span></div>
+      <div class="bars" id="bars"></div>
+      <div class="bars-x" id="bars-x"></div>
+    </div>
+  </div>
+  <details class="card fold" id="burn-card">
+    <summary><svg class="i sm chev" aria-hidden="true"><use href="#i-chev"/></svg><h2>Token burn</h2><span class="meta" id="burn-meta"></span></summary>
+    <div class="stats burn" id="burn-stats"></div>
+  </details>
+  <details class="card fold" id="speed-card" hidden>
+    <summary><svg class="i sm chev" aria-hidden="true"><use href="#i-chev"/></svg><h2>Speed by model</h2><span class="meta" id="speed-meta"></span></summary>
+    <div class="tbl-wrap"><table class="tbl speeds-t">
+      <thead><tr><th>Model</th><th>Asked for</th><th class="num">Tokens/s · 24 h</th><th class="num">Tokens/s · 7 days</th><th class="num">First output · 7 days</th><th class="num">Turns · 7 days</th></tr></thead>
+      <tbody id="speed-rows"></tbody>
+    </table></div>
+    <p class="fold-note" id="speed-note" hidden>* End to end, including the time before the first token: HTTP traces don't time the first token.</p>
+  </details>
   <div class="toolbar">
     <span class="seg" role="group" aria-label="Provider" id="trace-provider">
       <button type="button" data-provider="" aria-pressed="true">All</button><button type="button" data-provider="codex" aria-pressed="false">Codex</button><button type="button" data-provider="claude" aria-pressed="false">Claude</button><button type="button" data-provider="xai" aria-pressed="false">xAI</button>
@@ -225,33 +235,13 @@
     </label>
     <label class="search push"><svg class="i sm" aria-hidden="true"><use href="#i-search"/></svg><input id="trace-model" type="search" placeholder="Exact model ID, then Enter" aria-label="Filter by exact model ID" autocomplete="off" spellcheck="false"></label>
   </div>
-  <div class="tiles" id="fidelity-tiles" hidden></div>
-  <div class="card gap-below burn" id="burn-card">
-    <div class="cardh"><h2>Token burn</h2><span class="muted small" id="burn-meta"></span></div>
-    <div class="stats" id="burn-stats"></div>
-  </div>
-  <div class="card gap-below" id="speed-card" hidden>
-    <div class="cardh"><h2>Speed by model</h2><span class="muted small" id="speed-meta"></span></div>
-    <div class="tbl-wrap"><table class="tbl">
-      <thead><tr><th>Model</th><th>Asked for</th><th class="num">Tokens/s · 24 h</th><th class="num">Tokens/s · 7 days</th><th class="num">First output · 7 days</th><th class="num">Turns · 7 days</th></tr></thead>
-      <tbody id="speed-rows"></tbody>
-    </table></div>
-  </div>
-  <div class="card gap-below">
-    <div class="strip">
-      <div class="strip-h"><b>Requests per minute</b><span class="muted" id="strip-meta"></span>
-        <div class="right"><span><i class="sw"></i>OK</span><span><i class="sw err"></i>Error</span></div></div>
-      <div class="bars" id="bars"></div>
-      <div class="bars-x" id="bars-x"></div>
-    </div>
-  </div>
   <div class="card trace-list-card" id="trace-list-card">
     <p class="trace-status" id="trace-status" role="status" hidden>Loading traces…</p>
     <div class="tbl-wrap"><table class="tbl tr">
-      <thead><tr><th class="w-time">Time</th><th>Model · path</th><th class="w-acct">Account</th><th class="w-code">Status</th><th class="w-tier">Tier · requested → upstream</th><th class="w-port">Transport</th><th class="w-client hide-md">Client</th></tr></thead>
+      <thead><tr><th class="w-time">Time</th><th>Model · path</th><th class="w-acct">Account</th><th class="w-code">Status</th><th class="w-tier">Tier</th><th class="w-port">Transport</th><th class="w-client">Client</th></tr></thead>
       <tbody id="trace-rows"></tbody>
     </table></div>
-    <div class="more"><button class="btn" id="more" type="button" hidden>Load earlier traces</button></div>
+    <div class="tfoot center"><button class="btn" id="more" type="button" hidden>Load earlier traces</button></div>
   </div>
 </section>
 
@@ -263,8 +253,8 @@
 <div class="scrim" id="scrim"></div>
 <aside class="drawer" id="detail" role="dialog" aria-modal="true" aria-labelledby="detail-title" tabindex="-1">
   <div class="dr-h">
-    <div class="row"><span class="code" id="detail-code"><i></i><span></span></span><h2 id="detail-title">Trace</h2><button class="btn ghost sm icon" id="close-detail" type="button" aria-label="Close trace"><svg class="i sm" aria-hidden="true"><use href="#i-x"/></svg></button></div>
-    <p class="muted mono small" id="detail-meta"></p>
+    <div class="row"><span class="code" id="detail-code"><i></i><span></span></span><h2 id="detail-title">Trace</h2><button class="btn ghost icon" id="close-detail" type="button" aria-label="Close trace"><svg class="i sm" aria-hidden="true"><use href="#i-x"/></svg></button></div>
+    <p class="dr-meta-line" id="detail-meta"></p>
   </div>
   <div class="dr-meta" id="detail-facts"></div>
   <div class="dr-b" id="trace-body"></div>
@@ -272,18 +262,18 @@
 
 <dialog id="add" class="modal narrow" aria-labelledby="add-title">
   <form id="add-form" method="dialog">
-    <div class="m-h"><div><h2 id="add-title">Add account</h2><p>New accounts join the regular pool after you sign in.</p></div><button class="btn ghost icon" id="close-add" type="button" aria-label="Close"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button></div>
+    <div class="m-h"><div><h2 id="add-title">Add account</h2><p>New accounts join the regular pool after you sign in.</p></div><button class="btn ghost icon" id="close-add" type="button" aria-label="Close"><svg class="i sm" aria-hidden="true"><use href="#i-x"/></svg></button></div>
     <div class="m-b">
       <fieldset class="formrow"><legend>Provider</legend>
         <div class="prov-opts">
-          <label class="prov-opt"><input type="radio" name="add-provider" value="codex" checked><span class="pg"><svg aria-hidden="true"><use href="#i-codex"/></svg></span><span><b>Codex</b><span>ChatGPT subscription</span></span></label>
-          <label class="prov-opt"><input type="radio" name="add-provider" value="claude"><span class="pg"><svg aria-hidden="true"><use href="#i-claude"/></svg></span><span><b>Claude</b><span>Claude subscription</span></span></label>
+          <label class="prov-opt"><input type="radio" name="add-provider" value="codex" checked><span class="pg"><svg aria-hidden="true"><use href="#i-codex"/></svg></span><span class="po-t"><b>Codex</b><span>ChatGPT subscription</span></span></label>
+          <label class="prov-opt"><input type="radio" name="add-provider" value="claude"><span class="pg"><svg aria-hidden="true"><use href="#i-claude"/></svg></span><span class="po-t"><b>Claude</b><span>Claude subscription</span></span></label>
         </div>
       </fieldset>
-      <div class="formrow"><label for="add-label">Name</label><input id="add-label" class="field sans" required maxlength="80" placeholder="A name you recognize, such as Work Pro" autocomplete="off"></div>
+      <div class="formrow"><label for="add-label">Name</label><input id="add-label" class="field" required maxlength="80" placeholder="A name you recognize, such as Work Pro" autocomplete="off"></div>
       <p class="hint">Signing in to an account the hub already has keeps its name and settings.</p>
     </div>
-    <div class="m-f"><span class="muted small">You sign in on the next step.</span><button class="btn push" id="cancel-add" type="button">Cancel</button><button class="btn primary" type="submit">Continue</button></div>
+    <div class="m-f"><span class="m-note">You sign in on the next step.</span><button class="btn push" id="cancel-add" type="button">Cancel</button><button class="btn primary" type="submit">Continue</button></div>
   </form>
 </dialog>
 
@@ -310,7 +300,7 @@
         <p class="hint">Sign in with the account you're restoring.</p>
         <div class="go"><a class="btn" id="signin-link" target="_blank" rel="noreferrer">Open provider sign-in<svg class="i xs" aria-hidden="true"><use href="#i-ext"/></svg></a></div></div></div>
       <form class="fb-row" id="signin-form"><span class="fb-n">2</span><div><label for="signin-callback"><b>Paste the final callback URL</b></label>
-        <input class="field" id="signin-callback" type="url" required autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="http://localhost:…/callback?code=…">
+        <input class="field mono" id="signin-callback" type="url" required autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="http://localhost:…/callback?code=…">
         <p class="hint">After sign-in, the browser lands on a localhost page that may not load. Copy its full address.</p>
         <div class="go"><button class="btn primary" id="signin-submit" type="submit">Complete sign-in</button></div></div></form>
     </div>
