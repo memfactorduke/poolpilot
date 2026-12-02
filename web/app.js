@@ -1561,18 +1561,6 @@ const ULTRAFAST_SOURCE = {catalog: "Ultrafast detected from the account's own ca
 
 const fallbackOn = () => modelView.fallback?.enabled ?? snapshot?.speed_policy?.ultrafast_fallback !== false;
 
-// Who actually serves Ultrafast, in the same terms as the matrix: a seat OpenAI isn't delivering it to is named as such.
-function ultrafastNote(provider, models, names) {
-  const seats = accounts(provider).filter((account) => names.includes(account.label));
-  const states = seats.map(accountState);
-  if (states.every((state) => state === "signin")) return `Hidden from Codex until ${names.join(" and ")} signs in again`;
-  const serving = seats.filter(canServeUltrafast).map((account) => account.label);
-  const missing = seats.filter((account) => ["ready", "reserve"].includes(accountState(account)) && !ultrafastDelivered(account)).map((account) => account.label);
-  const lacking = missing.length ? `${missing.join(" and ")} ${missing.length === 1 ? "is" : "are"} entitled but not getting it from OpenAI` : "";
-  if (!serving.length) return [`No seat can serve it now`, lacking].filter(Boolean).join("; ");
-  return [`Served by ${serving.join(" and ")}`, lacking].filter(Boolean).join("; ");
-}
-
 // "When FD_MF can't take an Ultrafast request": run it as Fast elsewhere, or reject it.
 function fallbackControl(names) {
   const policy = snapshot.speed_policy ?? {};
@@ -1615,27 +1603,44 @@ async function setFallback(enabled) {
   }
 }
 
-// Card footer explaining the speeds a provider's models offer; null when every model is Standard only.
+// A card's footer holds only its speed policy: who to fall back to when Ultrafast can't be served, and where speed is chosen.
+// Every mark is explained once, in the page legend below the cards.
 function speedLegend(provider, models) {
   const fast = models.some((model) => (model.service_tiers ?? []).some((tier) => tier.id === "priority"));
   const entitled = [...new Set(models.flatMap((model) => ultrafastAccounts(provider, model.slug ?? model.id).map((account) => account.label)))];
   if (!fast && !entitled.length) return null;
   const client = provider === "codex" ? "Choose the speed per request in Codex's speed menu." : "Choose the speed per request in your client.";
-  const seatsFor = (model) => ultrafastAccounts(provider, model.slug ?? model.id);
-  const stuck = models.some((model) => { const seats = seatsFor(model); return seats.length && !seats.some(canServeUltrafast) && !seats.every((seat) => accountState(seat) === "signin"); });
-  const lacking = accounts(provider).some((account) => account.ultrafast && ["ready", "reserve"].includes(accountState(account)) && !ultrafastDelivered(account));
-  const item = (mark, text, extra = "") => [h("span", {class: `sl-k ${extra}`.trim()}, mark), h("span", {class: `sl-v ${extra}`.trim(), text})];
-  // Two columns: every mark on the left, what it means on the right, so descriptions start at one x position.
   return h("div", {class: "speed-legend"},
-    h("div", {class: "sl-grid"},
-      fast ? item(speedPill("fast", "Fast", "", "M3 4.5 7 8l-4 3.5M8.5 4.5l4 3.5-4 3.5"), "Priority processing, on every account") : null,
-      entitled.length ? item(speedPill("uf", "Ultrafast", "", "bolt"), ultrafastNote(provider, models, entitled)) : null,
-      stuck ? item(speedPill("uf paused", fallbackOn() ? "Ultrafast → Fast" : "Ultrafast rejected", "", "bolt"), fallbackOn() ? "No seat can serve it right now, so it runs as Fast" : "No seat can serve it right now, so it's rejected") : null,
-      entitled.length ? item(h("span", {class: "cell on uf-cell"}, icon("bolt", "")), "This account serves Ultrafast", "cell-key") : null,
-      lacking ? item(h("span", {class: "cell on uf-cell off"}, icon("bolt", "")), "Entitled to Ultrafast, but OpenAI isn't delivering it", "cell-key") : null),
-    h("div", {class: "sl-row"},
-      entitled.length ? fallbackControl(entitled) : null,
-      h("span", {class: "note", text: client})));
+    entitled.length ? fallbackControl(entitled) : null,
+    h("span", {class: "note", text: client}));
+}
+
+// The page's one legend: each key is drawn with the same element as the mark it explains. Tags are generic; the
+// matrix cells name the accounts. Keys for marks the page doesn't draw are left out.
+function renderModelLegend(providerList, catalogs) {
+  const every = providerList.flatMap((provider) => catalogs[provider].filter((model) => (model.slug ?? model.id) && model.enabled).map((model) => [provider, model]));
+  const fast = every.some(([, model]) => (model.service_tiers ?? []).some((tier) => tier.id === "priority"));
+  const seatsFor = ([provider, model]) => ultrafastAccounts(provider, model.slug ?? model.id);
+  const served = every.some((entry) => seatsFor(entry).some(canServeUltrafast));
+  const stuck = every.some((entry) => { const seats = seatsFor(entry); return seats.length && !seats.some(canServeUltrafast) && !seats.every((seat) => accountState(seat) === "signin"); });
+  const lacking = providerList.some((provider) => accounts(provider).some((account) => account.ultrafast && ["ready", "reserve"].includes(accountState(account)) && !ultrafastDelivered(account)));
+  const key = (mark, text, kind) => h("div", {class: `lg-item ${kind}`}, h("span", {class: "lg-k"}, mark), h("span", {class: "lg-v", text}));
+  const cell = (className, glyph = false) => h("span", {class: `cell ${className}`}, glyph ? icon("bolt", "") : null);
+  element("mx-legend").replaceChildren(
+    h("div", {class: "lg-group"}, h("div", {class: "lg-h", text: "Speeds"}),
+      key(h("span", {class: "speed std", text: "Standard"}), "Every model, on every account. Only extra speeds are tagged", "tag"),
+      fast ? key(speedPill("fast", "Fast", "", "M3 4.5 7 8l-4 3.5M8.5 4.5l4 3.5-4 3.5"), "Priority processing, on every account", "tag") : null,
+      served ? key(speedPill("uf", "Ultrafast", "", "bolt"), "At least one account serves it", "tag") : null,
+      stuck ? key(speedPill("uf paused", fallbackOn() ? "Ultrafast → Fast" : "Ultrafast rejected", "", "bolt"),
+        fallbackOn() ? "No account can serve it right now, so it runs as Fast" : "No account can serve it right now, so it's rejected", "tag") : null),
+    h("div", {class: "lg-group cells"}, h("div", {class: "lg-h", text: "Accounts"}),
+      key(cell("on"), "Ready and offers the model", "cell-key"),
+      key(cell("on reserve"), "Reserve account that offers it", "cell-key"),
+      key(cell("hollow"), "Offers it but can't serve right now", "cell-key"),
+      key(cell("none"), "Doesn't offer it", "cell-key"),
+      served ? key(cell("on uf-cell", true), "Serves Ultrafast", "cell-key") : null,
+      lacking ? key(cell("on uf-cell off", true), "Entitled to Ultrafast, but OpenAI isn't delivering it", "cell-key") : null),
+    h("p", {class: "lg-note"}, icon("info", "i sm"), "Changes apply to every device. Restart apps with a cached model picker, such as Codex desktop."));
 }
 
 // Re-renders keep the row being looked at (`anchorId`, else the focused control, else the first switch on screen)
@@ -1657,7 +1662,7 @@ function renderModels(anchorId = "") {
   const on = all.filter((model) => model.enabled).length;
   element("models-subtitle").textContent = `One catalog for every device. ${on} of ${plural(all.length, "model")} ${on === 1 ? "is" : "are"} on.`;
   const catalogTime = toDate(snapshot.last_catalog_refresh);
-  element("catalog-time").textContent = catalogTime ? `catalog refreshed ${when(catalogTime)}` : "";
+  element("catalog-time").textContent = catalogTime ? `Catalog refreshed ${when(catalogTime)}` : "";
   element("model-show").replaceChildren(...[["all", `All ${all.length}`], ["on", `On ${on}`], ["off", `Off ${all.length - on}`]].map(([value, label]) =>
     h("button", {type: "button", id: `model-show-${value}`, "aria-pressed": String(modelView.show === value),
       onclick: () => { modelView.show = value; modelView.kept.clear(); saveModelPreferences(); renderModels(); }}, label)));
@@ -1708,7 +1713,7 @@ function renderModels(anchorId = "") {
           : entitled.includes(account) && ["ready", "reserve"].includes(state) && !ultrafastDelivered(account)
             ? h("span", {class: "cell on uf-cell off", title: `${account.label} is entitled to Ultrafast but isn't getting it from OpenAI, so it serves Standard and Fast`}, icon("bolt", ""))
           : entitled.includes(account) && ["ready", "reserve"].includes(state)
-            ? h("span", {class: `cell on uf-cell${state === "reserve" ? " reserve" : ""}`, title: `${account.label} serves Standard, Fast and Ultrafast`}, icon("bolt", ""))
+            ? h("span", {class: "cell on uf-cell", title: `${account.label}${state === "reserve" ? " (reserve)" : ""} serves Standard, Fast and Ultrafast`}, icon("bolt", ""))
           : state === "ready" ? h("span", {class: "cell on", title: `${account.label} is ready`})
             : state === "reserve" ? h("span", {class: "cell on reserve", title: `${account.label} is in reserve`})
               : h("span", {class: "cell hollow", title: `${account.label}: ${STATE_LABEL[state]}`});
@@ -1752,7 +1757,7 @@ function renderModels(anchorId = "") {
     const onCount = models.filter((model) => model.enabled).length;
     cards.push(h("div", {class: "card mx-card", dataset: {provider}},
       h("div", {class: "cardh"}, glyph(provider, "tiny"), h("h2", {text: providerInfo(provider).name}),
-        h("span", {class: "meta", text: `${onCount} of ${plural(models.length, "model")} on · ${plural(columns.length, "account")}`}),
+        h("span", {class: "meta", text: `${onCount} of ${plural(models.length, "model")} on, ${plural(columns.length, "account")}`}),
         common && onCount ? h("span", {class: "mx-common"}, h("span", {class: "muted", text: "Models that are on: "}), h("b", {text: common}), h("span", {class: "muted", text: tally.get(common) < onCount ? " unless noted" : ""})) : null),
       h("div", {class: "mx-wrap"}, h("table", {class: `mx${differs ? "" : " same-avail"}${tagged ? "" : " no-speeds"}`}, head, h("tbody", {}, rows))),
       speedLegend(provider, models)));
@@ -1766,6 +1771,7 @@ function renderModels(anchorId = "") {
     cards.push(h("div", {class: "card empty-card", text: empty}));
   }
   element("matrices").replaceChildren(...cards);
+  renderModelLegend(providerList, catalogs);
   for (const wrap of element("matrices").querySelectorAll(".mx-wrap")) {
     const provider = wrap.closest(".mx-card")?.dataset.provider;
     const position = provider && modelView.scroll.get(provider);
