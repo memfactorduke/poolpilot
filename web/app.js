@@ -71,7 +71,8 @@ const pendingPause = new Map(); // account id -> paused, shown while the change 
 const pendingModels = new Map(); // "provider/id" -> enabled, shown while the switch is on its way to the hub
 let modelQueue = Promise.resolve(); // model toggles run one at a time, each with the revision the last one returned
 let settling = 0;
-let inspectorModelsOpen = false; // the inspector's model list stays open across the 15-second re-render
+let inspectorModelsOpen = false;
+let inspectorMoreOpen = false; // the inspector's More menu // the inspector's model list stays open across the 15-second re-render
 
 function h(tag, props, ...children) {
   const item = document.createElement(tag);
@@ -191,6 +192,13 @@ function when(date) {
   if (sameDay(date, now)) return clockTime(date);
   if (Math.abs(date - now) < 6 * 86400000) return `${date.toLocaleDateString([], {weekday: "short"})} ${clockTime(date)}`;
   return `${date.toLocaleDateString([], {month: "short", day: "numeric"})}, ${clockTime(date)}`;
+}
+
+// One style for "when it's back", on the cards, the diagram and the wires: relative within a day ("in 1 h 40 min"),
+// otherwise the day and time ("Thu 9:00 AM"). Non-breaking, so the phrase never splits across lines.
+function returnPhrase(date) {
+  const ms = date - Date.now();
+  return (ms > 0 && ms < 86400000 ? relative(date) : when(date)).replace(/\s/g, "\u00a0");
 }
 
 function dayLabel(date) {
@@ -461,16 +469,22 @@ function issues() {
   }
   const needing = accounts().filter((account) => account.requires_sign_in && !isPaused(account) && !down.has(account.provider))
     .sort((a, b) => (signInSince(a) ?? 0) - (signInSince(b) ?? 0));
-  for (const account of needing.slice(0, 3)) {
+  // Accounts that need sign-in share one issue, as on the Pool banner: the names, each with its own sign-in, and the
+  // effect on each pool said once.
+  if (needing.length === 1) {
+    const [account] = needing;
     const since = signInSince(account);
     const summary = pool(account.provider);
     list.push({tone: "bad", icon: "key", title: `${account.label} needs sign-in.`,
       text: `It stopped working ${since ? relative(since) : "recently"}, so ${providerInfo(account.provider).name} is serving on ${summary.ready.length} of ${plural(summary.regular.length, "regular account")}.`,
       action: signInAction(account)});
-  }
-  if (needing.length > 3) {
-    list.push({tone: "bad", icon: "key", title: `${needing.length - 3} more accounts need sign-in.`, text: "Each one is listed on the Sign-ins page.",
-      action: {label: "Open Sign-ins", run: () => { location.hash = "signins"; }}});
+  } else if (needing.length > 1) {
+    const effects = [...new Set(needing.map((account) => account.provider))].map((provider) => {
+      const summary = pool(provider);
+      return `${providerInfo(provider).name} is serving on ${summary.ready.length} of ${plural(summary.regular.length, "regular account")}`;
+    });
+    list.push({tone: "bad", icon: "key", title: `${needing.length} accounts need sign-in.`, text: `${effects.join("; ")}.`,
+      accounts: needing.map((account) => ({label: account.label, since: signInSince(account), action: signInAction(account)}))});
   }
   const unavailable = accounts().filter((account) => accountState(account) === "down" && !down.has(account.provider));
   if (unavailable.length) {
@@ -585,11 +599,15 @@ function renderIssuesPop(list = issues()) {
   if (pop.hidden) return;
   const focused = pop.contains(document.activeElement) ? document.activeElement.id : null;
   const scroll = pop.scrollTop;
-  const rows = list.map((item) => h("li", {class: `ipop-item ${item.tone}`},
+  const button = (action, label = action.label) => h("button", {class: "btn sm", type: "button", id: `issue-${action.id || action.label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
+    onclick: () => { closeIssues(); action.run(); }}, label);
+  const rows = list.map((item) => h("li", {class: `ipop-item ${item.tone}${item.accounts ? " group" : ""}`},
     h("span", {class: "ipop-ic"}, icon(item.icon, "i xs")),
     h("p", {class: "ipop-txt"}, h("b", {text: item.title}), ` ${item.text}`),
-    item.action ? h("button", {class: "btn sm", type: "button", id: `issue-${item.action.id || item.action.label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
-      onclick: () => { closeIssues(); item.action.run(); }}, item.action.label) : null));
+    item.action ? button(item.action) : null,
+    item.accounts ? h("ul", {class: "ipop-accts"}, item.accounts.map((entry) => h("li", {},
+      h("span", {class: "ipop-name", text: entry.label}), entry.since ? h("span", {class: "ipop-since", text: `since ${dayLabel(entry.since)}`}) : null,
+      entry.action ? button(entry.action, "Sign in") : null))) : null));
   pop.replaceChildren(
     h("div", {class: "ipop-head"}, list.length ? plural(list.length, "issue") : snapshot ? "Nothing needs attention" : "Checking hub health"),
     list.length ? h("ul", {class: "ipop-list"}, ...rows) : h("p", {class: "ipop-empty", text: snapshot ? "Every pool is serving and the hub is reachable." : "Waiting for the hub's first status update."}));
@@ -629,13 +647,11 @@ function renderAttention() {
   if (!critical.length && needing.length) {
     const first = needing.find((account) => SIGN_IN_PROVIDERS.includes(account.provider));
     const names = needing.map((account) => account.label);
-    const others = issues().length - Math.min(3, needing.length) - (needing.length > 3 ? 1 : 0);
     rows.push(h("div", {class: "attn quiet signin", role: "status"},
       h("span", {class: "attn-ic"}, icon("key", "i sm")),
       h("p", {class: "attn-txt"}, h("b", {text: needing.length === 1 ? `${names[0]} needs sign-in.` : `${needing.length} accounts need sign-in.`}),
         needing.length === 1 ? " The hub skips it until you sign in again." : ` ${names.join(", ")}. The hub skips them until you sign in again.`),
       h("span", {class: "attn-acts"},
-        others > 0 ? h("button", {class: "btn sm ghost", type: "button", id: "attention-issues", onclick: (event) => { event.stopPropagation(); openIssues(); }}, `${plural(others, "other issue")}`) : null,
         first ? h("button", {class: "btn sm primary", type: "button", id: `attention-${first.id}`, onclick: () => openSignIn(first)},
           icon("key", "i sm"), needing.length === 1 ? "Sign in again" : `Sign in to ${first.label}`) : null)));
   }
@@ -665,8 +681,10 @@ function windowCell(window) {
   let line = h("span", {class: "muted", text: "No reset reported"});
   if (next) {
     const {account, window: own} = next;
-    line = h("span", {title: `${account.label}'s ${windowTitle(window.name).toLowerCase()} window resets ${when(own.reset)}`},
-      h("b", {text: account.label}), own.left <= 0 ? " back " : ` +${Math.round(100 - own.left)}% `, poolTime(own.reset));
+    const soon = own.reset - Date.now() < 86400000;
+    const phrase = soon ? poolTime(own.reset) : returnPhrase(own.reset);
+    line = h("span", {title: `${account.label}'s ${windowTitle(window.name).toLowerCase()} window resets ${when(own.reset)}, ${relative(own.reset)}`},
+      h("b", {text: account.label}), " ", h("span", {class: "nw"}, own.left <= 0 ? "back " : `+${Math.round(100 - own.left)}%${soon ? " " : " on "}`, phrase));
   }
   return h("div", {class: "win"},
     h("div", {class: "k", text: windowTitle(window.name)}),
@@ -751,7 +769,7 @@ function meter(label, window) {
   if (!window) return h("span", {class: "mm empty", "aria-hidden": "true"});
   const low = window.left < 20;
   return h("span", {class: `mm ${low ? "low" : ""}`.trim(), title: `${label}: ${percent(window.left)} left`},
-    h("span", {class: "t", text: label}), h("span", {class: "v", text: percent(window.left)}),
+    h("span", {class: "v", text: percent(window.left)}),
     h("span", {class: "b"}, h("i", {vars: {"--w": `${window.left}%`}})));
 }
 
@@ -778,6 +796,7 @@ function accountNode(account) {
     h("span", {class: "acct-state", text: label}), detail ? h("span", {class: "acct-detail", text: detail}) : null, aside);
   let line = null;
   let aside = null;
+  const spoken = [];
   if (state === "signin") {
     const since = signInSince(account);
     line = note("bad", "Needs sign-in", since ? `since ${dayLabel(since)}` : "", since ? `Signed out ${when(since)}` : "");
@@ -787,9 +806,10 @@ function accountNode(account) {
     const back = exhaustedWindow(account)?.reset;
     const resets = bankedResets(account);
     const fables = fableShown() && fableRefills(account).length ? fableResets(account) : null;
-    const hint = resets || fables ? h("span", {class: "acct-reset", title: [resets ? resetTitle(account) : "", fables ? fableTitle(account) : ""].filter(Boolean).join("\n")},
-      "Reset available", fables ? h("span", {class: "sr", text: ` (F${fables.available})`}) : null) : null;
-    line = note("warn", "At limit", back ? `back ${when(back)}` : "", back ? `Back ${relative(back)}, ${when(back)}` : "", hint);
+    const hint = resets || fables ? h("span", {class: "acct-reset", title: [resets ? resetTitle(account) : "", fables ? fableTitle(account) : ""].filter(Boolean).join("\n")}, "Reset available") : null;
+    if (resets) spoken.push(plural(resets.available, "banked reset") + " available");
+    if (fables) spoken.push(plural(fables.available, "Fable reset") + " available");
+    line = note("warn", "At limit", back ? `back ${returnPhrase(back)}` : "", back ? `Back ${relative(back)}, ${when(back)}` : "", hint);
   } else if (state === "paused") {
     aside = h("span", {class: "acct-aside", text: "Paused"});
   } else if (!metered) {
@@ -798,7 +818,9 @@ function accountNode(account) {
   return h("button", {
     class: `acct ${state}${line ? " two" : ""}`, type: "button", id: `account-${account.id}`, dataset: {account: account.id},
     "aria-pressed": String(selectedAccount === account.id),
-    "aria-label": `${account.label}, ${STATE_LABEL[state]}${account.ultrafast ? ", Ultrafast" : ""}, ${trafficPhrase(account)}. Inspect account`,
+    "aria-label": [`${account.label}, ${STATE_LABEL[state]}${account.ultrafast ? ", Ultrafast" : ""}`,
+      metered ? columns.map((name) => { const window = windows.find((item) => item.name === name); return window ? `${meterLabel(name)} ${percent(window.left)} left` : null; }).filter(Boolean).join(", ") : null,
+      ...spoken, trafficPhrase(account)].filter(Boolean).join(", ") + ". Inspect account",
     title: `${account.label}${planName(account) ? ` · ${planName(account)}` : ""} · ${STATE_LABEL[state]}`,
     onclick: () => (selectedAccount === account.id ? closeInspector() : openInspector(account.id)),
   },
@@ -821,7 +843,7 @@ function renderAccounts() {
       regular.map(accountNode),
       reserve.length ? h("div", {class: "rsv", title: provider === "claude" ? "Reserve accounts take work in their last 2 days before the weekly reset, or when regular accounts are out"
         : "Reserve accounts take work only when regular accounts are out"},
-        h("span", {text: "Reserve"}), h("span", {class: "rsv-note", text: provider === "claude" ? "last 2 days, or when regular run out" : "when regular accounts run out"})) : null,
+        h("span", {text: "Reserve"}), h("span", {class: "rsv-note", text: "when regular accounts run out"})) : null,
       reserve.map(accountNode),
       paused.length ? h("div", {class: "rsv"}, h("span", {text: "Paused"}), h("span", {class: "rsv-note", text: "never used for requests"})) : null,
       paused.map(accountNode));
@@ -855,7 +877,9 @@ function renderHub() {
         : top ? h("span", {class: "to", text: top.label}) : h("span", {class: "to idle", text: "idle"});
     const own = top ? accountTraffic(top.id)?.requests ?? 0 : 0;
     const total = known ? providerRequests(provider) : 0;
-    return h("div", {class: "route", id: `route-${provider}`, title: top ? `${top.label} took ${formatCount(own)} of ${formatCount(total)} ${name} requests (${percent(poolShare(top))}). ${name} was ${percent(trafficShare(provider))} of all requests.` : ""},
+    const lastId = known ? currentTraffic()?.current?.[provider] : null;
+    const lastAccount = lastId ? findAccount(lastId) : null;
+    return h("div", {class: "route", id: `route-${provider}`, title: top ? `${top.label} took ${formatCount(own)} of ${formatCount(total)} ${name} requests (${percent(poolShare(top))}). ${name} was ${percent(trafficShare(provider))} of all requests.${lastAccount ? ` The last ${name} request went to ${lastAccount.label}.` : ""}` : ""},
       glyph(provider, "tiny"), h("span", {class: "pn", text: name}),
       icon("arrow", "i xs arrow"), target, h("span", {class: "r2 num", text: own ? formatCount(own) : ""}));
   }));
@@ -1003,107 +1027,79 @@ function drawWires() {
     return item;
   };
   const tag = (className, x, y, title, ...content) => place(h("span", {class: `wlabel ${className}`.trim(), title}, ...content), x, y);
+  const tip = (item, title) => { const text = svg("title", {}); text.textContent = title; item.append(text); return item; };
 
+  // Left side: each traffic wire runs all the way into its provider's row on the hub. Idle, reserve and at-limit wires
+  // merge into one trunk per provider just before the hub, so each row has a single port.
   for (const provider of providers()) {
     const row = element(`route-${provider}`);
     if (!row) continue;
-    const rowBox = rel(row);
-    const list = sortAccounts(accounts(provider));
-    const gap = list.length > 1 ? Math.min(9, 26 / (list.length - 1)) : 0;
-    const last = currentTraffic()?.current?.[provider];
+    const rowY = rel(row).cy;
     const name = providerInfo(provider).name;
-    list.forEach((account, index) => {
+    let trunk = false;
+    let busy = false;
+    let trunkX = hub.l - 44;
+    for (const account of sortAccounts(accounts(provider))) {
       const nodeElement = element(`account-${account.id}`);
-      if (!nodeElement) return;
+      if (!nodeElement) continue;
       const state = accountState(account);
-      if (state === "paused") return;
+      if (state === "paused") continue;
       const n = rel(nodeElement);
       const lit = selectedAccount === account.id;
       const x1 = n.r;
       const y1 = n.cy;
-      const x2 = hub.l;
-      const y2 = rowBox.cy + (index - (list.length - 1) / 2) * gap;
-      const points = bezier(x1, y1, x2, y2);
-      const labelX = x1 + 12;
+      const gutter = hub.l - x1;
+      const jx = hub.l - Math.min(44, gutter * 0.3);
+      trunkX = jx;
       if (state === "signin" || state === "down") {
         // A broken route is a short faint stub that stops well short of the hub: it isn't connected. The node says why.
-        const reach = Math.min(72, (x2 - x1) * 0.3);
-        const head = bezier(x1, y1, x1 + reach, y1 + (y2 - y1) * 0.06);
+        const reach = Math.min(44, gutter * 0.22);
+        const head = bezier(x1, y1, x1 + reach, y1 + (rowY - y1) * 0.04);
         wire("broken", head, 1.25, lit);
-        const end = head[3];
-        place(h("span", {class: `breakmark${lit ? " hl" : ""}`, title: state === "signin" ? `${account.label} needs sign-in` : failureCause(account)}, icon("x", "i")), end[0], end[1]);
-        ports.push(svg("circle", {class: "port broken", cx: x1, cy: y1, r: 2.5}));
-        return;
+        if (gutter >= 96) place(h("span", {class: `breakmark${lit ? " hl" : ""}`, title: state === "signin" ? `${account.label} needs sign-in` : failureCause(account)}, icon("x", "i")), head[3][0], head[3][1]);
+        continue;
       }
       const usage = accountTraffic(account.id);
       const share = poolShare(account);
       // Shares and counts live in each wire's tooltip and the inspector, so the canvas carries no labels.
       const title = usage ? `${account.label}: ${percent(share)} of ${name} requests · ${formatCount(usage.requests)} req` : known ? `${account.label}: no ${name} requests in the ${windowWords()}` : "Traffic unknown";
-      const tip = (item) => { const text = svg("title", {}); text.textContent = title; item.append(text); return item; };
-      let width = 1;
-      let portClass = "";
-      if (!known) {
-        wire("unknown", points, 1, lit);
-      } else if (state === "ready") {
-        const active = share > 0;
-        width = active ? strokeFor(share) : 1;
-        wire(active ? "active" : "base", points, width, lit);
-        if (active) flow(points, width, true, lit);
-        portClass = active ? "active" : "";
-      } else if (state === "limit") {
-        wire("limit", points, 1.25, lit);
-        const back = exhaustedWindow(account)?.reset;
-        // The return time is printed on the account node; this copy is for screen readers following the wire.
-        tag("limit sr", labelX, y1, `${account.label} is at its limit`, back ? `back ${when(back)}` : "at limit");
-        portClass = "limit";
+      const active = known && ["ready", "reserve"].includes(state) && share > 0;
+      if (active) {
+        const points = bezier(x1, y1, hub.l, rowY);
+        const width = strokeFor(share);
+        wire(state === "reserve" ? "reserve busy" : "active", points, width, lit);
+        tip(paths.at(-1), title);
+        if (state === "ready") flow(points, width, true, lit);
+        busy = true;
       } else {
-        wire(share > 0 ? "reserve busy" : "reserve", points, share > 0 ? strokeFor(share) : 1, lit);
+        wire(!known ? "unknown" : state === "limit" ? "limit" : state === "reserve" ? "reserve" : "base", bezier(x1, y1, jx, rowY), 1, lit);
+        tip(paths.at(-1), state === "limit" ? `${account.label} is at its limit${exhaustedWindow(account)?.reset ? `, back ${returnPhrase(exhaustedWindow(account).reset)}` : ""}` : title);
+        trunk = true;
       }
-      tip(paths.at(-1).classList.contains("flow") ? paths.at(-2) : paths.at(-1));
-      ports.push(svg("circle", {class: `port ${portClass}`.trim(), cx: x1, cy: y1, r: 2.5}));
-      const isLast = known && last === account.id;
-      const hubPort = svg("circle", {class: `port ${portClass} ${isLast ? "last" : ""}`.trim(), cx: x2, cy: y2, r: isLast ? 3.6 : Math.max(2.6, width / 2 + 1).toFixed(2)});
-      if (isLast) {
-        const tooltip = svg("title", {});
-        tooltip.textContent = `${account.label} took the last ${name} request`;
-        hubPort.append(tooltip);
-      }
-      ports.push(hubPort);
-    });
+    }
+    if (trunk) paths.push(svg("path", {class: "w base trunk", d: `M${trunkX.toFixed(1)},${rowY.toFixed(1)} H${hub.l.toFixed(1)}`, "stroke-width": "1.25"}));
+    if (trunk || busy) ports.push(svg("circle", {class: `port ${busy ? "active" : ""}`.trim(), cx: hub.l, cy: rowY, r: 3}));
   }
 
+  // Right side: one output port, one wire per app, weighted by its share of all requests. Leaving from one point, the
+  // wires can't cross; the providers each app used are in its row's tooltip.
   const total = currentTraffic()?.total || 0;
-  const split = clientProviderRequests();
-  const fanned = new Map();
-  const legs = [];
+  const routes = element("routes");
+  const outY = routes ? rel(routes).cy : (hub.t + hub.b) / 2;
+  let outputs = 0;
   for (const row of rows) {
     const client = currentTraffic()?.clients.find((entry) => entry.key === row.dataset.client);
     if (!client) continue;
-    const byProvider = split.get(client.key);
-    const parts = byProvider?.size ? [...byProvider.entries()] : [[null, client.requests]];
-    for (const [provider, count] of parts) {
-      const key = provider ?? "";
-      fanned.set(key, (fanned.get(key) ?? 0) + 1);
-      legs.push({row, client, provider, count, anchor: provider ? element(`route-${provider}`) : null});
-    }
-  }
-  const seen = new Map();
-  for (const leg of legs) {
-    const key = leg.provider ?? "";
-    const order = seen.get(key) ?? 0;
-    seen.set(key, order + 1);
-    const count = fanned.get(key);
-    const centre = leg.anchor ? rel(leg.anchor).cy : (hub.t + hub.b) / 2;
-    const y1 = centre + (order - (count - 1) / 2) * Math.min(6, 24 / Math.max(1, count - 1));
-    const card = rel(leg.row.closest(".dev"));
-    const target = rel(leg.row);
-    const lit = highlight.has(leg.client.key);
-    const points = bezier(hub.r, y1, card.l, target.cy);
-    const width = strokeFor(total ? (leg.count / total) * 100 : 0);
+    const card = rel(row.closest(".dev"));
+    const target = rel(row);
+    const lit = highlight.has(client.key);
+    const points = bezier(hub.r, outY, card.l, target.cy);
+    const width = strokeFor(total ? (client.requests / total) * 100 : 0);
     wire("client", points, width, lit);
-    flow(points, width, false, lit);
-    ports.push(svg("circle", {class: "port", cx: hub.r, cy: y1, r: 2.6}), svg("circle", {class: "port", cx: card.l, cy: target.cy, r: 3.5}));
+    tip(paths.at(-1), `${client.app} · ${client.device.name}: ${percent(total ? (client.requests / total) * 100 : 0)} of requests`);
+    outputs += 1;
   }
+  if (outputs) ports.push(svg("circle", {class: "port active", cx: hub.r, cy: outY, r: 3}));
   wires.replaceChildren(...paths, ...ports);
   wires.classList.toggle("dim", Boolean(selectedAccount));
   labels.replaceChildren(...tags);
@@ -1130,7 +1126,7 @@ function openInspector(id) {
   if (!account) return;
   const opening = selectedAccount !== id;
   selectedAccount = id;
-  if (opening) resetArmed = null;
+  if (opening) { resetArmed = null; inspectorMoreOpen = false; }
   if (element("pool").hidden) location.hash = "pool";
   for (const button of document.querySelectorAll(".acct")) button.setAttribute("aria-pressed", String(button.dataset.account === id));
   renderInspector();
@@ -1163,6 +1159,28 @@ function ultrafastBadge(account) {
   const tps = Math.round(account.ultrafast_check?.tok_s ?? 0);
   return h("span", {class: `uf wide ${delivered ? "" : "off"}`.trim(), title: delivered ? ULTRAFAST_SOURCE[account.ultrafast_source] || "Ultrafast account"
     : `Entitled to Ultrafast, but the last speed check ran at ${tps} tokens a second, so Ultrafast requests go elsewhere`}, icon("bolt", ""), delivered ? "Ultrafast" : "Ultrafast not delivered");
+}
+
+// One primary action for the account's state; the rest wait in a More menu, so the footer reads at a glance.
+function inspectorFooter(account, state, {resetButton, fableButton, reserveButton, pauseButton, canSignIn, movable, openHistory}) {
+  const signInButton = canSignIn ? h("button", {class: "btn", type: "button", id: `inspector-${account.id}-signin`, onclick: () => openSignIn(account)}, icon("key", "i sm"), "Sign in again") : null;
+  const primary = ["signin", "down"].includes(state) && signInButton ? signInButton
+    : state === "limit" && resetButton ? resetButton
+      : state === "limit" && fableButton && fableRefills(account).length ? fableButton
+        : state === "paused" ? pauseButton : null;
+  if (primary) primary.classList.add("primary");
+  const rest = [resetButton, fableButton, signInButton, reserveButton, pauseButton].filter((button) => button && button !== primary);
+  const menu = h("div", {class: "more-menu", role: "group", "aria-label": "More actions", hidden: !inspectorMoreOpen}, rest);
+  // An action closes the menu; the render it triggers then draws it shut.
+  menu.addEventListener("click", (event) => { if (event.target.closest?.("button")) inspectorMoreOpen = false; }, true);
+  return h("div", {class: "insp-f"},
+    primary,
+    canSignIn ? h("a", {class: "btn ghost", id: "inspector-history", href: "#signins", onclick: openHistory}, icon("history", "i sm"), "History") : null,
+    rest.length ? h("div", {class: "more"},
+      h("button", {class: "btn ghost", type: "button", id: "inspector-more", "aria-haspopup": "true", "aria-expanded": String(inspectorMoreOpen),
+        onclick: () => { inspectorMoreOpen = !inspectorMoreOpen; renderInspector(); }}, "More", icon("chev", "i xs")),
+      menu) : null,
+    !canSignIn && !movable ? h("p", {class: "note-p", text: "Fix this account on the hub."}) : null);
 }
 
 function renderInspector() {
@@ -1253,8 +1271,8 @@ function renderInspector() {
           ["codex", "claude"].includes(account.provider) ? [h("dt", {text: "Banked resets"}), h("dd", {}, resetLine(account))] : null,
           account.provider === "claude" ? [h("dt", {text: "Fable resets"}), h("dd", {}, fableLine(account))] : null,
           account.ultrafast_check?.checked_at ? [h("dt", {text: "Ultrafast check"}), h("dd", {},
-            h("span", {class: ultrafastDelivered(account) ? "" : "warn-text", text: `${ultrafastDelivered(account) ? "Delivered" : "Not delivered"}: ${Math.round(account.ultrafast_check.tok_s ?? 0)} tokens a second`}),
-            ` · ${when(new Date(account.ultrafast_check.checked_at * 1000))}`)] : null,
+            h("span", {class: "nw", text: `${Math.round(account.ultrafast_check.tok_s ?? 0)} tokens a second`}), " · ",
+            h("span", {class: "nw muted", text: `checked ${when(new Date(account.ultrafast_check.checked_at * 1000))}`}))] : null,
           h("dt", {text: "Models"}), h("dd", {}, offered.length ? h("details", {class: "models-fold", open: inspectorModelsOpen, ontoggle: (event) => { inspectorModelsOpen = event.currentTarget.open; }},
             h("summary", {}, `${offered.length} offered`, catalog.length ? h("span", {class: "muted", text: ` · ${onCount} on in the catalog`}) : null, icon("chev", "i xs chev")),
             h("div", {class: "modelchips"}, offered.slice(0, 24).map((model) => h("span", {class: enabled.get(model) === false ? "off" : "", title: enabled.get(model) === false ? "Off in the catalog" : "", text: model})),
@@ -1275,16 +1293,9 @@ function renderInspector() {
             })) : null,
           ] : h("p", {class: "note-p", text: state === "reserve" ? "No requests. Reserve accounts wait until regular accounts run out."
             : state === "paused" ? "No requests. Paused accounts take none." : `No requests in the ${windowWords()}.`})),
-      canSignIn ? h("div", {class: "isec"}, h("h3", {}, h("span", {text: "Recent sign-in activity"}), h("a", {href: "#signins", id: "inspector-view-activity", class: "muted", onclick: openHistory}, "View all")),
+      canSignIn ? h("div", {class: "isec"}, h("h3", {}, h("span", {text: "Recent sign-in events"}), h("a", {href: "#signins", id: "inspector-view-activity", class: "muted", onclick: openHistory}, "View all")),
         h("div", {id: "inspector-activity"}, activityList(account.id))) : null),
-    h("div", {class: "insp-f"},
-      resetButton,
-      fableButton,
-      canSignIn ? h("button", {class: `btn ${state === "signin" ? "primary" : ""}`.trim(), type: "button", id: `inspector-${account.id}-signin`, onclick: () => openSignIn(account)}, icon("key", "i sm"), "Sign in again") : null,
-      reserveButton,
-      pauseButton,
-      canSignIn ? h("a", {class: "btn fit", id: "inspector-history", href: "#signins", onclick: openHistory}, icon("history", "i sm"), "History") : null,
-      !canSignIn && !movable ? h("p", {class: "note-p", text: "Fix this account on the hub."}) : null));
+    inspectorFooter(account, state, {resetButton, fableButton, reserveButton, pauseButton, canSignIn, movable, openHistory}));
   inspector.querySelector(".insp-b").scrollTop = scroll;
   if (focused) {
     const target = element(focused);
@@ -1300,7 +1311,11 @@ function activityList(id) {
     h("p", {class: "note-p", role: "status", text: "Could not load sign-in activity."}),
     h("button", {class: "btn sm", id: "inspector-retry-activity", type: "button", onclick: () => loadActivity(id, true)}, "Try again"));
   const events = cached.events.filter((event) => !isTokenUpdate(event));
-  if (!events.length) return h("p", {class: "note-p", text: "No sign-in activity recorded for this account."});
+  if (!events.length) {
+    // The list reads the latest page of the log, so say that rather than "never".
+    const last = toDate(findAccount(id)?.auth?.last_sign_in_at);
+    return h("p", {class: "note-p", text: `None in the recent log${last ? `; last sign-in ${dayLabel(last)}` : ""}.`});
+  }
   return h("div", {class: "mini-ev"}, events.slice(0, 5).map((event) => h("div", {},
     h("i", {class: `evd ${eventTone(event)}`}), h("span", {text: historyEvent(event)}), h("span", {class: "muted", text: when(toDate(event.occurred_at))}))));
 }
@@ -1342,7 +1357,7 @@ function resetLine(account) {
   if (!resets) return h("span", {class: "muted", text: account.resets ? "None" : "Not read yet"});
   const expiry = toDate(resets.next_expiry);
   const day = expiry?.toLocaleDateString(undefined, {month: "short", day: "numeric"});
-  return [h("span", {class: "num", text: String(resets.available)}), day ? h("span", {class: "muted", title: `The soonest expires ${when(expiry)}`, text: `next expires ${day}`}) : null];
+  return [h("span", {class: "num", text: String(resets.available)}), day ? h("span", {class: "muted", title: `The soonest expires ${when(expiry)}`, text: ` · next expires ${day}`}) : null];
 }
 
 function fableResets(account) {
@@ -1384,7 +1399,7 @@ function fableLine(account) {
   if (!resets) return h("span", {class: "muted", text: account.fable_resets ? "None" : "Not read yet"});
   const expiry = toDate(resets.next_expiry);
   const day = expiry?.toLocaleDateString(undefined, {month: "short", day: "numeric"});
-  return [h("span", {class: "num", text: String(resets.available)}), day ? h("span", {class: "muted", title: `The soonest expires ${when(expiry)}`, text: `next expires ${day}`}) : null,
+  return [h("span", {class: "num", text: String(resets.available)}), day ? h("span", {class: "muted", title: `The soonest expires ${when(expiry)}`, text: ` · next expires ${day}`}) : null,
     h("span", {class: `muted fab-effect${fableRefills(account).length ? "" : " idle"}`, text: fableEffect(account)})];
 }
 
@@ -1509,7 +1524,8 @@ function speedPill(kind, label, title, glyphPath) {
 // Every speed a model can run at, left to right: Standard always, Fast when the catalog offers priority,
 // Ultrafast when the hub routes it to an entitled account.
 function modelSpeeds(provider, id, model) {
-  const pills = [speedPill("std", "Standard", "Standard speed · any account")];
+  // Standard is implied (every model runs at it, as the legend says); only the extra speeds are tagged.
+  const pills = [];
   if ((model.service_tiers ?? []).some((tier) => tier.id === "priority")) {
     pills.push(speedPill("fast", "Fast", `Fast (priority processing) · any ${providerInfo(provider).name} account`, "M3 4.5 7 8l-4 3.5M8.5 4.5l4 3.5-4 3.5"));
   }
@@ -1529,7 +1545,7 @@ function modelSpeeds(provider, id, model) {
         usable ? `Ultrafast · served by ${serving}` : paused, "bolt"));
     }
   }
-  if (pills.length === 1) return h("span", {class: "std-only", text: "Standard"});
+  if (!pills.length) return null;
   return h("span", {class: "speeds", "aria-label": `Speeds: ${pills.map((pill) => pill.textContent).join(", ")}`}, pills);
 }
 
@@ -1598,13 +1614,19 @@ function speedLegend(provider, models) {
   const entitled = [...new Set(models.flatMap((model) => ultrafastAccounts(provider, model.slug ?? model.id).map((account) => account.label)))];
   if (!fast && !entitled.length) return null;
   const client = provider === "codex" ? "Choose the speed per request in Codex's speed menu." : "Choose the speed per request in your client.";
+  const seatsFor = (model) => ultrafastAccounts(provider, model.slug ?? model.id);
+  const stuck = models.some((model) => { const seats = seatsFor(model); return seats.length && !seats.some(canServeUltrafast) && !seats.every((seat) => accountState(seat) === "signin"); });
+  const lacking = accounts(provider).some((account) => account.ultrafast && ["ready", "reserve"].includes(accountState(account)) && !ultrafastDelivered(account));
+  const item = (mark, text) => [h("span", {class: "sl-k"}, mark), h("span", {class: "sl-v", text})];
+  // Two columns: every mark on the left, what it means on the right, so descriptions start at one x position.
   return h("div", {class: "speed-legend"},
-    h("div", {class: "sl-row"},
-      h("span", {class: "lg"}, speedPill("std", "Standard", ""), "Default, on every account"),
-      fast ? h("span", {class: "lg"}, speedPill("fast", "Fast", "", "M3 4.5 7 8l-4 3.5M8.5 4.5l4 3.5-4 3.5"), "Priority processing, on every account") : null,
-      entitled.length ? h("span", {class: "lg"}, speedPill("uf", "Ultrafast", "", "bolt"), ultrafastNote(provider, models, entitled)) : null,
-      models.some((model) => { const seats = ultrafastAccounts(provider, model.slug ?? model.id); return seats.length && !seats.some(canServeUltrafast) && !seats.every((seat) => accountState(seat) === "signin"); })
-        ? h("span", {class: "lg"}, speedPill("uf paused", fallbackOn() ? "Ultrafast → Fast" : "Ultrafast rejected", "", "bolt"), fallbackOn() ? "No seat can serve it, so it runs as Fast" : "No seat can serve it, so it's rejected") : null),
+    h("div", {class: "sl-grid"},
+      item(h("span", {class: "speed std", text: "Standard"}), "Every model runs at Standard on every account; only extra speeds are tagged"),
+      fast ? item(speedPill("fast", "Fast", "", "M3 4.5 7 8l-4 3.5M8.5 4.5l4 3.5-4 3.5"), "Priority processing, on every account") : null,
+      entitled.length ? item(speedPill("uf", "Ultrafast", "", "bolt"), ultrafastNote(provider, models, entitled)) : null,
+      stuck ? item(speedPill("uf paused", fallbackOn() ? "Ultrafast → Fast" : "Ultrafast rejected", "", "bolt"), fallbackOn() ? "No seat can serve it right now, so it runs as Fast" : "No seat can serve it right now, so it's rejected") : null,
+      entitled.length ? item(h("span", {class: "cell on uf-cell"}, icon("bolt", "")), "This account serves Ultrafast") : null,
+      lacking ? item(h("span", {class: "cell on uf-cell off"}, icon("bolt", "")), "Entitled to Ultrafast, but OpenAI isn't delivering it") : null),
     h("div", {class: "sl-row"},
       entitled.length ? fallbackControl(entitled) : null,
       h("span", {class: "note", text: client})));
@@ -1643,6 +1665,17 @@ function renderModels(anchorId = "") {
   for (const provider of providerList) {
     const columns = sortAccounts(accounts(provider));
     const models = catalogs[provider].filter((model) => model.slug ?? model.id);
+    // The availability most on models share is said once, in the card header; a row says it only when it differs.
+    const availabilityOf = (id) => {
+      const offering = columns.filter((account) => (account.models ?? []).includes(id));
+      const ready = offering.filter((account) => accountState(account) === "ready").length;
+      const reserve = offering.filter((account) => accountState(account) === "reserve").length;
+      return !offering.length ? "No account offers it" : ready || reserve ? `${ready} ready${reserve ? ` + ${reserve} reserve` : ""}` : "None ready";
+    };
+    const tally = new Map();
+    for (const model of models) if (model.enabled) { const key = availabilityOf(model.slug ?? model.id); tally.set(key, (tally.get(key) ?? 0) + 1); }
+    const common = [...tally.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+    const notReady = columns.filter((account) => !["ready", "reserve"].includes(accountState(account)));
     const rows = [];
     const folded = [];
     const grouping = modelView.show === "all" && !term;
@@ -1671,16 +1704,18 @@ function renderModels(anchorId = "") {
           : state === "ready" ? h("span", {class: "cell on", title: `${account.label} is ready`})
             : state === "reserve" ? h("span", {class: "cell on reserve", title: `${account.label} is in reserve`})
               : h("span", {class: "cell hollow", title: `${account.label}: ${STATE_LABEL[state]}`});
-        return h("td", {class: "acc dimmable"}, mark);
+        return h("td", {class: `acc dimmable${notReady.includes(account) ? " idle" : ""}`}, mark);
       });
-      const availability = !model.enabled ? h("span", {class: "muted", text: "Off on every device"})
-        : !offering.length ? h("span", {class: "muted", text: "No account offers it"})
-          : ready || reserve ? [h("b", {text: `${ready} ready`}), reserve ? h("span", {class: "muted", text: ` + ${reserve} reserve`}) : null]
-            : h("span", {class: "bad-text", text: "None ready"});
+      const phrase = model.enabled ? availabilityOf(id) : null;
+      const availability = !model.enabled ? h("span", {class: "muted", text: "Off"})
+        : phrase === common ? null
+          : phrase === "None ready" ? h("span", {class: "bad-text", text: phrase})
+            : !offering.length ? h("span", {class: "muted", text: phrase})
+              : [h("b", {text: `${ready} ready`}), reserve ? h("span", {class: "muted", text: ` + ${reserve} reserve`}) : null];
       const row = h("tr", {class: model.enabled ? "" : "off"},
         h("td", {class: "stick s1"}, toggle),
         h("td", {class: "stick s2 dimmable"}, h("div", {class: "mname"}, h("b", {text: model.display_name || id}), h("span", {class: "mono", text: id}))),
-        h("td", {class: "dimmable"}, model.enabled ? modelSpeeds(provider, id, model) : h("span", {class: "muted", text: "—"})),
+        h("td", {class: "dimmable"}, model.enabled ? modelSpeeds(provider, id, model) : null),
         cells,
         h("td", {class: "served dimmable"}, availability));
       (grouping && group === "off" ? folded : rows).push(row);
@@ -1699,14 +1734,17 @@ function renderModels(anchorId = "") {
       h("th", {class: "stick s1 w-on", text: "On"}), h("th", {class: "stick s2", text: "Model"}), h("th", {class: "w-speed", text: "Speeds"}),
       columns.map((account) => {
         const state = accountState(account);
-        return h("th", {class: "acc", title: `${account.label} · ${STATE_LABEL[state]}`}, h("span", {class: "an"}, h("span", {class: `sdot ${state}`}), h("span", {class: "an-t", text: account.label})),
-          h("span", {class: `as ${state}`, text: STATE_LABEL[state]}));
+        // Accounts that can't serve right now are dimmed, and their state is said here once rather than on every row.
+        return h("th", {class: `acc${notReady.includes(account) ? " idle" : ""}`, title: `${account.label} · ${STATE_LABEL[state]}`},
+          h("span", {class: "an"}, h("span", {class: `sdot ${state}`}), h("span", {class: "an-t", text: account.label})),
+          notReady.includes(account) ? h("span", {class: `an-s ${state}`, text: STATE_LABEL[state]}) : h("span", {class: `as ${state}`, text: STATE_LABEL[state]}));
       }),
-      h("th", {class: "w-avail", text: "Availability"})));
+      h("th", {class: "w-avail", text: common ? "Availability" : ""})));
     const onCount = models.filter((model) => model.enabled).length;
     cards.push(h("div", {class: "card mx-card", dataset: {provider}},
       h("div", {class: "cardh"}, glyph(provider, "tiny"), h("h2", {text: providerInfo(provider).name}),
-        h("span", {class: "meta", text: `${onCount} of ${plural(models.length, "model")} on · ${plural(columns.length, "account")}`})),
+        h("span", {class: "meta", text: `${onCount} of ${plural(models.length, "model")} on · ${plural(columns.length, "account")}`}),
+        common && onCount ? h("span", {class: "mx-common"}, h("span", {class: "muted", text: "On models: "}), h("b", {text: common}), h("span", {class: "muted", text: tally.get(common) < onCount ? " unless noted" : ""})) : null),
       h("div", {class: "mx-wrap"}, h("table", {class: "mx"}, head, h("tbody", {}, rows))),
       speedLegend(provider, models)));
   }
@@ -1791,7 +1829,10 @@ function renderSignins() {
   element("signins-subtitle").textContent = `Sign-ins and token renewals for every account${started ? `, tracked since ${dayLabel(started)}` : ""}.`;
   const attempt = (timelineEvents ?? []).find((event) => ATTEMPT_EVENTS.includes(event.event));
   const attemptWords = {started: "started", completed: attempt?.action === "add" ? "added" : "signed in", cancelled: "cancelled", expired: "window expired", failed: "failed", interrupted: "interrupted"};
-  const renewals = timelineEvents ? timelineEvents.filter(isTokenUpdate).length : null;
+  const renewedEvents = timelineEvents ? timelineEvents.filter((event) => event.event === "token_refreshed") : null;
+  const renewals = renewedEvents ? renewedEvents.length : null;
+  const renewedAccounts = renewedEvents ? new Set(renewedEvents.map((event) => event.account_id)).size : 0;
+  const lastRenewal = renewedEvents?.[0] ? toDate(renewedEvents[0].occurred_at) : null;
   const tilesKey = JSON.stringify([needing.map((account) => [account.id, account.label]), completed, attempt, renewals, Boolean(timelineEvents), new Date().toDateString()]);
   if (tilesKey !== historyView.tilesKey) {
     historyView.tilesKey = tilesKey;
@@ -1802,10 +1843,10 @@ function renderSignins() {
         h("div", {class: "d", text: needing.length ? needing.map((account) => account.label).join(", ") : "Every account is signed in"})),
       h("div", {class: "kpi"}, h("div", {class: "k", text: "Token renewals\u00a0·\u00a07\u00a0days"}),
         h("div", {class: "v num", text: renewals === null ? "—" : formatCount(renewals)}),
-        h("div", {class: "d", text: attempt ? `Last sign-in attempt: ${attempt.label}, ${attemptWords[attempt.event]} ${when(toDate(attempt.occurred_at))}`
-          : timelineEvents ? "No sign-in attempts this week" : "Loading…"})),
+        h("div", {class: "d", text: !timelineEvents ? "Loading…" : renewals ? `${plural(renewedAccounts, "account")} renewed on their own · last ${when(lastRenewal)}` : "None this week"})),
       h("div", {class: "kpi"}, h("div", {class: "k", text: "Signed in again\u00a0·\u00a030\u00a0days"}),
-        h("div", {class: "v num", text: String(completed)}), h("div", {class: "d", text: completed ? "Across every account" : "None so far"})));
+        h("div", {class: "v num", text: String(completed)}),
+        h("div", {class: "d", text: attempt ? `Last attempt: ${attempt.label}, ${attemptWords[attempt.event]} ${when(toDate(attempt.occurred_at))}` : timelineEvents ? "No sign-in attempts this week" : "Loading…"})));
   }
   // With no sign-ins or sign-outs to list, the log would open empty: show the token renewals instead, until the owner
   // chooses for themselves.
@@ -1946,8 +1987,22 @@ function renderTimeline() {
       marks.push(h("span", {class: `need${since <= start + 60 ? " open" : ""}`, vars: {"--x": position(since)}}));
       marks.push(h("span", {class: "flag", text: `Needs sign-in · ${span(end - (signInSince(account)?.getTime() ?? since * 1000) / 1000)}`}));
     }
+    // Routine token updates closer than a few pixels merge into one dot (the tooltip counts them), so a busy day never
+    // smears into "••••" on a narrow screen.
+    const trackWidth = Math.max(120, (box.clientWidth || 900) - (box.clientWidth < 600 ? 160 : 196));
+    const near = (8 / trackWidth) * (end - start);
+    let cluster = null;
     for (const event of own) {
-      marks.push(h("span", {class: `ev ${eventTone(event)}`, vars: {"--x": position(event.occurred_at)}, title: [`${historyEvent(event)} · ${when(toDate(event.occurred_at))}`, ...signOutLines(event)].join("\n")}));
+      const tone = eventTone(event);
+      if (tone === "hollow" && cluster && event.occurred_at - cluster.last <= near) {
+        cluster.last = event.occurred_at;
+        cluster.count += 1;
+        cluster.node.title = `${cluster.count} token updates · ${when(toDate(cluster.first))} – ${clockTime(toDate(cluster.last))}`;
+        continue;
+      }
+      const node = h("span", {class: `ev ${tone}`, vars: {"--x": position(event.occurred_at)}, title: [`${historyEvent(event)} · ${when(toDate(event.occurred_at))}`, ...signOutLines(event)].join("\n")});
+      cluster = tone === "hollow" ? {first: event.occurred_at, last: event.occurred_at, count: 1, node} : null;
+      marks.push(node);
     }
     if (!own.length && !account.requires_sign_in) marks.push(h("span", {class: "empty-lane", text: timelineEvents ? "No events" : ""}));
     return h("div", {class: "lane"},
@@ -1967,7 +2022,8 @@ function renderHistoryChips() {
   const box = element("history-chips");
   // The menu's button names the current filter, so the open menu is the only place the full account list appears.
   const chosen = list.find((account) => account.id === historyQuery);
-  element("history-filter-label").textContent = `${chosen ? chosen.label : "All accounts"}${historyTokens ? " · with token updates" : ""}`;
+  element("history-filter-label").textContent = chosen ? chosen.label : "All accounts";
+  element("history-filter-extra").hidden = !historyTokens;
   if (key === historyView.chipsKey) {
     for (const button of box.querySelectorAll("button[data-account]")) button.setAttribute("aria-pressed", String(historyQuery === button.dataset.account));
     const toggle = box.querySelector(".toggle");
@@ -2013,10 +2069,14 @@ function loadHistory(append) {
       const settled = new Set();
       // Token updates shown on the owner's behalf stay a short list; "Load earlier activity" continues after them.
       const cap = historyView.tokensAuto && !append ? 8 : Infinity;
+      // A renewal arrives as two events, "Token renewed" and "Token expiry reported", with the same new expiry; one row says it.
+      const absorbed = new Set(shown.filter((event) => event.event === "token_expiry_updated" && shown.some((other) => other.event === "token_refreshed"
+        && other.account_id === event.account_id && Math.abs(other.occurred_at - event.occurred_at) < 120 && other.expires_at === event.expires_at)).map((event) => event.id));
       let lastShown = null;
       for (const event of shown) {
         if (rows.length >= cap) break;
         if (ids.has(event.id)) continue;
+        if (absorbed.has(event.id)) { ids.add(event.id); lastShown = event.id; continue; }
         lastShown = event.id;
         ids.add(event.id);
         const finished = settled.has(event.account_id);
@@ -2036,7 +2096,8 @@ function loadHistory(append) {
           h("td", {}, h("span", {class: "acc-cell"}, glyph(event.provider || account?.provider, "tiny"), h("span", {text: event.label || account?.label || "Account"}))),
           h("td", {class: "ev-cell"}, h("span", {class: `evtag ${tone}`}, h("i", {class: `evd ${tone}`}), h("b", {text: historyEvent(event)})),
             subs.map((text) => h("span", {class: "ev-sub", text}))),
-          h("td", {}, h("span", {class: "src"}, icon(sourceIcon, "i sm"), source)),
+          // The proxy is the usual source, so only the others are named.
+          h("td", {}, event.source && event.source !== "proxy" ? h("span", {class: "src"}, icon(sourceIcon, "i sm"), source) : null),
           h("td", {class: "act"}, actionable ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(account)}, "Sign in again") : null)));
       }
       const capped = rows.length >= cap && lastShown !== null;
@@ -2046,7 +2107,7 @@ function loadHistory(append) {
       historyView.loadedQuery = query;
       if (!append && !shown.length) {
         rows.push(h("tr", {dataset: {empty: "true"}}, h("td", {class: "empty", colspan: 5, text: events.length
-          ? "Only token updates on this page. Turn on Token updates to see them." : "No sign-in events recorded yet."})));
+          ? "Only token updates on this page. Choose Include token updates under Show to see them." : "No sign-in events recorded yet."})));
       }
       if (append) {
         if (rows.length) target.querySelector("[data-empty]")?.remove();
@@ -2261,14 +2322,22 @@ function traceRow(row) {
     h("td", {}, h("span", {class: "mp"}, row.model ? h("span", {class: "mono", text: row.model}) : null, h("span", {class: "mono path", text: row.path || "—"}))),
     h("td", {}, row.account ? h("span", {class: "acc-cell"}, h("span", {class: `sdot flat ${account ? accountState(account) : "off"}`}), h("span", {text: row.account_label || "Account"})) : h("span", {class: "muted", text: "n/a"})),
     h("td", {}, h("span", {class: `code ${statusClass(row.status)}`.trim()}, h("i", {}), String(row.status || "—"))),
-    h("td", {}, row.fallback
-      ? h("span", {class: "tier fell", title: `Requested Ultrafast; ran as ${row.fallback} on ${row.account_label || "another account"}`}, icon("bolt", "i xs"), "ultrafast", icon("arrow", "i xs"), h("b", {text: row.fallback.toLowerCase()}))
-      : requested || upstream ? h("span", {class: "tier"}, requested || "—", icon("arrow", "i xs"), h("span", {class: downgraded ? "down" : "", text: upstream || "—"})) : h("span", {class: "muted", text: "—"})),
-    h("td", {}, h("span", {class: "tport"}, icon(websocket ? "ws" : "http", "i sm"), websocket ? "WebSocket" : "HTTP")),
-    h("td", {class: "client-cell hide-md"}, row.client?.app ? [row.client.app, h("span", {class: "muted", text: `· ${row.client.self ? "this hub" : row.client.device}`})] : h("span", {class: "muted", text: "—"})));
+    // Defaults stay blank: a tier shows only when one was asked for, and transport only when it isn't plain HTTP.
+    h("td", {class: "tier-cell"}, row.fallback
+      ? h("span", {class: "tier fell", title: `Requested Ultrafast; ran as ${tierName(row.fallback)} on ${row.account_label || "another account"}`}, icon("bolt", "i xs"), h("span", {class: "nw", text: `Ultrafast → ${tierName(row.fallback)}`}))
+      : requested ? h("span", {class: `tier nw ${downgraded ? "down" : ""}`.trim(), title: `Requested ${tierName(requested)}${upstream ? `, upstream reported ${tierName(upstream)}` : ""}`},
+        upstream && upstream !== requested ? `${tierName(requested)} → ${tierName(upstream)}` : tierName(requested)) : null),
+    h("td", {}, websocket ? h("span", {class: "tport", title: `${websocket ? "WebSocket" : "HTTP"} → ${row.upstream_transport === "websocket" ? "WebSocket" : "HTTP"}`}, icon("ws", "i sm"), "WebSocket") : null),
+    h("td", {class: "client-cell"}, row.client?.app ? [row.client.app, h("span", {class: "muted", text: ` · ${row.client.self ? "this hub" : row.client.device}`})] : null));
   item.addEventListener("click", () => { item.focus({preventScroll: true}); showDetail(row, item); });
   item.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); showDetail(row); } });
   return item;
+}
+
+// Tier names as the Tier filter spells them.
+function tierName(tier) {
+  return {auto: "Auto", default: "Default", priority: "Fast", fast: "Fast", ultrafast: "Ultrafast", standard: "Standard", flex: "Flex", scale: "Scale"}[String(tier).toLowerCase()]
+    || String(tier).replace(/^\w/, (letter) => letter.toUpperCase());
 }
 
 function setTraceLoading(loading, quiet = false) {
@@ -2366,18 +2435,20 @@ const SECTION_LIMIT = 200000;
 
 function sectionBlock(title, content, folded) {
   const pre = h("pre", {tabindex: "0", text: content.length > SECTION_LIMIT ? `${content.slice(0, SECTION_LIMIT)}\n…` : content});
-  const copy = h("button", {class: "btn sm", type: "button"}, icon("copy", "i xs"), "Copy");
+  const copy = h("button", {class: "btn ghost icon sm copy-sec", type: "button", "aria-label": `Copy ${title.toLowerCase()}`, title: "Copy"}, icon("copy", "i xs"));
   let copyTimer;
   copy.addEventListener("click", async (event) => {
     event.preventDefault();
     try {
       await navigator.clipboard.writeText(content);
       clearTimeout(copyTimer);
-      copy.replaceChildren(icon("check", "i xs"), "Copied");
+      copy.replaceChildren(icon("check", "i xs"));
       copy.setAttribute("aria-label", "Copied");
+      copy.title = "Copied";
       copyTimer = setTimeout(() => {
-        copy.replaceChildren(icon("copy", "i xs"), "Copy");
-        copy.removeAttribute("aria-label");
+        copy.replaceChildren(icon("copy", "i xs"));
+        copy.setAttribute("aria-label", `Copy ${title.toLowerCase()}`);
+        copy.title = "Copy";
       }, 1600);
     } catch { notice("Copying isn't available in this browser."); }
   });
@@ -2402,18 +2473,19 @@ async function showDetail(row, trigger = document.activeElement) {
   code.lastElementChild.textContent = String(row.status || "—");
   element("detail-title").textContent = row.model || row.path || "Trace";
   element("detail-meta").textContent = [when(toDate(row.started_at)), `${row.method || ""} ${row.path || ""}`.trim(), row.trace_id.slice(0, 12)].filter(Boolean).join(" · ");
-  const fact = (key, value) => h("div", {}, h("div", {class: "k", text: key}), h("div", {class: "v", text: value}));
+  const fact = (key, value) => h("div", {}, h("div", {class: "k", text: key}), h("div", {class: "v"}, value));
   element("detail-facts").replaceChildren(
     fact("Account", row.account_label || "n/a"),
-    fact("Tier", row.fallback ? `ultrafast → ${row.fallback.toLowerCase()} (fallback)` : requested === "—" && upstream === "—" ? "—" : `${requested} → ${upstream}`),
+    fact("Tier", row.fallback ? `Ultrafast → ${tierName(row.fallback)} (fallback)` : requested === "—" && upstream === "—" ? "—"
+      : `${requested === "—" ? "None asked" : tierName(requested)} → ${upstream === "—" ? "not reported" : tierName(upstream)}`),
     fact("Transport", `${row.downstream_transport === "websocket" ? "WebSocket" : "HTTP"} → ${row.upstream_transport === "websocket" ? "WebSocket" : "HTTP"}`),
-    fact("Client", row.client?.app ? `${row.client.app} · ${row.client.self ? "this hub" : row.client.device}` : "Unknown"));
+    fact("Client", row.client?.app ? [h("span", {class: "nw", text: row.client.app}), " · ", h("span", {class: "nw", text: row.client.self ? "this hub" : row.client.device})] : "Unknown"));
   const body = element("trace-body");
   const seatNames = accounts("codex").filter((account) => account.ultrafast).map((account) => account.label).join(" and ") || "The Ultrafast account";
   const note = row.fallback
-    ? callout("warn flush", "bolt", `Fell back from Ultrafast to ${row.fallback}.`, `${seatNames} couldn't take it, so ${row.account_label || "another account"} served it at ${row.fallback} speed${row.status >= 400 ? " and it still failed" : ". The request succeeded"}.`)
+    ? callout("warn flush", "bolt", `Fell back from Ultrafast to ${tierName(row.fallback)}.`, `${seatNames} couldn't take it, so ${row.account_label || "another account"} served it at ${tierName(row.fallback)} speed${row.status >= 400 ? " and it still failed" : ". The request succeeded"}.`)
     : row.requested_tier === "ultrafast" && upstream !== "ultrafast" && upstream !== "—"
-      ? callout("warn flush", "info", `Requested Ultrafast, upstream reported ${upstream}.`, "The scheduler still routed it to the Ultrafast account.") : null;
+      ? callout("warn flush", "info", `Requested Ultrafast, upstream reported ${tierName(upstream)}.`, "The scheduler still routed it to the Ultrafast account.") : null;
   body.replaceChildren(...[note, h("p", {class: "loading", text: "Loading trace…"})].filter(Boolean));
   element("detail").classList.add("open");
   element("scrim").classList.add("on");
@@ -2807,6 +2879,14 @@ window.addEventListener("offline", () => {
 new ResizeObserver(scheduleWires).observe(element("canvas"));
 // The hub and devices stay beside the accounts as the page scrolls, so their wires follow.
 window.addEventListener("scroll", () => { if (page === "pool") scheduleWires(); }, {passive: true});
+document.addEventListener("pointerdown", (event) => {
+  if (inspectorMoreOpen && !event.target.closest?.("#inspector .more")) {
+    inspectorMoreOpen = false;
+    const menu = document.querySelector("#inspector .more-menu");
+    if (menu) menu.hidden = true;
+    element("inspector-more")?.setAttribute("aria-expanded", "false");
+  }
+});
 // Sign-ins account filter: a menu holding the account options and the token-updates switch.
 function setHistoryMenu(open) {
   element("history-chips").hidden = !open;
@@ -3001,6 +3081,8 @@ async function pollSignIn() {
         signInStage("verifying", "Sign-in received. Verifying the saved account on the proxy host…");
       } else if (state.native_attached && !session.browserStarted) {
         session.nativeOpenedAt = null;
+        // PoolPilot already has this sign-in, so its button would only repeat what the message says.
+        element("signin-native").hidden = true;
         signInStage("waiting", "PoolPilot is open. Finish sign-in in your browser. This window will update automatically.");
       } else if (state.native_error && session.nativeOpenedAt) {
         startBrowserSignIn(nativeFailures[state.native_error] || "PoolPilot could not take this sign-in.");

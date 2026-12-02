@@ -112,7 +112,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   const retry = element('inspector-retry-activity').handlers.click();
   assert.match(element('inspector-activity').textContent, /Loading/);
   requests.shift().resolve([]); await retry;
-  assert.match(element('inspector-activity').textContent, /No sign-in activity/);
+  assert.match(element('inspector-activity').textContent, /None in the recent log/);
 
   context.settle = async () => {};
   context.refresh = async () => {};
@@ -184,14 +184,16 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(run('accountState(findAccount("cl"))'), 'ready', 'A spent Fable limit does not put the account at its limit');
   assert.deepEqual([...run('quotaWindows(findAccount("cl")).map(window => window.name)')], ['Session', 'Weekly', 'Fable']);
   run('renderPage = () => {}');
-  assert.match(run('accountNode(findAccount("cl")).textContent'), /Fable/, 'The account card shows the Fable meter');
+  assert.match(run('accountNode(findAccount("cl")).getAttribute("aria-label")'), /Fable 0% left/, 'The account node shows the Fable meter');
+  assert.equal(run('accountNode(findAccount("cl")).querySelector(".mms").children.length'), 3, 'Three quota columns with Fable shown');
   const foot = () => run('fableControl()');
   assert.equal(foot().querySelector('.switch').getAttribute('aria-checked'), 'true', 'Fable shows by default');
   const hiding = foot().querySelector('.switch').handlers.click();
   assert.equal(requests.length, 1);
   assert.equal(requests[0].route, '/api/display');
   assert.equal(run('fableShown()'), false, 'The switch flips before the hub answers');
-  assert.doesNotMatch(run('accountNode(findAccount("cl")).textContent'), /Fable/, 'Hidden from the account card');
+  assert.doesNotMatch(run('accountNode(findAccount("cl")).getAttribute("aria-label")'), /Fable/, 'Hidden from the account node');
+  assert.equal(run('accountNode(findAccount("cl")).querySelector(".mms").children.length'), 2, 'The Fable column leaves the diagram');
   assert.equal(run('pool("claude").windows.some(window => window.name === "Fable")'), false, 'Hidden from the pool summary');
   await run('setFable(true)'); assert.equal(requests.length, 1, 'A pending switch cannot submit twice');
   requests.shift().resolve({show_fable:false}); await hiding;
@@ -213,8 +215,9 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   drawWires();
   const weekday = weeklyReset.toLocaleDateString([], {weekday:'short'});
   const time = weeklyReset.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
-  assert.equal(element('wire-labels').querySelector('.limit').textContent, `back ${weekday} ${time}`,
-    'The graph names the day a weekly-limited account returns');
+  const spaced = text => text.replace(/\s/g, ' ');
+  assert.ok(spaced(run('accountNode(findAccount("cl")).textContent')).includes(`At limitback ${spaced(`${weekday} ${time}`)}`),
+    'The account node names the day a weekly-limited account returns');
 
   run(`snapshot.accounts.push({id:'ai',provider:'claude',label:'ai',available:true,enabled:true,models:[],
     quota:{Session:{used:0},Weekly:{used:100},Fable:{used:96}},resets:{available:0},
@@ -229,7 +232,8 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(element('inspector-ai-reset'), null, 'A Fable reset is not offered as a regular reset');
   assert.match(element('inspector-ai-fable-reset').textContent, /Use Fable reset \(2\)/);
   assert.match(element('inspector').textContent, /refills Fable \(96% used\) and returns what Fable used to the week/);
-  assert.match(run('accountNode(findAccount("ai")).textContent'), /F2/, 'The account card shows the Fable reset count');
+  assert.match(run('accountNode(findAccount("ai")).textContent'), /Reset available/, 'An account at its limit says a reset would bring it back');
+  assert.match(run('accountNode(findAccount("ai")).getAttribute("aria-label")'), /2 Fable resets available/, 'Screen readers hear how many');
   await run('useReset(findAccount("ai"), "fable")');
   assert.equal(requests.length, 0, 'The first click only arms the Fable reset');
   assert.match(element('inspector-ai-fable-reset').textContent, /Confirm: use 1 of 2 Fable resets/);
