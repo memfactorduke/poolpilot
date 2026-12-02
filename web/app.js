@@ -914,8 +914,14 @@ function renderDevices() {
   const column = element("devices");
   const data = currentTraffic();
   const score = clientOrder();
+  // A device sits where its traffic comes from on average, weighted by requests, so a Codex-only device goes above
+  // one that is mostly Claude and its wires don't cut across.
+  const deviceScore = (group) => {
+    const weight = group.clients.reduce((sum, client) => sum + client.requests, 0) || 1;
+    return group.clients.reduce((sum, client) => sum + score(client) * client.requests, 0) / weight;
+  };
   const groups = devices().map((group) => ({...group, clients: [...group.clients].sort((a, b) => score(a) - score(b) || b.requests - a.requests)}))
-    .sort((a, b) => Number(a.device.key === "untracked") - Number(b.device.key === "untracked") || score(a.clients[0]) - score(b.clients[0]) || b.requests - a.requests);
+    .sort((a, b) => Number(a.device.key === "untracked") - Number(b.device.key === "untracked") || deviceScore(a) - deviceScore(b) || b.requests - a.requests);
   const total = data?.total || 0;
   const clientCount = groups.reduce((sum, group) => sum + group.clients.length, 0);
   const caption = h("div", {class: "colcap"}, h("span", {class: "cn", text: "Devices"}), h("span", {class: "n", text: clientCount ? plural(clientCount, "app") : ""}));
