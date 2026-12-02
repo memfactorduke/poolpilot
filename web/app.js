@@ -479,7 +479,7 @@ function issues() {
       action: inspectAction(unavailable[0])});
   }
   const seats = accounts("codex").filter((account) => account.ultrafast && account.enabled !== false);
-  const seatNames = seats.map((account) => account.label).join(", ");
+  const seatNames = seats.map((account) => account.label).join(" and ");
   const slow = seats.filter((account) => !ultrafastDelivered(account));
   if (slow.length) {
     const others = seats.filter(canServeUltrafast).map((account) => account.label).join(" and ");
@@ -531,9 +531,8 @@ function renderHeader() {
   const label = list.length ? plural(list.length, "issue") : checking ? "Checking" : "All good";
   const name = snapshot ? hubName() : "";
   const needsOwner = list.some((item) => item.tone === "bad");
-  health.replaceChildren(h("span", {class: `sdot ${list.length ? (needsOwner ? "bad" : "limit") : checking ? "" : "ok"}`}),
-    name ? h("span", {class: "health-hub", text: name}) : null,
-    h("span", {class: "health-label", text: label}),
+  health.replaceChildren(name ? h("span", {class: "health-hub", text: name}) : null,
+    h("span", {class: "health-label"}, h("span", {class: `sdot ${list.length ? (needsOwner ? "bad" : "limit") : checking ? "" : "ok"}`}), label),
     icon("chev", "i xs health-chev"));
   health.setAttribute("aria-label", `${name ? `${name}: ` : ""}${label}. Show hub health`);
   renderIssuesPop(list);
@@ -1254,7 +1253,7 @@ function renderInspector() {
           ["codex", "claude"].includes(account.provider) ? [h("dt", {text: "Banked resets"}), h("dd", {}, resetLine(account))] : null,
           account.provider === "claude" ? [h("dt", {text: "Fable resets"}), h("dd", {}, fableLine(account))] : null,
           account.ultrafast_check?.checked_at ? [h("dt", {text: "Ultrafast check"}), h("dd", {},
-            h("span", {class: ultrafastDelivered(account) ? "" : "bad-text", text: `${ultrafastDelivered(account) ? "Delivered" : "Not delivered"}: ${Math.round(account.ultrafast_check.tok_s ?? 0)} tokens a second`}),
+            h("span", {class: ultrafastDelivered(account) ? "" : "warn-text", text: `${ultrafastDelivered(account) ? "Delivered" : "Not delivered"}: ${Math.round(account.ultrafast_check.tok_s ?? 0)} tokens a second`}),
             ` · ${when(new Date(account.ultrafast_check.checked_at * 1000))}`)] : null,
           h("dt", {text: "Models"}), h("dd", {}, offered.length ? h("details", {class: "models-fold", open: inspectorModelsOpen, ontoggle: (event) => { inspectorModelsOpen = event.currentTarget.open; }},
             h("summary", {}, `${offered.length} offered`, catalog.length ? h("span", {class: "muted", text: ` · ${onCount} on in the catalog`}) : null, icon("chev", "i xs chev")),
@@ -1812,6 +1811,7 @@ function renderSignins() {
   // chooses for themselves.
   if (!historyView.tokensChosen && !historyTokens && timelineEvents?.length && !timelineEvents.some((event) => !isTokenUpdate(event))) {
     historyTokens = true;
+    historyView.tokensAuto = true;
     loadHistory(false);
   }
   renderHistoryChips();
@@ -1979,7 +1979,7 @@ function renderHistoryChips() {
   element("history-chips").replaceChildren(
     ...[["", "All accounts"], ...list.map((account) => [account.id, account.label])].map(([id, label]) =>
       h("button", {class: "fchip", type: "button", dataset: {account: id}, "aria-pressed": String(historyQuery === id), onclick: () => { if (historyQuery === id) return; historyQuery = id; renderHistoryChips(); loadHistory(false); }}, label)),
-    h("button", {class: "fchip toggle", type: "button", "aria-pressed": String(historyTokens), onclick: () => { historyView.tokensChosen = true; historyTokens = !historyTokens; renderHistoryChips(); loadHistory(false); }},
+    h("button", {class: "fchip toggle", type: "button", "aria-pressed": String(historyTokens), onclick: () => { historyView.tokensChosen = true; historyView.tokensAuto = false; historyTokens = !historyTokens; renderHistoryChips(); loadHistory(false); }},
       icon(historyTokens ? "check" : "plus", "i xs"), "Include token updates"));
 }
 
@@ -2011,8 +2011,13 @@ function loadHistory(append) {
         authAccounts().map((account) => [account.id, account.label, account.requires_sign_in])]);
       // Events arrive newest first: once an attempt has ended, its "window closes" note is noise.
       const settled = new Set();
+      // Token updates shown on the owner's behalf stay a short list; "Load earlier activity" continues after them.
+      const cap = historyView.tokensAuto && !append ? 8 : Infinity;
+      let lastShown = null;
       for (const event of shown) {
+        if (rows.length >= cap) break;
         if (ids.has(event.id)) continue;
+        lastShown = event.id;
         ids.add(event.id);
         const finished = settled.has(event.account_id);
         if (["completed", "cancelled", "expired", "failed", "interrupted"].includes(event.event)) settled.add(event.account_id);
@@ -2034,7 +2039,8 @@ function loadHistory(append) {
           h("td", {}, h("span", {class: "src"}, icon(sourceIcon, "i sm"), source)),
           h("td", {class: "act"}, actionable ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(account)}, "Sign in again") : null)));
       }
-      historyCursor = events.length ? events.at(-1).id : before;
+      const capped = rows.length >= cap && lastShown !== null;
+      historyCursor = capped ? lastShown : events.length ? events.at(-1).id : before;
       historyPaged = Boolean(append);
       historyView.ids = ids;
       historyView.loadedQuery = query;
@@ -2047,7 +2053,7 @@ function loadHistory(append) {
         target.append(...rows);
       } else if (key !== historyView.rowsKey) target.replaceChildren(...rows);
       historyView.rowsKey = append ? "" : key;
-      button.hidden = events.length < 50;
+      button.hidden = !capped && events.length < 50;
       element("history-status").textContent = `${plural(target.querySelectorAll("tr[data-event]").length, "event")} shown${button.hidden ? "." : ". Earlier activity is available."}`;
     } catch (error) {
       if (generation !== historyGeneration) return;
@@ -2256,7 +2262,7 @@ function traceRow(row) {
     h("td", {}, row.account ? h("span", {class: "acc-cell"}, h("span", {class: `sdot flat ${account ? accountState(account) : "off"}`}), h("span", {text: row.account_label || "Account"})) : h("span", {class: "muted", text: "n/a"})),
     h("td", {}, h("span", {class: `code ${statusClass(row.status)}`.trim()}, h("i", {}), String(row.status || "—"))),
     h("td", {}, row.fallback
-      ? h("span", {class: "tier fell", title: `Requested Ultrafast; ran as ${row.fallback} on ${row.account_label || "another account"}`}, icon("bolt", "i xs"), "ultrafast", icon("arrow", "i xs"), h("b", {text: row.fallback.toLowerCase()}), h("span", {class: "fell-tag", text: "fallback"}))
+      ? h("span", {class: "tier fell", title: `Requested Ultrafast; ran as ${row.fallback} on ${row.account_label || "another account"}`}, icon("bolt", "i xs"), "ultrafast", icon("arrow", "i xs"), h("b", {text: row.fallback.toLowerCase()}))
       : requested || upstream ? h("span", {class: "tier"}, requested || "—", icon("arrow", "i xs"), h("span", {class: downgraded ? "down" : "", text: upstream || "—"})) : h("span", {class: "muted", text: "—"})),
     h("td", {}, h("span", {class: "tport"}, icon(websocket ? "ws" : "http", "i sm"), websocket ? "WebSocket" : "HTTP")),
     h("td", {class: "client-cell hide-md"}, row.client?.app ? [row.client.app, h("span", {class: "muted", text: `· ${row.client.self ? "this hub" : row.client.device}`})] : h("span", {class: "muted", text: "—"})));
@@ -2403,7 +2409,7 @@ async function showDetail(row, trigger = document.activeElement) {
     fact("Transport", `${row.downstream_transport === "websocket" ? "WebSocket" : "HTTP"} → ${row.upstream_transport === "websocket" ? "WebSocket" : "HTTP"}`),
     fact("Client", row.client?.app ? `${row.client.app} · ${row.client.self ? "this hub" : row.client.device}` : "Unknown"));
   const body = element("trace-body");
-  const seatNames = accounts("codex").filter((account) => account.ultrafast).map((account) => account.label).join(", ") || "The Ultrafast account";
+  const seatNames = accounts("codex").filter((account) => account.ultrafast).map((account) => account.label).join(" and ") || "The Ultrafast account";
   const note = row.fallback
     ? callout("warn flush", "bolt", `Fell back from Ultrafast to ${row.fallback}.`, `${seatNames} couldn't take it, so ${row.account_label || "another account"} served it at ${row.fallback} speed${row.status >= 400 ? " and it still failed" : ". The request succeeded"}.`)
     : row.requested_tier === "ultrafast" && upstream !== "ultrafast" && upstream !== "—"

@@ -9,7 +9,7 @@
   --green:#2b9a5a; --green-text:#1f7a46; --green-soft:rgba(43,154,90,.10);
   --amber:#d88a0e; --amber-text:#9a5b00; --amber-soft:rgba(216,138,14,.10); --amber-line:rgba(216,138,14,.32);
   --red:#dc3b43; --red-text:#c02c35; --red-soft:rgba(220,59,67,.07); --red-line:rgba(220,59,67,.26);
-  --wire:#cfcfd6; --wire-strong:#9e9ea8; --flow:rgba(255,255,255,.9); --bar:#a9a9b2; --bar-fill:#2a2a2f;
+  --wire:#cfcfd6; --wire-strong:#8e8e97; --flow:rgba(255,255,255,.9); --bar:#a9a9b2; --bar-fill:#2a2a2f;
   --btn:#141416; --btn-text:#fff; --btn-hover:#2c2c31;
   --shadow-1:0 1px 2px rgba(17,17,22,.04);
   --shadow-2:0 1px 2px rgba(17,17,22,.04),0 4px 14px rgba(17,17,22,.05);
@@ -36,7 +36,7 @@
     --green:#3ccf7e; --green-text:#56d98f; --green-soft:rgba(60,207,126,.12);
     --amber:#f0aa3c; --amber-text:#f7bf62; --amber-soft:rgba(240,170,60,.12); --amber-line:rgba(240,170,60,.34);
     --red:#f2555c; --red-text:#ff7f84; --red-soft:rgba(242,85,92,.10); --red-line:rgba(242,85,92,.32);
-    --wire:#34343b; --wire-strong:#5a5a64; --flow:rgba(255,255,255,.7); --bar:#5c5c66; --bar-fill:#c9c9d0;
+    --wire:#34343b; --wire-strong:#666670; --flow:rgba(255,255,255,.7); --bar:#5c5c66; --bar-fill:#c9c9d0;
     --btn:#ececef; --btn-text:#0b0b0d; --btn-hover:#fff;
     --shadow-1:none;
     --shadow-2:0 1px 0 rgba(255,255,255,.03) inset,0 8px 24px rgba(0,0,0,.35);
@@ -182,7 +182,8 @@ button.pill:hover{background:var(--hover);border-color:var(--line-3)}
 .fresh.bad{color:var(--red-text)}
 .health{padding:0 10px 0 11px}
 .health-hub{color:var(--text);font-weight:500}
-.health-hub + .health-label{position:relative;padding-left:9px;color:var(--text-2)}
+.health-label{display:inline-flex;align-items:center;gap:7px}
+.health-hub + .health-label{position:relative;padding-left:10px;color:var(--text-2)}
 .health-hub + .health-label::before{content:"";position:absolute;left:0;top:50%;width:1px;height:12px;margin-top:-6px;background:var(--line-2)}
 .health-chev{color:var(--text-3);margin-left:-2px;transition:transform .2s var(--ease)}
 .health[aria-expanded=true] .health-chev{transform:rotate(180deg)}
@@ -808,7 +809,7 @@ dialog.modal::backdrop{background:var(--scrim);backdrop-filter:blur(3px);-webkit
 
 /* ---------- responsive ---------- */
 @container (max-width:1060px){
-  .canvas{grid-template-columns:minmax(220px,256px) minmax(40px,1fr) minmax(244px,272px) minmax(36px,1fr) minmax(176px,208px);padding-left:18px;padding-right:18px}
+  .canvas{grid-template-columns:minmax(248px,300px) minmax(32px,1fr) minmax(236px,264px) minmax(28px,1fr) minmax(172px,200px);padding-left:18px;padding-right:18px}
   .cfoot-hint{display:none}
 }
 @container (max-width:900px){
