@@ -1044,9 +1044,10 @@ function drawWires() {
   };
   const SLOT = 5;
 
-  // Left side: each traffic wire runs all the way into its provider's row on the hub. Idle, reserve and at-limit wires
-  // merge into one trunk per provider just before the hub. Wires arrive in the same top-to-bottom order as their
-  // accounts, the trunk taking the place of its first account, so no wire crosses another on the way in.
+  // Left side: every wire runs from the account column to its provider's row on the hub with the same control points,
+  // so wires are offset copies of one another and, arriving in the same top-to-bottom order as their accounts, never
+  // cross. A traffic wire has its own slot; each run of neighbouring idle, reserve or at-limit accounts shares one slot,
+  // where its wires converge into a single bundle.
   for (const provider of providers()) {
     const row = element(`route-${provider}`);
     if (!row) continue;
@@ -1078,16 +1079,16 @@ function drawWires() {
     wired.sort((x, y) => x.n.cy - y.n.cy);
     const slots = [];
     for (const item of wired) {
-      if (item.active) slots.push([item]);
-      else if (slots.trunk) slots.trunk.push(item);
-      else { slots.trunk = [item]; slots.push(slots.trunk); }
+      const run = slots.at(-1);
+      if (!item.active && run && !run.active) run.push(item);
+      else slots.push(Object.assign([item], {active: item.active}));
     }
     const slotY = (index) => rowY + (index - (slots.length - 1) / 2) * SLOT;
     const ys = [];
     slots.forEach((group, index) => {
       const y2 = slotY(index);
       ys.push(y2);
-      if (group !== slots.trunk) {
+      if (group.active) {
         const {account, state, n, lit, share, usage} = group[0];
         const points = bezier(n.r, n.cy, hub.l, y2);
         const width = strokeFor(share);
@@ -1096,13 +1097,11 @@ function drawWires() {
         if (state === "ready") flow(points, width, true, lit);
         return;
       }
-      const jx = hub.l - Math.min(44, Math.min(...group.map((item) => item.gutter)) * 0.3);
       for (const {account, state, n, lit} of group) {
-        wire(!known ? "unknown" : state === "limit" ? "limit" : state === "reserve" ? "reserve" : "base", bezier(n.r, n.cy, jx, y2), 1, lit);
+        wire(!known ? "unknown" : state === "limit" ? "limit" : state === "reserve" ? "reserve" : "base", bezier(n.r, n.cy, hub.l, y2), 1, lit);
         tip(paths.at(-1), state === "limit" ? `${account.label} is at its limit${exhaustedWindow(account)?.reset ? `, back ${returnPhrase(exhaustedWindow(account).reset)}` : ""}`
           : known ? `${account.label}: no ${name} requests in the ${windowWords()}` : "Traffic unknown");
       }
-      paths.push(svg("path", {class: "w base trunk", d: `M${jx.toFixed(1)},${y2.toFixed(1)} H${hub.l.toFixed(1)}`, "stroke-width": "1.25"}));
     });
     port(hub.l, ys, wired.some((item) => item.active));
   }
