@@ -590,7 +590,7 @@ function renderStatusLine() {
     online ? "Hub online" : connectionLost ? `Can't reach ${hubName()}` : "The hub can't reach the proxy")];
   if (online && totals?.last) parts.push(h("span", {class: "st muted"}, "last request ", poolTime(toDate(totals.last), "", "just now")));
   else if (online && totals) parts.push(h("span", {class: "st muted", text: `no requests in the ${windowWords()}`}));
-  element("status-line").replaceChildren(...parts.flatMap((part, index) => (index ? [h("span", {class: "st-sep", "aria-hidden": "true", text: "·"}), part] : [part])));
+  element("status-line").replaceChildren(...parts);
 }
 
 // The issues list under the header pill. Re-rendered on every refresh while open; focus stays on the same action.
@@ -1029,16 +1029,24 @@ function drawWires() {
   const tag = (className, x, y, title, ...content) => place(h("span", {class: `wlabel ${className}`.trim(), title}, ...content), x, y);
   const tip = (item, title) => { const text = svg("title", {}); text.textContent = title; item.append(text); return item; };
 
+  // A row's port: a dot, or a short bar when several wires arrive at slightly different heights.
+  const port = (x, ys, active) => {
+    const top = Math.min(...ys);
+    const bottom = Math.max(...ys);
+    ports.push(bottom - top < 1 ? svg("circle", {class: `port ${active ? "active" : ""}`.trim(), cx: x, cy: top, r: 3})
+      : svg("rect", {class: `port ${active ? "active" : ""}`.trim(), x: x - 2.5, y: top - 2.5, width: 5, height: bottom - top + 5, rx: 2.5}));
+  };
+  const SLOT = 5;
+
   // Left side: each traffic wire runs all the way into its provider's row on the hub. Idle, reserve and at-limit wires
-  // merge into one trunk per provider just before the hub, so each row has a single port.
+  // merge into one trunk per provider just before the hub. Wires arrive in the same top-to-bottom order as their
+  // accounts, the trunk taking the place of its first account, so no wire crosses another on the way in.
   for (const provider of providers()) {
     const row = element(`route-${provider}`);
     if (!row) continue;
     const rowY = rel(row).cy;
     const name = providerInfo(provider).name;
-    let trunk = false;
-    let busy = false;
-    let trunkX = hub.l - 44;
+    const wired = [];
     for (const account of sortAccounts(accounts(provider))) {
       const nodeElement = element(`account-${account.id}`);
       if (!nodeElement) continue;
@@ -1046,64 +1054,81 @@ function drawWires() {
       if (state === "paused") continue;
       const n = rel(nodeElement);
       const lit = selectedAccount === account.id;
-      const x1 = n.r;
-      const y1 = n.cy;
-      const gutter = hub.l - x1;
-      const jx = hub.l - Math.min(44, gutter * 0.3);
-      trunkX = jx;
+      const gutter = hub.l - n.r;
       if (state === "signin" || state === "down") {
         // A broken route is a short faint stub that stops well short of the hub: it isn't connected. The node says why.
         const reach = Math.min(44, gutter * 0.22);
-        const head = bezier(x1, y1, x1 + reach, y1 + (rowY - y1) * 0.04);
+        const head = bezier(n.r, n.cy, n.r + reach, n.cy + (rowY - n.cy) * 0.04);
         wire("broken", head, 1.25, lit);
         if (gutter >= 96) place(h("span", {class: `breakmark${lit ? " hl" : ""}`, title: state === "signin" ? `${account.label} needs sign-in` : failureCause(account)}, icon("x", "i")), head[3][0], head[3][1]);
         continue;
       }
       const usage = accountTraffic(account.id);
       const share = poolShare(account);
-      // Shares and counts live in each wire's tooltip and the inspector, so the canvas carries no labels.
-      const title = usage ? `${account.label}: ${percent(share)} of ${name} requests · ${formatCount(usage.requests)} req` : known ? `${account.label}: no ${name} requests in the ${windowWords()}` : "Traffic unknown";
       const active = known && ["ready", "reserve"].includes(state) && share > 0;
-      if (active) {
-        const points = bezier(x1, y1, hub.l, rowY);
+      wired.push({account, state, n, lit, gutter, share, active, usage});
+    }
+    if (!wired.length) continue;
+    wired.sort((x, y) => x.n.cy - y.n.cy);
+    const slots = [];
+    for (const item of wired) {
+      if (item.active) slots.push([item]);
+      else if (slots.trunk) slots.trunk.push(item);
+      else { slots.trunk = [item]; slots.push(slots.trunk); }
+    }
+    const slotY = (index) => rowY + (index - (slots.length - 1) / 2) * SLOT;
+    const ys = [];
+    slots.forEach((group, index) => {
+      const y2 = slotY(index);
+      ys.push(y2);
+      if (group !== slots.trunk) {
+        const {account, state, n, lit, share, usage} = group[0];
+        const points = bezier(n.r, n.cy, hub.l, y2);
         const width = strokeFor(share);
         wire(state === "reserve" ? "reserve busy" : "active", points, width, lit);
-        tip(paths.at(-1), title);
+        tip(paths.at(-1), `${account.label}: ${percent(share)} of ${name} requests · ${formatCount(usage?.requests ?? 0)} req`);
         if (state === "ready") flow(points, width, true, lit);
-        busy = true;
-      } else {
-        wire(!known ? "unknown" : state === "limit" ? "limit" : state === "reserve" ? "reserve" : "base", bezier(x1, y1, jx, rowY), 1, lit);
-        tip(paths.at(-1), state === "limit" ? `${account.label} is at its limit${exhaustedWindow(account)?.reset ? `, back ${returnPhrase(exhaustedWindow(account).reset)}` : ""}` : title);
-        trunk = true;
+        return;
       }
-    }
-    if (trunk) paths.push(svg("path", {class: "w base trunk", d: `M${trunkX.toFixed(1)},${rowY.toFixed(1)} H${hub.l.toFixed(1)}`, "stroke-width": "1.25"}));
-    if (trunk || busy) ports.push(svg("circle", {class: `port ${busy ? "active" : ""}`.trim(), cx: hub.l, cy: rowY, r: 3}));
+      const jx = hub.l - Math.min(44, Math.min(...group.map((item) => item.gutter)) * 0.3);
+      for (const {account, state, n, lit} of group) {
+        wire(!known ? "unknown" : state === "limit" ? "limit" : state === "reserve" ? "reserve" : "base", bezier(n.r, n.cy, jx, y2), 1, lit);
+        tip(paths.at(-1), state === "limit" ? `${account.label} is at its limit${exhaustedWindow(account)?.reset ? `, back ${returnPhrase(exhaustedWindow(account).reset)}` : ""}`
+          : known ? `${account.label}: no ${name} requests in the ${windowWords()}` : "Traffic unknown");
+      }
+      paths.push(svg("path", {class: "w base trunk", d: `M${jx.toFixed(1)},${y2.toFixed(1)} H${hub.l.toFixed(1)}`, "stroke-width": "1.25"}));
+    });
+    port(hub.l, ys, wired.some((item) => item.active));
   }
 
-  // Right side: one output port per hub row; each app's wire leaves from the rows of the providers it used, weighted by
-  // its share of all requests. Apps are listed in source-row order (renderDevices), so the wires fan out without crossing.
+  // Right side: each app's wire leaves from the row of each provider it used, weighted by its share of all requests.
+  // At each row the legs leave in the order of the apps they reach, so legs from one row never cross; apps are listed
+  // in source-row order (renderDevices) to keep crossings between rows to the few that device grouping forces.
   const total = currentTraffic()?.total || 0;
   const split = clientProviderRequests();
-  const used = new Set();
+  const legs = new Map();
   for (const row of rows) {
     const client = currentTraffic()?.clients.find((entry) => entry.key === row.dataset.client);
     if (!client) continue;
-    const card = rel(row.closest(".dev"));
-    const target = rel(row);
-    const lit = highlight.has(client.key);
     const byProvider = split.get(client.key);
-    const legs = byProvider?.size ? [...byProvider.entries()].sort((x, y) => providerRank(x[0]) - providerRank(y[0])) : [[null, client.requests]];
-    for (const [provider, count] of legs) {
-      const anchor = provider ? element(`route-${provider}`) : null;
-      const y1 = anchor ? rel(anchor).cy : (hub.t + hub.b) / 2;
-      used.add(y1);
-      const width = strokeFor(total ? (count / total) * 100 : 0);
-      wire("client", bezier(hub.r, y1, card.l, target.cy), width, lit);
-      tip(paths.at(-1), `${client.app} · ${client.device.name}: ${formatCount(count)} ${provider ? `${providerInfo(provider).name} ` : ""}requests`);
+    for (const [provider, count] of byProvider?.size ? [...byProvider.entries()] : [[null, client.requests]]) {
+      if (!legs.has(provider)) legs.set(provider, []);
+      legs.get(provider).push({row, client, count, target: rel(row), card: rel(row.closest(".dev"))});
     }
   }
-  for (const y of used) ports.push(svg("circle", {class: "port active", cx: hub.r, cy: y, r: 3}));
+  for (const [provider, list] of legs) {
+    const anchor = provider ? element(`route-${provider}`) : null;
+    const rowY = anchor ? rel(anchor).cy : (hub.t + hub.b) / 2;
+    list.sort((x, y) => x.target.cy - y.target.cy);
+    const ys = [];
+    list.forEach(({client, count, target, card}, index) => {
+      const y1 = rowY + (index - (list.length - 1) / 2) * Math.min(SLOT, 14 / Math.max(1, list.length - 1));
+      ys.push(y1);
+      wire("client", bezier(hub.r, y1, card.l, target.cy), strokeFor(total ? (count / total) * 100 : 0), highlight.has(client.key));
+      tip(paths.at(-1), `${client.app} · ${client.device.name}: ${formatCount(count)} ${provider ? `${providerInfo(provider).name} ` : ""}requests`);
+    });
+    port(hub.r, ys, true);
+  }
   wires.replaceChildren(...paths, ...ports);
   wires.classList.toggle("dim", Boolean(selectedAccount));
   labels.replaceChildren(...tags);
@@ -1156,6 +1181,10 @@ function closeInspector() {
   scheduleWires();
   setTimeout(scheduleWires, 320);
 }
+
+// A value and, beneath it, its secondary fact as a muted line: never "value · fact" inline, where the separator could
+// end up at the start or end of a wrapped line.
+const sub = (text, title) => (text ? h("span", {class: "kv-sub", title, text}) : null);
 
 // One Ultrafast mark everywhere: indigo when the seat delivers it, struck through and muted when OpenAI isn't.
 function ultrafastBadge(account) {
@@ -1261,27 +1290,26 @@ function renderInspector() {
         h("span", {class: `chip ${state}`, text: STATE_LABEL[state]}),
         account.ultrafast ? ultrafastBadge(account) : null),
       h("p", {class: "insp-sub", title: account.weight !== null && account.weight !== undefined ? `Plan weight ${account.weight}${totalWeight ? ` of ${totalWeight} across regular ${name} accounts` : ""}` : ""},
-        planName(account) || "Plan unknown",
-        paused ? " · not counted while paused" : account.reserve ? " · not counted while in reserve"
-          : account.weight !== null && account.weight !== undefined && totalWeight ? ` · ${percent((Number(account.weight) / totalWeight) * 100)} of the ${name} pool's capacity`
-            : " · plan size unknown"),
+        planName(account) ? `${planName(account)} plan` : "Plan unknown",
+        paused ? ", not counted while paused" : account.reserve ? ", not counted while in reserve"
+          : account.weight !== null && account.weight !== undefined && totalWeight ? `, ${percent((Number(account.weight) / totalWeight) * 100)} of the ${name} pool's capacity`
+            : ", plan size unknown"),
       banner),
     h("div", {class: "insp-b"},
       h("div", {class: "isec"}, h("h3", {text: "Quota windows"}), quota),
       h("div", {class: "isec"}, h("h3", {text: "Account"}),
         h("dl", {class: "kv"},
           account.drain ? [h("dt", {text: "Drain order"}), h("dd", {text: account.drain.note})] : null,
-          canSignIn ? [h("dt", {text: "Last sign-in"}), h("dd", {}, lastSignIn ? [when(lastSignIn), " · ", poolTime(lastSignIn)] : h("span", {class: "muted", text: "Not recorded yet"}))] : null,
+          canSignIn ? [h("dt", {text: "Last sign-in"}), h("dd", {}, lastSignIn ? [when(lastSignIn), h("span", {class: "kv-sub"}, poolTime(lastSignIn))] : h("span", {class: "muted", text: "Not recorded yet"}))] : null,
           h("dt", {text: "Access token"}), h("dd", {}, state === "signin" ? h("span", {class: "bad-text", text: "Rejected by the provider"})
-            : expiry ? h("span", {class: expiry < new Date() ? "bad-text" : ""}, `${expiry < new Date() ? "Expired" : "Expires"} ${when(expiry)} · `, poolTime(expiry)) : h("span", {class: "muted", text: "Unknown"})),
+            : expiry ? [h("span", {class: expiry < new Date() ? "bad-text" : "", text: `${expiry < new Date() ? "Expired" : "Expires"} ${when(expiry)}`}), h("span", {class: "kv-sub"}, poolTime(expiry))] : h("span", {class: "muted", text: "Unknown"})),
           canSignIn ? [h("dt", {text: "Sign-ins · 30 days"}), h("dd", {class: "num", text: String(account.auth?.reauth_count_30d ?? 0)})] : null,
           ["codex", "claude"].includes(account.provider) ? [h("dt", {text: "Banked resets"}), h("dd", {}, resetLine(account))] : null,
           account.provider === "claude" ? [h("dt", {text: "Fable resets"}), h("dd", {}, fableLine(account))] : null,
           account.ultrafast_check?.checked_at ? [h("dt", {text: "Ultrafast check"}), h("dd", {},
-            h("span", {class: "nw", text: `${Math.round(account.ultrafast_check.tok_s ?? 0)} tokens a second`}), " ",
-            h("span", {class: "nw muted", text: `· checked ${when(new Date(account.ultrafast_check.checked_at * 1000))}`}))] : null,
+            `${Math.round(account.ultrafast_check.tok_s ?? 0)} tokens a second`, sub(`Checked ${when(new Date(account.ultrafast_check.checked_at * 1000))}`))] : null,
           h("dt", {text: "Models"}), h("dd", {}, offered.length ? h("details", {class: "models-fold", open: inspectorModelsOpen, ontoggle: (event) => { inspectorModelsOpen = event.currentTarget.open; }},
-            h("summary", {}, `${offered.length} offered`, catalog.length ? h("span", {class: "muted", text: ` · ${onCount} on in the catalog`}) : null, icon("chev", "i xs chev")),
+            h("summary", {}, h("span", {}, `${offered.length} offered`, catalog.length ? h("span", {class: "muted", text: onCount === offered.length ? ", all on" : `, ${onCount} on`}) : null), icon("chev", "i xs chev")),
             h("div", {class: "modelchips"}, offered.slice(0, 24).map((model) => h("span", {class: enabled.get(model) === false ? "off" : "", title: enabled.get(model) === false ? "Off in the catalog" : "", text: model})),
               offered.length > 24 ? h("span", {text: `+${offered.length - 24}`}) : null))
             : h("span", {class: "muted", text: "None offered"})))),
@@ -1320,8 +1348,7 @@ function activityList(id) {
   const events = cached.events.filter((event) => !isTokenUpdate(event));
   if (!events.length) {
     // The list reads the latest page of the log, so say that rather than "never".
-    const last = toDate(findAccount(id)?.auth?.last_sign_in_at);
-    return h("p", {class: "note-p", text: `None in the recent log${last ? `; last sign-in ${dayLabel(last)}` : ""}.`});
+    return h("p", {class: "note-p", text: "None in the recent log."});
   }
   return h("div", {class: "mini-ev"}, events.slice(0, 5).map((event) => h("div", {},
     h("i", {class: `evd ${eventTone(event)}`}), h("span", {text: historyEvent(event)}), h("span", {class: "muted", text: when(toDate(event.occurred_at))}))));
@@ -1364,7 +1391,7 @@ function resetLine(account) {
   if (!resets) return h("span", {class: "muted", text: account.resets ? "None" : "Not read yet"});
   const expiry = toDate(resets.next_expiry);
   const day = expiry?.toLocaleDateString(undefined, {month: "short", day: "numeric"});
-  return [h("span", {class: "num", text: String(resets.available)}), day ? h("span", {class: "muted", title: `The soonest expires ${when(expiry)}`, text: ` · next expires ${day}`}) : null];
+  return [h("span", {class: "num", text: String(resets.available)}), day ? sub(`Next expires ${day}`, `The soonest expires ${when(expiry)}`) : null];
 }
 
 function fableResets(account) {
@@ -1406,7 +1433,7 @@ function fableLine(account) {
   if (!resets) return h("span", {class: "muted", text: account.fable_resets ? "None" : "Not read yet"});
   const expiry = toDate(resets.next_expiry);
   const day = expiry?.toLocaleDateString(undefined, {month: "short", day: "numeric"});
-  return [h("span", {class: "num", text: String(resets.available)}), day ? h("span", {class: "muted", title: `The soonest expires ${when(expiry)}`, text: ` · next expires ${day}`}) : null,
+  return [h("span", {class: "num", text: String(resets.available)}), day ? sub(`Next expires ${day}`, `The soonest expires ${when(expiry)}`) : null,
     h("span", {class: `muted fab-effect${fableRefills(account).length ? "" : " idle"}`, text: fableEffect(account)})];
 }
 
@@ -1858,7 +1885,7 @@ function renderSignins() {
         h("div", {class: "d", text: needing.length ? needing.map((account) => account.label).join(", ") : "Every account is signed in"})),
       h("div", {class: "kpi"}, h("div", {class: "k", text: "Token renewals\u00a0·\u00a07\u00a0days"}),
         h("div", {class: "v num", text: renewals === null ? "—" : formatCount(renewals)}),
-        h("div", {class: "d", text: !timelineEvents ? "Loading…" : renewals ? `${plural(renewedAccounts, "account")} renewed on their own · last ${when(lastRenewal)}` : "None this week"})),
+        h("div", {class: "d", text: !timelineEvents ? "Loading…" : renewals ? `Across ${plural(renewedAccounts, "account")}, last at ${when(lastRenewal)}` : "None this week"})),
       h("div", {class: "kpi"}, h("div", {class: "k", text: "Signed in again\u00a0·\u00a030\u00a0days"}),
         h("div", {class: "v num", text: String(completed)}),
         h("div", {class: "d", text: attempt ? `Last attempt: ${attempt.label}, ${attemptWords[attempt.event]} ${when(toDate(attempt.occurred_at))}` : timelineEvents ? "No sign-in attempts this week" : "Loading…"})));
@@ -2108,7 +2135,8 @@ function loadHistory(append) {
         // The proxy is the usual source, so only the others are named.
         if (event.source && event.source !== "proxy") subs.push(`Via ${source}`);
         const actionable = account?.requires_sign_in && latestRequired.get(event.account_id) === event.id && SIGN_IN_PROVIDERS.includes(account.provider);
-        rows.push(h("tr", {dataset: {event: event.id}},
+        // Routine rows (token updates) keep their detail in the tooltip on a phone, where the account leads each row.
+        rows.push(h("tr", {dataset: {event: event.id}, class: tone === "hollow" ? "routine" : "", title: subs.length ? subs.join("\n") : null},
           h("td", {class: "t", text: when(toDate(event.occurred_at))}),
           h("td", {}, h("span", {class: "acc-cell"}, glyph(event.provider || account?.provider, "tiny"), h("span", {text: event.label || account?.label || "Account"}))),
           h("td", {class: "ev-cell"}, h("span", {class: `evtag ${tone}`}, h("i", {class: `evd ${tone}`}), h("b", {text: historyEvent(event)})),
@@ -2161,31 +2189,36 @@ function renderTraceKpis() {
   const cached = live?.input_tokens ? Math.round(100 * live.cached_input_tokens / live.input_tokens) : 0;
   const liveCell = live
     ? kpi(`Tokens\u00a0·\u00a0last\u00a0${live.seconds / 60}\u00a0min`, rateCount(live.per_second), "tokens/s",
-      live.turns ? `In ${rateCount(live.input_tokens_per_second)}/s (${cached}% cached) · out ${rateCount(live.output_tokens_per_second)}/s · ${compactCount(live.tokens)} in ${plural(live.turns, "turn")}` : "Idle, no turns finished", live.message)
+      live.turns ? [`${compactCount(live.tokens)} in ${plural(live.turns, "turn")}`, `In ${rateCount(live.input_tokens_per_second)}/s, out ${rateCount(live.output_tokens_per_second)}/s, ${cached}% cached`] : "Idle, no turns finished", live.message)
     : kpi("Tokens\u00a0·\u00a0last\u00a05\u00a0min", "—", "", stats ? "Unavailable right now" : "Loading…");
   const hour = traffic["1h"];
   const hourErrors = hour ? (hour.clients ?? []).reduce((sum, client) => sum + client.errors, 0) : 0;
   const rate = hour?.total ? (hourErrors / hour.total) * 100 : 0;
   const hourCell = hour
-    ? kpi("Requests\u00a0·\u00a0last\u00a0hour", formatCount(hour.total), "", hour.total ? `${plural(hourErrors, "error")} · ${rate.toFixed(1)}%` : "No requests", "", errorTone(rate) ? "bad-d" : "")
+    ? kpi("Requests\u00a0·\u00a0last\u00a0hour", formatCount(hour.total), "", hour.total ? `${plural(hourErrors, "error")}, ${rate.toFixed(1)}%` : "No requests", "", errorTone(rate) ? "bad-d" : "")
     : kpi("Requests\u00a0·\u00a0last\u00a0hour", "—", "", routingFailed ? "Traffic unknown" : "Loading…");
+  // One tile for requests that didn't run as asked: Ultrafast falling back to Fast is most of it, so it's this tile's
+  // caption rather than a second tile in the same warning colour. The 30-day figure is in its tooltip.
   const fidelity = stats?.request_fidelity;
   const share = (value) => value === null || value === undefined ? "—" : `${value}%`;
+  const askedLabel = "Didn't run as asked\u00a0·\u00a07\u00a0days";
   let asked;
-  let ultra;
   if (fidelity) {
     const {"7d": week, "30d": month} = fidelity.windows;
     const since = toDate(fidelity.since);
     const partial = since && Date.now() - since.getTime() < 29 * 86400000;
-    asked = kpi("Didn't run as asked\u00a0·\u00a07\u00a0days", share(week.percent), "",
-      [`${formatCount(week.fell_back)} of ${formatCount(week.requests)} requests`, `30 days: ${share(month.percent)}, ${formatCount(month.fell_back)} of ${formatCount(month.requests)}${partial ? ` since ${dayLabel(since)}` : ""}`],
-      [week.message, `30 days: ${formatCount(month.fell_back)} of ${formatCount(month.requests)} requests. ${month.message || ""}`].filter(Boolean).join("\n"), degradedTone(week.percent));
-    ultra = kpi("Ultrafast ran as Fast\u00a0·\u00a07\u00a0days", share(week.ultrafast_percent), "", `${formatCount(week.ultrafast_fell_back)} of ${formatCount(week.ultrafast)} Ultrafast requests`, week.message, degradedTone(week.ultrafast_percent));
+    const ultra = Number(week.ultrafast_fell_back) || 0;
+    const mostly = ultra > (Number(week.fell_back) || 0) / 2;
+    asked = kpi(askedLabel, share(week.percent), "", [
+      ultra ? `${mostly ? "Mostly" : "Including"} Ultrafast\u00a0→\u00a0Fast: ${formatCount(ultra)} of ${formatCount(week.fell_back)}` : `${formatCount(week.fell_back)} of ${formatCount(week.requests)} requests`,
+      ultra ? `${share(week.ultrafast_percent)} of Ultrafast requests ran as Fast` : null].filter(Boolean),
+      [`${formatCount(week.fell_back)} of ${formatCount(week.requests)} requests in 7 days.`, week.message,
+        `30 days: ${share(month.percent)}, ${formatCount(month.fell_back)} of ${formatCount(month.requests)} requests${partial ? ` since ${dayLabel(since)}` : ""}.`].filter(Boolean).join("\n"),
+      degradedTone(week.percent));
   } else {
-    asked = kpi("Didn't run as asked\u00a0·\u00a07\u00a0days", "—", "", stats ? "Unavailable right now" : "Loading…");
-    ultra = kpi("Ultrafast ran as Fast\u00a0·\u00a07\u00a0days", "—", "", stats ? "Unavailable right now" : "Loading…");
+    asked = kpi(askedLabel, "—", "", stats ? "Unavailable right now" : "Loading…");
   }
-  element("trace-kpis").replaceChildren(liveCell, hourCell, asked, ultra);
+  element("trace-kpis").replaceChildren(liveCell, hourCell, asked);
 }
 
 // Generation speed by model and requested speed, from /api/stats. The measured rate is what shows whether a speed
@@ -2275,7 +2308,7 @@ function renderTraceChrome() {
   if (!snapshot) return;
   const [size, unit] = gigabytes(stats?.bytes);
   element("traces-subtitle").textContent = stats
-    ? `Every request through the hub, captured with its full payload. ${formatCount(stats.requests)} in 24 h · ${formatCount(stats.ultrafast)} Ultrafast · ${size} ${unit} stored.`
+    ? `Every request through the hub, with its full payload: ${formatCount(stats.requests)} in the last 24 h, ${formatCount(stats.ultrafast)} of them Ultrafast, and ${size}\u00a0${unit} stored.`
     : snapshot.trace_storage_ok ? "Every request through the hub, captured with its full payload." : "Trace storage is unavailable right now.";
   element("live-pill").replaceChildren(h("span", {class: `sdot ${traceLive ? "ok pulse" : ""}`.trim()}), traceLive ? "Live" : "Paused");
   const toggle = element("live-toggle");
@@ -2327,7 +2360,6 @@ const statusClass = (status) => (!status ? "na" : status >= 500 ? "e5" : status 
 const upstreamTier = (row) => row.response_tier || row.effective_tier || "";
 
 function traceRow(row) {
-  const account = row.account_id ? findAccount(row.account_id) : null;
   const requested = row.requested_tier || "";
   const upstream = upstreamTier(row);
   const downgraded = requested && upstream && requested !== upstream && requested !== "auto";
@@ -2335,7 +2367,8 @@ function traceRow(row) {
   const item = h("tr", {tabindex: "0", class: selectedTrace === row.trace_id ? "sel" : "", dataset: {trace: row.trace_id}},
     h("td", {class: "t", text: traceTime(row.started_at)}),
     h("td", {}, h("span", {class: "mp"}, row.model ? h("span", {class: "mono", text: row.model}) : null, h("span", {class: "mono path", text: row.path || "—"}))),
-    h("td", {}, row.account ? h("span", {class: "acc-cell"}, h("span", {class: `sdot flat ${account ? accountState(account) : "off"}`}), h("span", {text: row.account_label || "Account"})) : h("span", {class: "muted", text: "n/a"})),
+    // The account's current state is on Pool; a trace row records only which account served it.
+    h("td", {}, row.account ? h("span", {class: "acc-cell", text: row.account_label || "Account"}) : h("span", {class: "muted", text: "n/a"})),
     h("td", {}, h("span", {class: `code ${statusClass(row.status)}`.trim()}, h("i", {}), String(row.status || "—"))),
     // Defaults stay blank: a tier shows only when one was asked for, and transport only when it isn't plain HTTP.
     h("td", {class: "tier-cell"}, row.fallback
@@ -2343,7 +2376,7 @@ function traceRow(row) {
       : requested ? h("span", {class: `tier nw ${downgraded ? "down" : ""}`.trim(), title: `Requested ${tierName(requested)}${upstream ? `, upstream reported ${tierName(upstream)}` : ""}`},
         upstream && upstream !== requested ? `${tierName(requested)} → ${tierName(upstream)}` : tierName(requested)) : null),
     h("td", {}, websocket ? h("span", {class: "tport", title: `${websocket ? "WebSocket" : "HTTP"} → ${row.upstream_transport === "websocket" ? "WebSocket" : "HTTP"}`}, icon("ws", "i sm"), "WebSocket") : null),
-    h("td", {class: "client-cell"}, row.client?.app ? [row.client.app, h("span", {class: "muted", text: ` · ${row.client.self ? "this hub" : row.client.device}`})] : null));
+    h("td", {class: "client-cell"}, row.client?.app ? [row.client.app, h("span", {class: "muted", text: ` on ${row.client.self ? "this hub" : row.client.device}`})] : null));
   item.addEventListener("click", () => { item.focus({preventScroll: true}); showDetail(row, item); });
   item.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); showDetail(row); } });
   return item;
@@ -2487,14 +2520,17 @@ async function showDetail(row, trigger = document.activeElement) {
   code.className = `code ${statusClass(row.status)}`.trim();
   code.lastElementChild.textContent = String(row.status || "—");
   element("detail-title").textContent = row.model || row.path || "Trace";
-  element("detail-meta").textContent = [when(toDate(row.started_at)), `${row.method || ""} ${row.path || ""}`.trim(), row.trace_id.slice(0, 12)].filter(Boolean).join(" · ");
-  const fact = (key, value) => h("div", {}, h("div", {class: "k", text: key}), h("div", {class: "v"}, value));
-  element("detail-facts").replaceChildren(
+  // Facts sit side by side with gaps, not "·" separators, so a wrap never strands a dot.
+  element("detail-meta").replaceChildren(...[when(toDate(row.started_at)), `${row.method || ""} ${row.path || ""}`.trim(), row.trace_id.slice(0, 12)].filter(Boolean)
+    .map((text, index) => h("span", {class: index === 2 ? "mono" : "", text})));
+  const fact = (key, value, extra, className = "") => h("div", {class: className}, h("div", {class: "k", text: key}), h("div", {class: "v"}, value), extra ? sub(extra) : null);
+  element("detail-facts").replaceChildren(...[
     fact("Account", row.account_label || "n/a"),
-    fact("Tier", row.fallback ? `Ultrafast → ${tierName(row.fallback)} (fallback)` : requested === "—" && upstream === "—" ? "—"
-      : `${requested === "—" ? "None asked" : tierName(requested)} → ${upstream === "—" ? "not reported" : tierName(upstream)}`),
+    // Like the rows, the tier shows only when one was asked for (or the request fell back).
+    row.fallback ? fact("Tier", `Ultrafast → ${tierName(row.fallback)}`, "Fell back") : requested !== "—"
+      ? fact("Tier", upstream !== "—" && upstream !== requested ? `${tierName(requested)} → ${tierName(upstream)}` : tierName(requested), upstream === "—" ? "Upstream didn't report a tier" : "") : null,
     fact("Transport", `${row.downstream_transport === "websocket" ? "WebSocket" : "HTTP"} → ${row.upstream_transport === "websocket" ? "WebSocket" : "HTTP"}`),
-    fact("Client", row.client?.app ? [h("span", {class: "nw", text: row.client.app}), " · ", h("span", {class: "nw", text: row.client.self ? "this hub" : row.client.device})] : "Unknown"));
+    fact("Client", row.client?.app || "Unknown", row.client?.app ? (row.client.self ? "This hub" : row.client.device) : "")].filter(Boolean));
   const body = element("trace-body");
   const seatNames = accounts("codex").filter((account) => account.ultrafast).map((account) => account.label).join(" and ") || "The Ultrafast account";
   const note = row.fallback
@@ -3045,7 +3081,7 @@ function signInStage(stage, message) {
 function updateSignInExpiry() {
   if (!signInSession) return;
   const seconds = Math.max(0, Math.ceil((signInSession.deadline ?? signInSession.expires_at) - Date.now() / 1000));
-  element("signin-expiry").textContent = seconds ? `Sign-in window · ${Math.floor(seconds / 60)}m ${seconds % 60}s left`
+  element("signin-expiry").textContent = seconds ? `Sign-in window: ${Math.floor(seconds / 60)}\u00a0min ${seconds % 60}\u00a0s left`
     : signInSession.callbackReceived ? "Still verifying your account…" : "Sign-in window ended. Checking status…";
   const remaining = Math.min(1, seconds / Math.max(1, signInSession.duration));
   element("signin-ring").setAttribute("stroke-dashoffset", String(50.27 * (1 - remaining)));

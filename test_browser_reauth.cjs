@@ -175,7 +175,7 @@ const watchdog = setTimeout(() => { console.error("Sign-in tests did not complet
   const resolveSlowPoll = requests.shift();
   vm.runInContext("signInSession.deadline = Date.now()/1000 + 61", context);
   context.tick();
-  assert.match(element("signin-expiry").textContent, /1m 1s left/);
+  assert.match(element("signin-expiry").textContent.replace(/\u00a0/g, " "), /1 min 1 s left/);
   assert.ok(Number(element("signin-ring")["stroke-dashoffset"]) > 0);
   const accepted = element("signin-form").handlers.submit(submitEvent());
   requests.shift()({status:"wait",callback_received:true});
