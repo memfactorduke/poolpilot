@@ -356,7 +356,7 @@ function failureCause(account) {
   }
   const expiry = tokenExpiry(account);
   if (expiry && expiry < new Date()) return `is failing (token expired ${dayLabel(expiry)})`;
-  if (heldOut(account)) return "is held back to avoid extra-usage charges";
+  if (heldOut(account)) return "is held back to avoid extra charges";
   return `is failing (the proxy says “${account.status || "error"}”)`;
 }
 
