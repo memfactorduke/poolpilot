@@ -120,7 +120,7 @@
             </div>
           </div>
           <div class="hub-sec">
-            <div class="eyebrow">Inference endpoint</div>
+            <div class="eyebrow"><span>Inference endpoint</span><span>Tailscale</span></div>
             <div class="endpoint"><code id="endpoint"></code><button class="copy" type="button" id="copy-endpoint" aria-label="Copy inference endpoint" title="Copy inference endpoint"><svg class="i sm" aria-hidden="true"><use href="#i-copy"/></svg></button></div>
           </div>
           <div class="hub-f" id="hub-footer"></div>
@@ -132,7 +132,8 @@
       <span class="lgd"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-active" d="M1 4h20"/></svg>Traffic</span>
       <span class="lgd"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-base" d="M1 4h20"/></svg>Idle</span>
       <span class="lgd"><svg viewBox="0 0 22 8" aria-hidden="true"><path class="lg-reserve" d="M1 4h20"/></svg>Reserve</span>
-      <span class="cfoot-note" id="routing-foot">Line weight shows each account's share of its pool's traffic</span>
+      <span class="lgd"><svg viewBox="0 0 10 10" class="dot" aria-hidden="true"><circle class="lg-last" cx="5" cy="5" r="3"/></svg>Last request</span>
+      <span class="cfoot-note" id="routing-foot" title="Hover a line for its share and request count">Line weight shows each account's share of its pool's traffic</span>
       <span class="cfoot-hint">Select an account for details</span>
     </div>
   </div>

@@ -563,7 +563,7 @@ function renderStatusLine() {
   const online = snapshot.proxy_ok && !connectionLost;
   const totals = trafficTotals();
   const parts = [h("span", {class: `st ${online ? "" : "bad-text"}`.trim()}, h("span", {class: `sdot ${online ? "ok" : "bad"}`}),
-    online ? `${hubName()} is online` : connectionLost ? `Can't reach ${hubName()}` : "The hub can't reach the proxy")];
+    online ? "Hub online" : connectionLost ? `Can't reach ${hubName()}` : "The hub can't reach the proxy")];
   if (online && totals?.last) parts.push(h("span", {class: "st muted"}, "last request ", poolTime(toDate(totals.last), "", "just now")));
   else if (online && totals) parts.push(h("span", {class: "st muted", text: `no requests in the ${windowWords()}`}));
   element("status-line").replaceChildren(...parts.flatMap((part, index) => (index ? [h("span", {class: "st-sep", "aria-hidden": "true", text: "·"}), part] : [part])));
@@ -785,7 +785,7 @@ function renderAccounts() {
     const reserve = list.filter((account) => account.reserve && !isPaused(account));
     const paused = list.filter(isPaused);
     return h("div", {class: "group", dataset: {provider}},
-      h("div", {class: "colcap"}, glyph(provider, "tiny"), h("span", {class: "cn", text: providerInfo(provider).name})),
+      h("div", {class: "colcap"}, glyph(provider, "tiny"), h("span", {class: "cn", text: providerInfo(provider).name}), h("span", {class: "n", text: plural(list.length, "account")})),
       regular.map(accountNode),
       reserve.length ? h("div", {class: "rsv", title: provider === "claude" ? "Reserve accounts take work in their last 2 days before the weekly reset, or when regular accounts are out"
         : "Reserve accounts take work only when regular accounts are out"},
@@ -1722,7 +1722,7 @@ function renderSignins() {
   const needing = list.filter((account) => account.requires_sign_in);
   const completed = list.reduce((total, account) => total + (account.auth?.reauth_count_30d || 0), 0);
   const started = toDate(snapshot.auth_tracking_started_at);
-  element("signins-subtitle").textContent = `Sign-ins and token renewals across every account${started ? `, tracked since ${dayLabel(started)}` : ""}. Access tokens usually renew on their own; “Needs sign-in” means the provider wants you to sign in again.`;
+  element("signins-subtitle").textContent = `Sign-ins and token renewals across every account${started ? `, tracked since ${dayLabel(started)}` : ""}. Access tokens usually renew on their own; “Needs sign‑in” means the provider wants you to sign in again.`;
   const attempt = (timelineEvents ?? []).find((event) => ATTEMPT_EVENTS.includes(event.event));
   const attemptWords = {started: "started", completed: attempt?.action === "add" ? "added" : "signed in", cancelled: "cancelled", expired: "window expired", failed: "failed", interrupted: "interrupted"};
   const tilesKey = JSON.stringify([needing.map((account) => [account.id, account.label]), completed, attempt, Boolean(timelineEvents), new Date().toDateString()]);
@@ -1995,12 +1995,12 @@ function loadHistory(append) {
 // different speed, model or effort than asked (from /api/stats). Each cell guards its own source; any may be missing.
 function renderTraceKpis() {
   const kpi = (label, value, unit, detail, title, tone = "") => h("div", {class: `kpi ${tone}`.trim(), title},
-    h("div", {class: "k"}, ...[label].flat()), h("div", {class: "v num"}, value, unit ? h("small", {text: unit}) : null), h("div", {class: "d", text: detail}));
+    h("div", {class: "k"}, ...[label].flat()), h("div", {class: "v num"}, value, unit ? h("small", {text: unit}) : null), [detail].flat().map((line) => h("div", {class: "d", text: line})));
   const live = stats?.live_burn;
   const cached = live?.input_tokens ? Math.round(100 * live.cached_input_tokens / live.input_tokens) : 0;
   const liveCell = live
     ? kpi([h("span", {class: `sdot ${live.turns && traceLive ? "ok pulse" : ""}`.trim()}), `Live · ${live.seconds / 60} min`], rateCount(live.per_second), "tokens/s",
-      live.turns ? `In ${rateCount(live.input_tokens_per_second)}/s (${cached}% cached) · out ${rateCount(live.output_tokens_per_second)}/s · ${plural(live.turns, "turn")}` : "Idle, no turns finished", live.message)
+      live.turns ? `In ${rateCount(live.input_tokens_per_second)}/s (${cached}% cached) · out ${rateCount(live.output_tokens_per_second)}/s · ${compactCount(live.tokens)} in ${plural(live.turns, "turn")}` : "Idle, no turns finished", live.message)
     : kpi("Live · 5 min", "—", "", stats ? "Unavailable right now" : "Loading…");
   const hour = traffic["1h"];
   const hourErrors = hour ? (hour.clients ?? []).reduce((sum, client) => sum + client.errors, 0) : 0;
@@ -2017,7 +2017,7 @@ function renderTraceKpis() {
     const since = toDate(fidelity.since);
     const partial = since && Date.now() - since.getTime() < 29 * 86400000;
     asked = kpi("Didn't run as asked · 7 days", share(week.percent), "",
-      `${formatCount(week.fell_back)} of ${formatCount(week.requests)} · 30 days: ${share(month.percent)}${partial ? ` since ${dayLabel(since)}` : ""}`,
+      [`${formatCount(week.fell_back)} of ${formatCount(week.requests)} requests`, `30 days: ${share(month.percent)}, ${formatCount(month.fell_back)} of ${formatCount(month.requests)}${partial ? ` since ${dayLabel(since)}` : ""}`],
       [week.message, `30 days: ${formatCount(month.fell_back)} of ${formatCount(month.requests)} requests. ${month.message || ""}`].filter(Boolean).join("\n"));
     ultra = kpi("Ultrafast ran as Fast · 7 days", share(week.ultrafast_percent), "", `${formatCount(week.ultrafast_fell_back)} of ${formatCount(week.ultrafast)} Ultrafast requests`, week.message);
   } else {
