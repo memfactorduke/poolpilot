@@ -1,6 +1,6 @@
 import { router } from 'expo-router';
 import { useState } from 'react';
-import { KeyboardAvoidingView, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SymbolView } from 'expo-symbols';
 
 import { Button, ProviderGlyph, type } from '@/components/ui';
@@ -26,8 +26,8 @@ export default function AddAccountSheet() {
   };
 
   return (
-    <KeyboardAvoidingView behavior="padding" style={{ flex: 1, backgroundColor: system.background }}>
-      <ScrollView contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">
+    // A form sheet sizes itself from its content, so the root view doesn't stretch (flex: 1 renders it blank).
+    <View style={[styles.page, { backgroundColor: system.background }]}>
         <View style={styles.head}>
           <Text style={type.title2} accessibilityRole="header">Add an account</Text>
           <Pressable onPress={() => router.back()} hitSlop={10} accessibilityRole="button" accessibilityLabel="Close" testID="close-add">
@@ -68,8 +68,7 @@ export default function AddAccountSheet() {
             : 'Only you see this name, in the app, the dashboard and the menu.'}
         </Text>
         <Button title="Continue to Sign-In" symbol="arrow.right" disabled={!name} onPress={go} style={{ marginTop: 24 }} testID="continue-add" />
-      </ScrollView>
-    </KeyboardAvoidingView>
+    </View>
   );
 }
 

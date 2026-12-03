@@ -16,6 +16,8 @@ function Root() {
   if (!ready) return null;
   return (
     <Stack screenOptions={{ headerBackButtonDisplayMode: 'minimal' }}>
+      <Stack.Screen name="index" options={{ headerShown: false, animation: 'none' }} />
+      <Stack.Screen name="+not-found" options={{ headerShown: false, animation: 'none' }} />
       <Stack.Protected guard={Boolean(hub)}>
         <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
         <Stack.Screen name="add-account" options={{ presentation: 'formSheet', headerShown: false, sheetAllowedDetents: [0.62, 1], sheetGrabberVisible: true, sheetCornerRadius: 28 }} />

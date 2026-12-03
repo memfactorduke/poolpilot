@@ -161,7 +161,7 @@ export function Row({ title, subtitle, value, valueStyle, leading, trailing, onP
     <>
       {leading ? <View style={styles.rowLeading}>{leading}</View> : null}
       <View style={styles.rowMain}>
-        <Text style={[type.body, destructive && { color: system.red }, onPress && !chevron && !destructive && { color: system.link }, disabled && { color: system.tertiaryLabel }]}
+        <Text style={[type.body, destructive && { color: system.red }, onPress && !chevron && !trailing && !destructive && { color: system.link }, disabled && { color: system.tertiaryLabel }]}
           numberOfLines={numberOfLines}>{title}</Text>
         {subtitle ? <Text style={[type.footnote, { marginTop: 2 }]}>{subtitle}</Text> : null}
       </View>
@@ -188,12 +188,13 @@ export function Row({ title, subtitle, value, valueStyle, leading, trailing, onP
 // ---------------------------------------------------------------------------
 
 export function Button({ title, onPress, symbol, kind = 'primary', busy, disabled, testID, accessibilityHint, style, color }: {
-  title: string; onPress: () => void; symbol?: SFSymbol; kind?: 'primary' | 'secondary' | 'plain' | 'destructive';
+  title: string; onPress: () => void; symbol?: SFSymbol; kind?: 'primary' | 'secondary' | 'card' | 'plain' | 'destructive';
   busy?: boolean; disabled?: boolean; testID?: string; accessibilityHint?: string; style?: StyleProp<ViewStyle>; color?: string;
 }) {
   const palette = usePalette();
   const tint = color ?? palette.brand;
   const background = kind === 'primary' ? tint : kind === 'secondary' ? (color ? `${color}22` : palette.brandSoft)
+    : kind === 'card' ? (palette.dark ? 'rgba(255,255,255,0.12)' : '#FFFFFF')
     : kind === 'destructive' ? palette.redSoft : 'transparent';
   const foreground = kind === 'primary' ? (palette.dark && !color ? '#06281A' : '#FFFFFF') : kind === 'destructive' ? palette.red : tint;
   return (

@@ -70,7 +70,7 @@ export default function SignInsScreen() {
   const hiddenCount = events.length - visible.length;
   const sections = useMemo(() => {
     const byDay = new Map<string, { title: string; data: AuthEvent[] }>();
-    for (const event of visible) {
+    for (const event of [...visible].sort((a, b) => b.occurred_at - a.occurred_at)) {
       const date = toDate(event.occurred_at)!;
       const key = date.toDateString();
       if (!byDay.has(key)) byDay.set(key, { title: dayTitle(date), data: [] });

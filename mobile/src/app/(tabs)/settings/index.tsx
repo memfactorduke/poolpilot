@@ -62,7 +62,7 @@ export default function HubScreen() {
             <Tile label="Requests" value={formatCount(stats.requests)} />
             <Tile label="Error rate" value={percent(errorRate)} tone={errorRate > 2 ? palette.red : undefined} sub={`${formatCount(stats.errors)} failed`} />
             <Tile label="Ultrafast" value={formatCount(stats.ultrafast)} sub={stats.fallbacks ? `${formatCount(stats.fallbacks)} ran as Fast` : 'none ran as Fast'} tone={stats.fallbacks ? palette.orange : undefined} />
-            <Tile label="Data" value={stats.bytes >= 1e9 ? `${(stats.bytes / 1e9).toFixed(1)} GB` : `${Math.round(stats.bytes / 1e6)} MB`} />
+            <Tile label="Traffic" value={stats.bytes >= 1e9 ? `${(stats.bytes / 1e9).toFixed(1)} GB` : `${Math.round(stats.bytes / 1e6)} MB`} />
           </View>
         </>
       ) : null}

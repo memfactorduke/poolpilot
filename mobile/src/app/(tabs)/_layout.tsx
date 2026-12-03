@@ -10,7 +10,7 @@ export default function TabsLayout() {
   const palette = usePalette();
   const urgent = useMemo(() => issues(snapshot, stats, showFable).filter((issue) => issue.tone === 'bad').length, [snapshot, stats, showFable]);
   return (
-    <NativeTabs tintColor={palette.brand} minimizeBehavior="onScrollDown">
+    <NativeTabs tintColor={palette.brand}>
       <NativeTabs.Trigger name="pool">
         <NativeTabs.Trigger.Label>Pool</NativeTabs.Trigger.Label>
         <NativeTabs.Trigger.Icon sf={{ default: 'square.stack.3d.up', selected: 'square.stack.3d.up.fill' }} />

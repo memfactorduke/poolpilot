@@ -8,7 +8,6 @@ import { system, usePalette } from '@/lib/theme';
 export const largeHeader = {
   headerLargeTitle: true,
   headerTransparent: true,
-  headerBlurEffect: 'systemChromeMaterial',
   headerLargeTitleShadowVisible: false,
   headerShadowVisible: false,
   headerLargeStyle: { backgroundColor: 'transparent' },

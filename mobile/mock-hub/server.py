@@ -145,7 +145,12 @@ def starting_state():
     for index, acct in enumerate(accounts[:7]):
         add(-(index + 1) * 1700, acct, "token_refreshed", "observation", "proxy")
         add(-(index + 1) * 1700 + 1, acct, "token_expiry_updated", "observation", "proxy")
-    history.sort(key=lambda event: event["id"], reverse=True)
+    # The hub numbers events as it records them, so ids rise with time; newest first, as /api/auth/history returns them.
+    history.sort(key=lambda event: event["occurred_at"])
+    for number, event in enumerate(history, start=1001):
+        event["id"] = number
+    event_id[0] = 1000 + len(history)
+    history.reverse()
     stats = {"requests": 6467, "errors": 41, "ultrafast": 27, "fallbacks": 0, "bytes": 5629001610}
     return {"snapshot": snapshot, "history": history, "stats": stats, "sessions": {}, "event_id": event_id}
 

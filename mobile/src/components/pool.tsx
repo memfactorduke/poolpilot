@@ -53,7 +53,7 @@ export function ConnectionLine() {
     <View style={{ marginHorizontal: 16, marginTop: 4 }}>
       <Callout tone={connection === 'unreachable' ? 'warn' : 'bad'} symbol={connection === 'unreachable' ? 'wifi.slash' : 'exclamationmark.octagon.fill'}
         title={title} text={`${hint}${updatedAt ? ` Showing what it reported at ${clockTime(new Date(updatedAt))}.` : ''}`} testID="connection-problem">
-        <Button title="Try again" kind="secondary" symbol="arrow.clockwise" busy={loading} onPress={() => reload()} testID="retry-connection" />
+        <Button title="Try again" kind="card" symbol="arrow.clockwise" busy={loading} onPress={() => reload()} testID="retry-connection" />
       </Callout>
     </View>
   );
@@ -81,9 +81,9 @@ export function IssueBanner({ issue }: { issue: Issue }) {
       ) : action?.kind === 'signin' ? (
         <Button title={`Sign in to ${action.account.label}`} symbol="key.fill" onPress={() => openSignIn(action.account)} testID={`issue-signin-${action.account.id}`} />
       ) : action?.kind === 'inspect' ? (
-        <Button title={`Open ${action.account.label}`} kind="secondary" onPress={() => router.push(`/pool/account/${action.account.id}`)} />
+        <Button title={`Open ${action.account.label}`} kind="card" onPress={() => router.push(`/pool/account/${action.account.id}`)} />
       ) : action?.kind === 'models' ? (
-        <Button title="Speed settings" kind="secondary" onPress={() => router.navigate('/models')} />
+        <Button title="Speed settings" kind="card" onPress={() => router.navigate('/models')} />
       ) : null}
     </Callout>
   );
@@ -142,14 +142,14 @@ export function PoolCard({ provider }: { provider: Provider }) {
           {summary.regular.length ? 'This provider doesn’t report quota.' : 'Every account is in reserve or paused.'}
         </Text>
       )}
-      <Text style={[type.caption, { marginTop: 12 }]}>
-        {[
+      {(() => {
+        const notes = [
           summary.weighted ? 'Weighted by plan size' : summary.regular.length > 1 ? 'Plan sizes unknown, so accounts count equally' : null,
           summary.usableReserve.length ? `${plural(summary.usableReserve.length, 'reserve')} standing by` : null,
           summary.paused.length ? `${summary.paused.length} paused` : null,
-          caps.length && !showFable ? null : null,
-        ].filter(Boolean).join(' · ')}
-      </Text>
+        ].filter(Boolean);
+        return notes.length && summary.windows.length ? <Text style={[type.caption, { marginTop: 12 }]}>{notes.join(' · ')}</Text> : null;
+      })()}
     </Card>
   );
 }
