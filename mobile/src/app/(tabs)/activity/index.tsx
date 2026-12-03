@@ -108,8 +108,8 @@ export default function SignInsScreen() {
       <Card>
         <Pressable onPress={chooseAccount} style={({ pressed }) => [styles.filterRow, pressed && { backgroundColor: system.fill }]}
           accessibilityRole="button" accessibilityLabel={`Account: ${selected?.label ?? 'All accounts'}`} accessibilityHint="Chooses which account to show" testID="history-account">
-          <Text style={[type.body, { flexShrink: 0 }]}>Account</Text>
-          <Text style={[type.body, { color: system.secondaryLabel, flex: 1, textAlign: 'right' }]}>{selected?.label ?? 'All accounts'}</Text>
+          <Text style={[type.body, { flexGrow: 1 }]}>Account</Text>
+          <Text style={[type.body, { color: system.secondaryLabel, textAlign: 'right', flexShrink: 1 }]}>{selected?.label ?? 'All accounts'}</Text>
           <SymbolView name="chevron.up.chevron.down" size={13} tintColor={system.tertiaryLabel as unknown as string} />
         </Pressable>
         <View style={[styles.filterRow, { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: system.separator as unknown as string }]}>
@@ -148,10 +148,10 @@ export default function SignInsScreen() {
               </View>
               <View style={{ flex: 1, paddingBottom: last ? 0 : 14 }}>
                 <View style={styles.eventTop}>
-                  <Text style={[type.headline, { flex: 1 }]} numberOfLines={2}>{historyEvent(item)}</Text>
+                  <Text style={[type.headline, { flex: 1, minWidth: '60%' }]}>{historyEvent(item)}</Text>
                   <Text style={[type.footnote, type.number]}>{clockTime(toDate(item.occurred_at)!)}</Text>
                 </View>
-                <Text style={type.subhead} numberOfLines={1}>
+                <Text style={type.subhead}>
                   {item.label || 'New account'} · {providerInfo(item.provider).name}{source ? ` · ${source}` : ''}
                 </Text>
                 {lines.map((line) => <Text key={line} style={[type.footnote, { marginTop: 4, lineHeight: 18 }]}>{line}</Text>)}
@@ -182,5 +182,5 @@ const styles = StyleSheet.create({
   rail: { width: 12, alignItems: 'center', paddingTop: 6 },
   dot: { width: 10, height: 10, borderRadius: 5 },
   line: { flex: 1, width: 2, borderRadius: 1, backgroundColor: system.separator, marginTop: 4 },
-  eventTop: { flexDirection: 'row', alignItems: 'baseline', gap: 8 },
+  eventTop: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 10, alignItems: 'baseline', gap: 8 },
 });
