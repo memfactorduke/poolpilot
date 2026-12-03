@@ -320,7 +320,7 @@ const styles = StyleSheet.create({
   hero: { alignItems: 'center', paddingHorizontal: 24, paddingTop: 8, paddingBottom: 14 },
   heroChips: { flexDirection: 'row', gap: 6, marginTop: 10, flexWrap: 'wrap', justifyContent: 'center' },
   window: { paddingHorizontal: 16, paddingVertical: 13, gap: 8 },
-  windowTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'baseline' },
+  windowTop: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'baseline', columnGap: 12, rowGap: 2 },
   models: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: 16, paddingBottom: 14 },
   modelChip: { paddingHorizontal: 8, paddingVertical: 4, borderRadius: 8 },
   modelText: { fontSize: 13, fontFamily: 'Menlo', fontWeight: '500' },

@@ -4,7 +4,7 @@
 import { router } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
 import { useEffect, useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 
 import { Button, Callout, Card, Pill, ProviderGlyph, QuotaBar, Ring, Separator, StateDot, type } from '@/components/ui';
 import { useHub } from '@/lib/hub';
@@ -37,7 +37,7 @@ export function ConnectionLine() {
     const proxyDown = snapshot && !snapshot.proxy_ok;
     return (
       <View style={styles.connection} accessibilityRole="text" testID="connection-line">
-        <View style={[styles.liveDot, { backgroundColor: proxyDown ? palette.red : palette.green }]} />
+        <View style={[styles.liveDot, { backgroundColor: proxyDown ? palette.red : palette.green, transform: [{ translateY: -1 }] }]} />
         <Text style={type.footnote}>
           {settling ? 'Applying your change…' : loading && age > 20000 ? 'Updating…'
             : `${proxyDown ? 'Hub online, proxy down' : 'Hub online'} · ${updatedAt ? (age < 30000 ? 'updated just now' : `updated ${relative(new Date(updatedAt))}`) : 'connecting…'}`}
@@ -95,13 +95,14 @@ export function PoolCard({ provider }: { provider: Provider }) {
   const summary = pool(snapshot, provider, showFable);
   const name = providerInfo(provider).name;
   const main = summary.windows.filter((window) => WINDOW_ORDER.includes(window.name));
-  const caps = summary.windows.filter((window) => !WINDOW_ORDER.includes(window.name));
   const headline = main.find((window) => window.name === 'Weekly') ?? main[0] ?? null;
   const others = summary.windows.filter((window) => window !== headline);
   const levelText = summary.level === 'down' ? 'Down' : summary.level === 'off' ? 'No accounts'
     : `${summary.ready.length} of ${summary.regular.length} ready`;
   const levelColor_ = summary.level === 'down' ? palette.red : summary.level === 'degraded' ? palette.orange : palette.green;
   const refill = headline?.next ?? summary.windows.find((window) => window.next)?.next ?? null;
+  // At the largest text sizes the ring and its bars stack, so neither has to squeeze.
+  const stacked = useWindowDimensions().fontScale > 1.4;
   return (
     <Card style={{ padding: 16 }}>
       <View style={styles.poolHead}>
@@ -113,12 +114,12 @@ export function PoolCard({ provider }: { provider: Provider }) {
         </View>
       </View>
       {summary.windows.length ? (
-        <View style={styles.poolBody}>
+        <View style={[styles.poolBody, stacked && { flexDirection: 'column', alignItems: 'stretch' }]}>
           {headline ? (
-            <Ring left={headline.left} size={86} stroke={9}>
+            <View style={stacked ? { alignItems: 'center' } : undefined}><Ring left={headline.left} size={stacked ? 120 : 86} stroke={9}>
               <Text style={[styles.ringValue, type.number]}>{Math.round(headline.left)}%</Text>
               <Text style={styles.ringLabel}>{headline.name === 'Weekly' ? 'week left' : 'left'}</Text>
-            </Ring>
+            </Ring></View>
           ) : null}
           <View style={{ flex: 1, gap: 10 }}>
             {others.map((window) => (
@@ -215,7 +216,7 @@ export function lowestLeftColor(left: number, palette: ReturnType<typeof usePale
 }
 
 const styles = StyleSheet.create({
-  connection: { flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 20, paddingTop: 2, paddingBottom: 4 },
+  connection: { flexDirection: 'row', alignItems: 'baseline', gap: 7, paddingHorizontal: 20, paddingTop: 2, paddingBottom: 4 },
   liveDot: { width: 7, height: 7, borderRadius: 4 },
   issueAccount: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   poolHead: { flexDirection: 'row', alignItems: 'center', gap: 10 },
@@ -224,7 +225,7 @@ const styles = StyleSheet.create({
   poolBody: { flexDirection: 'row', alignItems: 'center', gap: 18, marginTop: 16 },
   ringValue: { fontSize: 22, fontWeight: '700', color: system.label, letterSpacing: -0.5 },
   ringLabel: { fontSize: 11, color: system.secondaryLabel, marginTop: -2 },
-  windowLine: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 5 },
+  windowLine: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 8, marginBottom: 5 },
   accountRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 12, paddingHorizontal: 16, paddingVertical: 13 },
   accountTitle: { flexDirection: 'row', alignItems: 'center', gap: 5 },
   accountTrail: { flexDirection: 'row', alignItems: 'center', gap: 6, alignSelf: 'center' },
