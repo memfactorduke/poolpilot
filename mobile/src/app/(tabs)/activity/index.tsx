@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActionSheetIOS, ActivityIndicator, Pressable, RefreshControl, SectionList, StyleSheet, Switch, Text, View } from 'react-native';
 
 import { HeaderButton } from '@/components/header';
+import { ConnectionLine } from '@/components/pool';
 import { Card, EmptyState, type } from '@/components/ui';
 import { useHub } from '@/lib/hub';
 import {
@@ -103,6 +104,7 @@ export default function SignInsScreen() {
 
   const header = (
     <View style={{ paddingTop: 6 }}>
+      <ConnectionLine problemsOnly />
       <Card>
         <Pressable onPress={chooseAccount} style={({ pressed }) => [styles.filterRow, pressed && { backgroundColor: system.fill }]}
           accessibilityRole="button" accessibilityLabel={`Account: ${selected?.label ?? 'All accounts'}`} accessibilityHint="Chooses which account to show" testID="history-account">

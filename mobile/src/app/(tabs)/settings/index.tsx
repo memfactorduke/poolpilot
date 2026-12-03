@@ -3,7 +3,7 @@ import { SymbolView } from 'expo-symbols';
 import { Alert, RefreshControl, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import { useState } from 'react';
 
-import { useTick } from '@/components/pool';
+import { ConnectionLine, useTick } from '@/components/pool';
 import { Card, Row, SectionFooter, SectionHeader, Separator, type } from '@/components/ui';
 import { useHub } from '@/lib/hub';
 import { formatCount, percent, providers, relative, when } from '@/lib/model';
@@ -11,7 +11,7 @@ import { system, usePalette } from '@/lib/theme';
 
 export default function HubScreen() {
   const hub = useHub();
-  const { snapshot, stats, connection, updatedAt, showFable, settling, refreshNow } = hub;
+  const { snapshot, stats, connection, updatedAt, showFable, settling, refreshNow, writable } = hub;
   const palette = usePalette();
   const [refreshing, setRefreshing] = useState(false);
   useTick(10000);
@@ -29,6 +29,7 @@ export default function HubScreen() {
     <ScrollView contentInsetAdjustmentBehavior="automatic" style={{ backgroundColor: system.background }} contentContainerStyle={{ paddingBottom: 48 }}
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={async () => { setRefreshing(true); try { await refreshNow(); } finally { setRefreshing(false); } }} />}
       testID="hub-scroll">
+      <ConnectionLine problemsOnly />
       <Card style={{ marginTop: 8 }}>
         <View style={styles.hubHead}>
           <View style={[styles.hubIcon, { backgroundColor: palette.brandDeep }]}>
@@ -50,7 +51,7 @@ export default function HubScreen() {
         <Row title="Last read" value={updatedAt ? `${when(new Date(updatedAt))}` : '—'} subtitle={updatedAt ? relative(new Date(updatedAt)) : undefined} />
         {snapshot?.trace_storage_ok === false ? <><Separator /><Row title="Trace storage" value="Unavailable" valueStyle={{ color: system.orange }} /></> : null}
         <Separator />
-        <Row title="Read All Accounts Now" onPress={() => refreshNow()} busy={settling} testID="refresh-now"
+        <Row title="Read All Accounts Now" onPress={() => refreshNow()} busy={settling} disabled={!writable} testID="refresh-now"
           accessibilityHint="Asks the hub to read every account's quota and sign-in now" />
       </Card>
       <SectionFooter>The hub also reads every account on its own every few minutes.</SectionFooter>
@@ -76,7 +77,7 @@ export default function HubScreen() {
                 <Text style={type.body}>Fable weekly limit</Text>
                 <Text style={type.footnote}>Shows Claude’s separate Fable limit and Fable resets</Text>
               </View>
-              <Switch value={showFable} onValueChange={(value) => hub.setShowFable(value)} trackColor={{ true: palette.brand }}
+              <Switch value={showFable} disabled={!writable} onValueChange={(value) => hub.setShowFable(value)} trackColor={{ true: palette.brand }}
                 accessibilityLabel="Show the Fable weekly limit" testID="switch-fable" />
             </View>
           </Card>

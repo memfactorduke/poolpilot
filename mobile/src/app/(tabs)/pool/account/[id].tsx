@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { ActionSheetIOS, Alert, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { HeaderButton } from '@/components/header';
-import { openSignIn, useTick } from '@/components/pool';
+import { ConnectionLine, openSignIn, useTick } from '@/components/pool';
 import { Button, Callout, Card, EmptyState, Pill, ProviderGlyph, QuotaBar, Row, SectionFooter, SectionHeader, Separator, StateChip, type } from '@/components/ui';
 import { useHub } from '@/lib/hub';
 import {
@@ -71,7 +71,7 @@ function stateCallout(account: Account, showFable: boolean, poolDown: boolean) {
 export default function AccountScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const hub = useHub();
-  const { snapshot, showFable, pending, refreshNow } = hub;
+  const { snapshot, showFable, pending, refreshNow, writable } = hub;
   const palette = usePalette();
   const [events, setEvents] = useState<AuthEvent[] | null | 'error'>(null);
   const [modelsOpen, setModelsOpen] = useState(false);
@@ -154,11 +154,12 @@ export default function AccountScreen() {
     <>
       <Stack.Screen options={{
         title: account.label,
-        headerRight: () => <HeaderButton symbol="ellipsis" label="More actions" onPress={moreMenu} testID="account-more" />,
+        headerRight: () => <HeaderButton symbol="ellipsis" label="More actions" onPress={moreMenu} disabled={!writable} testID="account-more" />,
       }} />
       <ScrollView contentInsetAdjustmentBehavior="automatic" style={{ backgroundColor: system.background }} contentContainerStyle={{ paddingBottom: 48 }}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={async () => { setRefreshing(true); try { await refreshNow(); await loadEvents(); } finally { setRefreshing(false); } }} />}
         testID="account-scroll">
+        <ConnectionLine problemsOnly />
         <View style={styles.hero}>
           <ProviderGlyph provider={account.provider} size={52} />
           <Text style={[type.title2, { textAlign: 'center', marginTop: 12 }]} numberOfLines={2} accessibilityRole="header">{account.label}</Text>
@@ -184,13 +185,13 @@ export default function AccountScreen() {
         {/* The one action this state calls for, up front. */}
         <View style={{ marginHorizontal: 16, marginTop: 14, gap: 10 }}>
           {canSignIn && ['signin', 'down'].includes(state) && !heldOut(account) ? (
-            <Button title="Sign In Again" symbol="key.fill" onPress={() => openSignIn(account)} testID="primary-signin" />
+            <Button title="Sign In Again" symbol="key.fill" disabled={!writable} onPress={() => openSignIn(account)} testID="primary-signin" />
           ) : null}
           {state === 'limit' && resets ? (
             <Button title={`Use Banked Reset (${resets.available})`} symbol="arrow.counterclockwise" busy={resetBusy === 'standard'}
-              disabled={Boolean(resetBusy)} onPress={confirmReset} testID="primary-reset" />
+              disabled={!writable || Boolean(resetBusy)} onPress={confirmReset} testID="primary-reset" />
           ) : null}
-          {state === 'paused' ? <Button title="Resume" symbol="play.fill" busy={pauseBusy} onPress={confirmPause} testID="primary-resume" /> : null}
+          {state === 'paused' ? <Button title="Resume" symbol="play.fill" busy={pauseBusy} disabled={!writable} onPress={confirmPause} testID="primary-resume" /> : null}
         </View>
 
         <SectionHeader title="Quota" />
@@ -219,7 +220,7 @@ export default function AccountScreen() {
               {resets ? (
                 <Row title={`Use Banked Reset`} subtitle={`${plural(resets.available, 'reset')} banked${toDate(resets.next_expiry) ? ` · next expires ${when(toDate(resets.next_expiry))}` : ''}`}
                   leading={<SymbolView name="arrow.counterclockwise.circle.fill" size={26} tintColor={palette.blue} />}
-                  onPress={confirmReset} busy={resetBusy === 'standard'} disabled={Boolean(resetBusy) || state === 'signin' || paused}
+                  onPress={confirmReset} busy={resetBusy === 'standard'} disabled={!writable || Boolean(resetBusy) || state === 'signin' || paused}
                   testID="action-reset" accessibilityHint="Asks before spending a reset" />
               ) : null}
               {fable && showFable ? (
@@ -228,7 +229,7 @@ export default function AccountScreen() {
                   <Row title="Use Fable Reset" subtitle={fableUseful ? `${plural(fable.available, 'reset')} · ${fableEffect(account)}` : fableEffect(account)}
                     numberOfLines={1}
                     leading={<SymbolView name="sparkles" size={24} tintColor={palette.indigo} />}
-                    onPress={confirmFable} busy={resetBusy === 'fable'} disabled={!fableUseful || Boolean(resetBusy) || state === 'signin' || paused}
+                    onPress={confirmFable} busy={resetBusy === 'fable'} disabled={!writable || !fableUseful || Boolean(resetBusy) || state === 'signin' || paused}
                     testID="action-fable-reset" />
                 </>
               ) : null}
@@ -236,7 +237,7 @@ export default function AccountScreen() {
                 <>
                   {resets || (fable && showFable) ? <Separator inset={56} /> : null}
                   <Row title="Sign In Again" subtitle="Refresh this account’s sign-in on the hub"
-                    leading={<SymbolView name="key.fill" size={22} tintColor={palette.brand} />} onPress={() => openSignIn(account)} testID="action-signin" />
+                    leading={<SymbolView name="key.fill" size={22} tintColor={palette.brand} />} disabled={!writable} onPress={() => openSignIn(account)} testID="action-signin" />
                 </>
               ) : null}
               {movable ? (
@@ -247,14 +248,14 @@ export default function AccountScreen() {
                       : account.provider === 'claude' ? 'Joins in its last 2 days before the weekly reset, or when regular accounts run out'
                         : 'Only takes work when regular accounts run out'}
                     leading={<SymbolView name={account.reserve ? 'tray.and.arrow.up.fill' : 'archivebox.fill'} size={22} tintColor={palette.indigo} />}
-                    onPress={() => hub.setReserve(account, !account.reserve)} busy={reserveBusy} testID="action-reserve" />
+                    disabled={!writable} onPress={() => hub.setReserve(account, !account.reserve)} busy={reserveBusy} testID="action-reserve" />
                 </>
               ) : null}
               <Separator inset={56} />
               <Row title={paused ? 'Resume' : 'Pause'} destructive={!paused}
                 subtitle={paused ? 'Put it back in rotation' : 'Stop sending it any requests'}
                 leading={<SymbolView name={paused ? 'play.circle.fill' : 'pause.circle.fill'} size={26} tintColor={paused ? palette.green : palette.red} />}
-                onPress={confirmPause} busy={pauseBusy} testID="action-pause" />
+                disabled={!writable} onPress={confirmPause} busy={pauseBusy} testID="action-pause" />
             </Card>
           </>
         ) : null}

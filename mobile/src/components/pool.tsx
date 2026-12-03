@@ -28,11 +28,12 @@ export function openSignIn(account: Account) {
   router.push({ pathname: '/sign-in', params: { account: account.id } });
 }
 
-export function ConnectionLine() {
+export function ConnectionLine({ problemsOnly = false }: { problemsOnly?: boolean }) {
   const { connection, connectionMessage, updatedAt, loading, settling, reload, snapshot } = useHub();
   const palette = usePalette();
   useTick();
   if (connection === 'ok' || connection === 'idle') {
+    if (problemsOnly) return null;
     const age = Date.now() - updatedAt;
     const proxyDown = snapshot && !snapshot.proxy_ok;
     return (
@@ -49,10 +50,11 @@ export function ConnectionLine() {
     : connection === 'unavailable' ? 'The hub is having trouble.' : 'Couldn’t read the hub.';
   const hint = connection === 'unreachable' ? 'Turn on Tailscale on this iPhone, then try again.'
     : connection === 'forbidden' ? 'Sign in to Tailscale with an account the hub allows.' : connectionMessage;
+  const stale = `${updatedAt ? ` Showing what it reported at ${clockTime(new Date(updatedAt))}.` : ''}${problemsOnly ? ' Changes are off until it answers.' : ''}`;
   return (
-    <View style={{ marginHorizontal: 16, marginTop: 4 }}>
+    <View style={{ marginHorizontal: 16, marginTop: 4, marginBottom: problemsOnly ? 8 : 0 }}>
       <Callout tone={connection === 'unreachable' ? 'warn' : 'bad'} symbol={connection === 'unreachable' ? 'wifi.slash' : 'exclamationmark.octagon.fill'}
-        title={title} text={`${hint}${updatedAt ? ` Showing what it reported at ${clockTime(new Date(updatedAt))}.` : ''}`} testID="connection-problem">
+        title={title} text={`${hint}${stale}`} testID="connection-problem">
         <Button title="Try again" kind="card" symbol="arrow.clockwise" busy={loading} onPress={() => reload()} testID="retry-connection" />
       </Callout>
     </View>
@@ -60,6 +62,7 @@ export function ConnectionLine() {
 }
 
 export function IssueBanner({ issue }: { issue: Issue }) {
+  const { writable } = useHub();
   const action = issue.action;
   const multiple = (issue.accounts?.length ?? 0) > 1;
   return (
@@ -73,13 +76,13 @@ export function IssueBanner({ issue }: { issue: Issue }) {
                 <Text style={type.headline} numberOfLines={1}>{account.label}</Text>
                 <Text style={type.footnote}>{providerInfo(account.provider).name}{since ? ` · since ${relative(since)}` : ''}</Text>
               </View>
-              <Button title="Sign in" kind="primary" style={{ minHeight: 38, paddingHorizontal: 14 }} onPress={() => openSignIn(account)}
+              <Button title="Sign in" kind="primary" disabled={!writable} style={{ minHeight: 38, paddingHorizontal: 14 }} onPress={() => openSignIn(account)}
                 testID={`issue-signin-${account.id}`} />
             </View>
           ))}
         </View>
       ) : action?.kind === 'signin' ? (
-        <Button title={`Sign in to ${action.account.label}`} symbol="key.fill" onPress={() => openSignIn(action.account)} testID={`issue-signin-${action.account.id}`} />
+        <Button title={`Sign in to ${action.account.label}`} symbol="key.fill" disabled={!writable} onPress={() => openSignIn(action.account)} testID={`issue-signin-${action.account.id}`} />
       ) : action?.kind === 'inspect' ? (
         <Button title={`Open ${action.account.label}`} kind="card" onPress={() => router.push(`/pool/account/${action.account.id}`)} />
       ) : action?.kind === 'models' ? (
@@ -102,12 +105,14 @@ export function PoolCard({ provider }: { provider: Provider }) {
   const levelColor_ = summary.level === 'down' ? palette.red : summary.level === 'degraded' ? palette.orange : palette.green;
   const refill = headline?.next ?? summary.windows.find((window) => window.next)?.next ?? null;
   // At the largest text sizes the ring and its bars stack, so neither has to squeeze.
-  const stacked = useWindowDimensions().fontScale > 1.4;
+  // From the accessibility text sizes up, the headline figure moves out of the ring into ordinary text, and the
+  // readiness pill drops under the provider name, so nothing has to squeeze.
+  const stacked = useWindowDimensions().fontScale > 1.3;
   return (
     <Card style={{ padding: 16 }}>
-      <View style={styles.poolHead}>
+      <View style={[styles.poolHead, stacked && { flexWrap: 'wrap', rowGap: 8 }]}>
         <ProviderGlyph provider={provider} size={30} />
-        <Text style={[type.headline, { flex: 1 }]}>{name}</Text>
+        <Text style={[type.headline, { flex: 1, minWidth: stacked ? '70%' : 0 }]}>{name}</Text>
         <View style={[styles.levelPill, { backgroundColor: `${levelColor_}22` }]}>
           <View style={[styles.liveDot, { backgroundColor: levelColor_ }]} />
           <Text style={[styles.levelText, { color: levelColor_ }]}>{levelText}</Text>
@@ -116,12 +121,22 @@ export function PoolCard({ provider }: { provider: Provider }) {
       {summary.windows.length ? (
         <View style={[styles.poolBody, stacked && { flexDirection: 'column', alignItems: 'stretch' }]}>
           {headline ? (
-            <View style={stacked ? { alignItems: 'center' } : undefined}><Ring left={headline.left} size={stacked ? 120 : 86} stroke={9}>
-              <Text style={[styles.ringValue, type.number]}>{Math.round(headline.left)}%</Text>
-              <Text style={styles.ringLabel}>{headline.name === 'Weekly' ? 'week left' : 'left'}</Text>
-            </Ring></View>
+            stacked ? (
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 14 }}
+                accessible accessibilityLabel={`${Math.round(headline.left)}% of ${headline.name === 'Weekly' ? 'the weekly quota' : 'quota'} left across the pool`}>
+                <Ring left={headline.left} size={44} stroke={6} />
+                <Text style={[type.title2, type.number, { flex: 1 }]}>
+                  {Math.round(headline.left)}%<Text style={[type.subhead, { fontWeight: '400' }]}> of {headline.name === 'Weekly' ? 'weekly quota' : 'quota'} left</Text>
+                </Text>
+              </View>
+            ) : (
+              <Ring left={headline.left} size={86} stroke={9}>
+                <Text style={[styles.ringValue, type.number]} maxFontSizeMultiplier={1.3}>{Math.round(headline.left)}%</Text>
+                <Text style={styles.ringLabel} maxFontSizeMultiplier={1.3}>{headline.name === 'Weekly' ? 'week left' : 'left'}</Text>
+              </Ring>
+            )
           ) : null}
-          <View style={{ flex: 1, gap: 10 }}>
+          <View style={{ flex: stacked ? 0 : 1, gap: 10 }}>
             {others.map((window) => (
               <View key={window.name} accessible accessibilityLabel={`${windowTitle(window.name)}: ${Math.round(window.left)}% left across the pool`}>
                 <View style={styles.windowLine}>

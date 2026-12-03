@@ -29,6 +29,8 @@ interface HubContextValue {
   loading: boolean;
   settling: boolean;
   showFable: boolean;
+  /** False while the hub is unreachable or refusing this device: changes are disabled until it answers again. */
+  writable: boolean;
   pending: Record<string, string>;
   connect: (hub: string) => Promise<Snapshot>;
   disconnect: () => Promise<void>;
@@ -381,7 +383,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
 
   const value = useMemo<HubContextValue>(() => ({
     ready, hub, snapshot, stats, updatedAt, connection, connectionMessage, loading, settling: settlingCount > 0, showFable,
-    pending, connect, disconnect, reload, refreshNow, settle, setPaused, setReserve, spendReset, setModel, setShowFable,
+    writable: connection === 'ok' || connection === 'idle', pending, connect, disconnect, reload, refreshNow, settle, setPaused, setReserve, spendReset, setModel, setShowFable,
     setFallback, history, request,
   }), [ready, hub, snapshot, stats, updatedAt, connection, connectionMessage, loading, settlingCount, showFable, pending,
     connect, disconnect, reload, refreshNow, settle, setPaused, setReserve, spendReset, setModel, setShowFable, setFallback,

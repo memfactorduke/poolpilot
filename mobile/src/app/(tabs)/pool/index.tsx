@@ -11,7 +11,7 @@ import { accountsOf, issues, providerInfo, providers, sortAccounts } from '@/lib
 import { system } from '@/lib/theme';
 
 export default function PoolScreen() {
-  const { snapshot, stats, showFable, refreshNow, connection } = useHub();
+  const { snapshot, stats, showFable, refreshNow, connection, writable } = useHub();
   const [refreshing, setRefreshing] = useState(false);
   const list = useMemo(() => issues(snapshot, stats, showFable), [snapshot, stats, showFable]);
   // Critical problems lead the screen. Below them, sign-in and unavailable accounts each get one banner; the
@@ -28,7 +28,7 @@ export default function PoolScreen() {
   return (
     <>
       <Stack.Screen options={{
-        headerRight: () => <HeaderButton symbol="plus" label="Add account" onPress={() => router.push('/add-account')} testID="add-account" />,
+        headerRight: () => <HeaderButton symbol="plus" label="Add account" onPress={() => router.push('/add-account')} disabled={!writable} testID="add-account" />,
       }} />
       <ScrollView contentInsetAdjustmentBehavior="automatic" style={{ backgroundColor: system.background }}
         contentContainerStyle={{ paddingBottom: 40 }} testID="pool-scroll"

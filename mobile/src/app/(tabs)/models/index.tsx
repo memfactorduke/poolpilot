@@ -3,6 +3,7 @@ import { useMemo, useRef, useState } from 'react';
 import { RefreshControl, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import SegmentedControl from '@/components/segmented';
 
+import { ConnectionLine } from '@/components/pool';
 import { Card, EmptyState, Pill, ProviderGlyph, SectionFooter, SectionHeader, Separator, type } from '@/components/ui';
 import { useHub } from '@/lib/hub';
 import { canServeUltrafast, hasFastTier, modelAvailability, providerInfo, providers, ultrafastAccounts } from '@/lib/model';
@@ -13,7 +14,7 @@ const FILTERS = ['All', 'On', 'Off'] as const;
 
 export default function ModelsScreen() {
   const hub = useHub();
-  const { snapshot, pending, showFable, refreshNow } = hub;
+  const { snapshot, pending, showFable, refreshNow, writable } = hub;
   const palette = usePalette();
   const [filter, setFilter] = useState<(typeof FILTERS)[number]>('All');
   const [search, setSearch] = useState('');
@@ -57,6 +58,7 @@ export default function ModelsScreen() {
       <ScrollView contentInsetAdjustmentBehavior="automatic" style={{ backgroundColor: system.background }} contentContainerStyle={{ paddingBottom: 40 }}
         keyboardDismissMode="on-drag" testID="models-scroll"
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={async () => { setRefreshing(true); try { await refreshNow(); } finally { setRefreshing(false); } }} />}>
+        <ConnectionLine problemsOnly />
         <View style={{ marginHorizontal: 16, marginTop: 8 }}>
           <SegmentedControl values={[...FILTERS]} selectedIndex={FILTERS.indexOf(filter)}
             onChange={(index) => { kept.current.clear(); setFilter(FILTERS[index]); }} testID="models-filter" />
@@ -100,7 +102,7 @@ export default function ModelsScreen() {
                             ) : null}
                           </View>
                         </View>
-                        <Switch value={value} onValueChange={(next) => toggle(provider, model, next)} disabled={Boolean(pending[key])}
+                        <Switch value={value} onValueChange={(next) => toggle(provider, model, next)} disabled={!writable || Boolean(pending[key])}
                           trackColor={{ true: palette.brand }} accessibilityLabel={`${model.display_name || id} on every device`} testID={`switch-${id}`} />
                       </View>
                     </View>
@@ -116,7 +118,7 @@ export default function ModelsScreen() {
                         <Text style={type.body}>Ultrafast fallback</Text>
                         <Text style={type.footnote}>When {seats.join(' and ')} can’t take it, run as Fast instead of rejecting</Text>
                       </View>
-                      <Switch value={pending.fallback ? pending.fallback === 'on' : fallbackOn} disabled={!policy.editable || Boolean(pending.fallback)}
+                      <Switch value={pending.fallback ? pending.fallback === 'on' : fallbackOn} disabled={!writable || !policy.editable || Boolean(pending.fallback)}
                         onValueChange={(next) => hub.setFallback(next)} trackColor={{ true: palette.brand }} accessibilityLabel="Ultrafast fallback" testID="switch-fallback" />
                     </View>
                   </Card>

@@ -15,14 +15,14 @@ export const largeHeader = {
   contentStyle: { backgroundColor: system.background as unknown as string },
 } as const;
 
-export function HeaderButton({ symbol, label, onPress, busy, testID }: {
-  symbol: SFSymbol; label: string; onPress: () => void; busy?: boolean; testID?: string;
+export function HeaderButton({ symbol, label, onPress, busy, disabled, testID }: {
+  symbol: SFSymbol; label: string; onPress: () => void; busy?: boolean; disabled?: boolean; testID?: string;
 }) {
   const palette = usePalette();
   return (
-    <Pressable onPress={() => { Haptics.selectionAsync().catch(() => {}); onPress(); }} disabled={busy} hitSlop={10}
-      accessibilityRole="button" accessibilityLabel={label} testID={testID}
-      style={({ pressed }) => ({ width: 36, height: 36, alignItems: 'center', justifyContent: 'center', opacity: pressed ? 0.5 : 1 })}>
+    <Pressable onPress={() => { Haptics.selectionAsync().catch(() => {}); onPress(); }} disabled={busy || disabled} hitSlop={10}
+      accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled: Boolean(busy || disabled) }} testID={testID}
+      style={({ pressed }) => ({ width: 36, height: 36, alignItems: 'center', justifyContent: 'center', opacity: disabled ? 0.35 : pressed ? 0.5 : 1 })}>
       {busy ? <ActivityIndicator /> : <SymbolView name={symbol} size={20} tintColor={palette.brand} weight="medium" />}
     </Pressable>
   );
