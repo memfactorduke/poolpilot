@@ -243,7 +243,9 @@ export default function AccountScreen() {
                 <>
                   <Separator inset={56} />
                   <Row title={account.reserve ? 'Move to Regular Pool' : 'Move to Reserve'}
-                    subtitle={account.reserve ? 'Takes work in turn with the other regular accounts' : 'Only takes work when regular accounts run out'}
+                    subtitle={account.reserve ? 'Takes work in turn with the other regular accounts'
+                      : account.provider === 'claude' ? 'Joins in its last 2 days before the weekly reset, or when regular accounts run out'
+                        : 'Only takes work when regular accounts run out'}
                     leading={<SymbolView name={account.reserve ? 'tray.and.arrow.up.fill' : 'archivebox.fill'} size={22} tintColor={palette.indigo} />}
                     onPress={() => hub.setReserve(account, !account.reserve)} busy={reserveBusy} testID="action-reserve" />
                 </>

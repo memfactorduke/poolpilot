@@ -133,7 +133,7 @@ export function PoolCard({ provider }: { provider: Provider }) {
             ))}
             {refill ? (
               <Text style={[type.footnote, { lineHeight: 18 }]} numberOfLines={2}>
-                Next refill: <Text style={{ color: system.label, fontWeight: '600' }}>{refill.account.label}</Text> {returnPhrase(refill.window.reset!)}
+                {refill.window.name === 'Weekly' ? 'Next weekly refill' : `Next ${refill.window.name === 'Session' ? '5-hour' : refill.window.name} refill`}: <Text style={{ color: system.label, fontWeight: '600' }}>{refill.account.label}</Text> {returnPhrase(refill.window.reset!)}
               </Text>
             ) : !others.length ? <Text style={type.footnote}>Every window is full.</Text> : null}
           </View>

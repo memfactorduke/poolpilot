@@ -1,4 +1,4 @@
-import { router, Stack, useLocalSearchParams } from 'expo-router';
+import { router, Stack, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActionSheetIOS, ActivityIndicator, Pressable, RefreshControl, SectionList, StyleSheet, Switch, Text, View } from 'react-native';
@@ -63,6 +63,20 @@ export default function SignInsScreen() {
     load(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [account]);
+
+  // Coming back to the tab, or the hub finishing a sign-in, re-reads the newest page so recent events show at once.
+  const lastSignIn = useMemo(() => Math.max(0, ...(snapshot?.accounts ?? []).map((row) => Number(row.auth?.last_sign_in_at ?? 0))), [snapshot]);
+  const accountCount = snapshot?.accounts.length ?? 0;
+  const firstFocus = useRef(true);
+  useFocusEffect(useCallback(() => {
+    if (firstFocus.current) { firstFocus.current = false; return; }
+    load(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [account]));
+  useEffect(() => {
+    if (!firstFocus.current) load(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastSignIn, accountCount]);
 
   const accounts = useMemo(() => sortAccounts((snapshot?.accounts ?? []).filter((row) => SIGN_IN_PROVIDERS.includes(row.provider))), [snapshot]);
   const selected = accounts.find((row) => row.id === account) ?? null;
