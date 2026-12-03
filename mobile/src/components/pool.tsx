@@ -10,7 +10,7 @@ import { Button, Callout, Card, ProviderGlyph, SectionFooter, SectionHeader, Quo
 import type { AttentionRow } from '@/lib/attention';
 import { useHub } from '@/lib/hub';
 import {
-  accountState, bankedResets, clockTime, fableResets, heldOut, isFable, planName, plural, pool, providerInfo, quotaWindows, relative,
+  accountsOf, accountState, bankedResets, clockTime, fableResets, heldOut, isFable, planName, plural, pool, providerInfo, quotaWindows, relative,
   returnPhrase, WINDOW_ORDER, windowTitle, type Issue,
 } from '@/lib/model';
 import { levelColor, stateColor, system, usePalette } from '@/lib/theme';
@@ -221,7 +221,7 @@ export function PoolCard({ provider, heldOut: held = [] }: { provider: Provider;
 }
 
 export function AccountRow({ account, last }: { account: Account; last?: boolean }) {
-  const { showFable, pending } = useHub();
+  const { snapshot, showFable, pending } = useHub();
   const palette = usePalette();
   const state = accountState(account, showFable);
   const windows = quotaWindows(account, showFable);
@@ -241,9 +241,11 @@ export function AccountRow({ account, last }: { account: Account; last?: boolean
     resets ? plural(resets.available, 'reset') : null,
     fable ? plural(fable.available, 'Fable reset') : null,
   ].filter(Boolean) as string[];
-  // Both columns are always laid out, so bars line up and compare down the list. A Codex account (weekly only) fills
-  // the weekly column and leaves the 5-hour one empty.
-  const columns = ['Session', 'Weekly'].map((name) => main.find((window) => window.name === name) ?? null);
+  // Every row of a provider lays out the same columns (the main windows any of its accounts report), so bars line up
+  // and compare down the list.
+  const names = WINDOW_ORDER.filter((name) => accountsOf(snapshot, account.provider)
+    .some((row) => quotaWindows(row, showFable).some((window) => window.name === name)));
+  const columns = names.map((name) => main.find((window) => window.name === name) ?? null);
   const showBars = main.length > 0 && state !== 'signin';
   return (
     <>
