@@ -34,7 +34,7 @@ export default function ModelsScreen() {
         if (filter === 'Off' && model.enabled && !kept.current.has(key)) return false;
         if (term && ![id, model.display_name ?? ''].join(' ').toLowerCase().includes(term)) return false;
         return true;
-      }).sort((a, b) => Number(b.enabled) - Number(a.enabled));
+      });
       return { provider, models, total: snapshot?.models?.[provider]?.length ?? 0, on: (snapshot?.models?.[provider] ?? []).filter((m) => m.enabled).length };
     });
   }, [snapshot, filter, search]);

@@ -5,7 +5,7 @@ import Animated, { FadeIn } from 'react-native-reanimated';
 
 import { HeaderButton } from '@/components/header';
 import { AccountRow, ConnectionLine, IssueBanner, PoolCard } from '@/components/pool';
-import { Card, EmptyState, SectionHeader, type } from '@/components/ui';
+import { Button, Card, EmptyState, SectionHeader, type } from '@/components/ui';
 import { useHub } from '@/lib/hub';
 import { accountsOf, issues, providerInfo, providers, sortAccounts } from '@/lib/model';
 import { system } from '@/lib/theme';
@@ -38,7 +38,9 @@ export default function PoolScreen() {
           connection === 'ok' || connection === 'idle' ? <EmptyState symbol="hourglass" title="Reading the hub…" /> : null
         ) : !snapshot.accounts.length ? (
           <EmptyState symbol="person.2.badge.plus" title="No accounts yet"
-            text="Add a Codex or Claude account and the hub shares it with every device on your tailnet." />
+            text="Add a Codex or Claude account and the hub shares it with every device on your tailnet.">
+            <Button title="Add Account" symbol="plus" onPress={() => router.push('/add-account')} testID="empty-add-account" />
+          </EmptyState>
         ) : (
           <Animated.View entering={FadeIn.duration(220)}>
             {banners.length ? (

@@ -222,7 +222,7 @@ export default function SignInScreen() {
         <View style={{ flex: 1 }}>
           <View style={styles.webWrap}>
             <WebView source={{ uri: session.url }} style={{ flex: 1 }} incognito sharedCookiesEnabled={false} testID="signin-webview"
-              onLoadEnd={() => setPageLoading(false)}
+              onLoadEnd={() => setTimeout(() => setPageLoading(false), 350)}
               onShouldStartLoadWithRequest={(request) => {
                 if (isCallback(request.url, provider)) {
                   relay(request.url);

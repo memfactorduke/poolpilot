@@ -14,7 +14,7 @@ export default function TabsLayout() {
       <NativeTabs.Trigger name="pool">
         <NativeTabs.Trigger.Label>Pool</NativeTabs.Trigger.Label>
         <NativeTabs.Trigger.Icon sf={{ default: 'square.stack.3d.up', selected: 'square.stack.3d.up.fill' }} />
-        <NativeTabs.Trigger.Badge hidden={!urgent}>{String(urgent)}</NativeTabs.Trigger.Badge>
+        {urgent ? <NativeTabs.Trigger.Badge>{String(urgent)}</NativeTabs.Trigger.Badge> : null}
       </NativeTabs.Trigger>
       <NativeTabs.Trigger name="models">
         <NativeTabs.Trigger.Label>Models</NativeTabs.Trigger.Label>

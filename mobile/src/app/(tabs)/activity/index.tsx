@@ -99,7 +99,7 @@ export default function SignInsScreen() {
         <View style={[styles.filterRow, { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: system.separator as unknown as string }]}>
           <View style={{ flex: 1 }}>
             <Text style={type.body}>Routine token updates</Text>
-            <Text style={type.footnote}>{showTokens ? 'Shown' : hiddenCount ? `${hiddenCount} hidden on this page` : 'Hidden'}</Text>
+            <Text style={type.footnote}>{showTokens ? 'Shown' : hiddenCount ? `${hiddenCount.toLocaleString()} hidden` : 'Hidden'}</Text>
           </View>
           <Switch value={showTokens} onValueChange={setShowTokens} trackColor={{ true: palette.brand }} accessibilityLabel="Show routine token updates" testID="history-tokens" />
         </View>

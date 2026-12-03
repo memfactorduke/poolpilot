@@ -203,7 +203,7 @@ export function Button({ title, onPress, symbol, kind = 'primary', busy, disable
       onPress={() => { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {}); onPress(); }}
       style={({ pressed }) => [styles.button, { backgroundColor: background, opacity: disabled ? 0.45 : pressed ? 0.75 : 1 }, style]}>
       {busy ? <ActivityIndicator color={foreground} /> : symbol ? <SymbolView name={symbol} size={17} weight="semibold" tintColor={foreground} /> : null}
-      <Text style={[styles.buttonText, { color: foreground }]} numberOfLines={1}>{title}</Text>
+      <Text style={[styles.buttonText, { color: foreground }]} numberOfLines={3}>{title}</Text>
     </Pressable>
   );
 }
@@ -258,8 +258,8 @@ const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', minHeight: 48, paddingHorizontal: 16, paddingVertical: 11, gap: 12 },
   rowLeading: { alignItems: 'center', justifyContent: 'center' },
   rowMain: { flex: 1, minWidth: 0 },
-  button: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, minHeight: 50, borderRadius: 14, paddingHorizontal: 18, borderCurve: 'continuous' },
-  buttonText: { fontSize: 17, fontWeight: '600', letterSpacing: -0.3 },
+  button: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, minHeight: 50, borderRadius: 14, paddingHorizontal: 18, paddingVertical: 10, borderCurve: 'continuous' },
+  buttonText: { fontSize: 17, fontWeight: '600', letterSpacing: -0.3, textAlign: 'center', flexShrink: 1 },
   callout: { borderRadius: 18, padding: 14, borderCurve: 'continuous' },
   empty: { alignItems: 'center', paddingHorizontal: 32, paddingVertical: 48 },
   emptyIcon: { width: 68, height: 68, borderRadius: 22, alignItems: 'center', justifyContent: 'center', marginBottom: 16 },
