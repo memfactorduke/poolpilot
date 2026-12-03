@@ -37,7 +37,7 @@ export default function PoolScreen() {
         ) : !snapshot.accounts.length ? (
           <EmptyState symbol="person.2.badge.plus" title="No accounts yet"
             text="Add a Codex or Claude account and the hub shares it with every device on your tailnet.">
-            <Button title="Add Account" symbol="plus" onPress={() => router.push('/add-account')} testID="empty-add-account" />
+            <Button title="Add Account" symbol="plus" disabled={!writable} onPress={() => router.push('/add-account')} testID="empty-add-account" />
           </EmptyState>
         ) : (
           <Animated.View entering={FadeIn.duration(220)}>

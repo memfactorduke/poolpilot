@@ -61,21 +61,21 @@ export default function SignInsScreen() {
   useEffect(() => {
     setState('loading');
     setEvents([]);
-    load(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [account]);
 
   // Coming back to the tab, or the hub finishing a sign-in, re-reads the newest page so recent events show at once.
   const lastSignIn = useMemo(() => Math.max(0, ...(snapshot?.accounts ?? []).map((row) => Number(row.auth?.last_sign_in_at ?? 0))), [snapshot]);
   const accountCount = snapshot?.accounts.length ?? 0;
-  const firstFocus = useRef(true);
+  // Every visit re-reads the newest page (tabs can be mounted long before they're first shown), and so does a
+  // finished sign-in while the tab is open.
+  const mounted = useRef(false);
   useFocusEffect(useCallback(() => {
-    if (firstFocus.current) { firstFocus.current = false; return; }
     load(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [account]));
   useEffect(() => {
-    if (!firstFocus.current) load(false);
+    if (mounted.current) load(false);
+    mounted.current = true;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lastSignIn, accountCount]);
 

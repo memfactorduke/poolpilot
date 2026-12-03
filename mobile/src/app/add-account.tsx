@@ -1,6 +1,6 @@
 import { router } from 'expo-router';
 import { useState } from 'react';
-import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SymbolView } from 'expo-symbols';
 
 import { Button, ProviderGlyph, type } from '@/components/ui';
@@ -13,7 +13,7 @@ const CHOICES = [
 ] as const;
 
 export default function AddAccountSheet() {
-  const { snapshot } = useHub();
+  const { snapshot, writable } = useHub();
   const palette = usePalette();
   const [provider, setProvider] = useState<'codex' | 'claude'>('codex');
   const [label, setLabel] = useState('');
@@ -21,15 +21,16 @@ export default function AddAccountSheet() {
   const taken = Boolean(name) && (snapshot?.accounts ?? []).some((row) => row.provider === provider && row.label.toLowerCase() === name.toLowerCase());
 
   const go = () => {
-    if (!name) return;
+    if (!name || !writable) return;
     router.replace({ pathname: '/sign-in', params: { provider, label: name } });
   };
 
   return (
-    // A form sheet sizes itself from its content, so the root view doesn't stretch (flex: 1 renders it blank).
-    <View style={[styles.page, { backgroundColor: system.background }]}>
+    // A full-height sheet that scrolls, so the form stays reachable at every text size and above the keyboard.
+    <ScrollView style={{ flex: 1, backgroundColor: system.background }} contentContainerStyle={styles.page}
+      keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets keyboardDismissMode="interactive">
         <View style={styles.head}>
-          <Text style={type.title2} accessibilityRole="header">Add an account</Text>
+          <Text style={[type.title2, { flex: 1 }]} accessibilityRole="header">Add an account</Text>
           <Pressable onPress={() => router.back()} hitSlop={10} accessibilityRole="button" accessibilityLabel="Close" testID="close-add">
             <View style={[styles.close, { backgroundColor: system.fill }]}>
               <SymbolView name="xmark" size={13} weight="bold" tintColor={system.secondaryLabel as unknown as string} />
@@ -67,14 +68,17 @@ export default function AddAccountSheet() {
           {taken ? `A ${provider === 'codex' ? 'Codex' : 'Claude'} account is already called “${name}”. Signing in to the same account only refreshes it.`
             : 'Only you see this name, in the app, the dashboard and the menu.'}
         </Text>
-        <Button title="Continue to Sign-In" symbol="arrow.right" disabled={!name} onPress={go} style={{ marginTop: 24 }} testID="continue-add" />
-    </View>
+        {!writable ? (
+          <Text style={[type.footnote, { marginTop: 18, color: palette.red }]}>The hub isn’t answering this iPhone, so accounts can’t be added right now.</Text>
+        ) : null}
+        <Button title="Continue to Sign-In" symbol="arrow.right" disabled={!name || !writable} onPress={go} style={{ marginTop: 24 }} testID="continue-add" />
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
   page: { padding: 22, paddingTop: 26, paddingBottom: 34 },
-  head: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  head: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   close: { width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center' },
   choice: {
     flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14, borderRadius: 18, backgroundColor: system.card, borderWidth: 2,

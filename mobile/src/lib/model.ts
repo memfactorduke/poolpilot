@@ -389,7 +389,7 @@ export function historyEvent(event: AuthEvent) {
   return labels[event.event] || event.event;
 }
 
-export const SOURCES: Record<string, string> = { native: 'Mac app', menu: 'Mac menu', web: 'Web UI', proxy: 'Proxy' };
+export const SOURCES: Record<string, string> = { native: 'Mac app', menu: 'Mac menu', web: 'Web or iPhone', proxy: 'Proxy' };
 
 export function isTokenUpdate(event: AuthEvent) {
   return event.action === 'observation' && !['sign_in_required', 'sign_in_restored'].includes(event.event);

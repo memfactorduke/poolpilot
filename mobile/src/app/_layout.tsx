@@ -20,7 +20,7 @@ function Root() {
       <Stack.Screen name="+not-found" options={{ headerShown: false, animation: 'none' }} />
       <Stack.Protected guard={Boolean(hub)}>
         <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-        <Stack.Screen name="add-account" options={{ presentation: 'formSheet', headerShown: false, sheetAllowedDetents: [0.62, 1], sheetGrabberVisible: true, sheetCornerRadius: 28 }} />
+        <Stack.Screen name="add-account" options={{ presentation: 'modal', headerShown: false }} />
         <Stack.Screen name="sign-in" options={{ presentation: 'modal', headerShown: false, gestureEnabled: false }} />
       </Stack.Protected>
       <Stack.Protected guard={!hub}>
