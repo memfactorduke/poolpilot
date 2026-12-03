@@ -14,7 +14,7 @@ import Animated, { FadeIn, ZoomIn } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 
-import { Button, Callout, ProviderGlyph, Ring, type } from '@/components/ui';
+import { Button, Callout, ProviderGlyph, Ring, type, useLargeText } from '@/components/ui';
 import { useHub } from '@/lib/hub';
 import { providerInfo } from '@/lib/model';
 import { system, usePalette } from '@/lib/theme';
@@ -121,7 +121,12 @@ export default function SignInScreen() {
           Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
           go('complete', state.duplicate
             ? `This account is already in the pool as ${state.label}. Its sign-in was refreshed; no new account was added.`
-            : `${state.label || label} is ready on all your connected devices.`);
+            : (() => {
+              const name = state.label || label;
+              const row = hub.snapshot?.accounts.find((account) => account.id === (state.account_id ?? params.account));
+              if (row && !row.enabled) return `${name} is signed in again. It’s still paused: resume it to put it back in the pool.`;
+              return adding ? `${name} is ready on all your connected devices.` : `${name} is signed in again and back in the pool.`;
+            })());
           hub.refreshNow();
         } else {
           Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
@@ -139,7 +144,7 @@ export default function SignInScreen() {
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [session, stage, hub, label]);
+  }, [session, stage, hub, label, adding, params.account]);
 
   const relay = useCallback(async (url: string) => {
     const current = sessionRef.current;
@@ -192,6 +197,7 @@ export default function SignInScreen() {
 
   const remaining = Math.max(0, Math.ceil((deadline - now) / 1000));
   const left = duration ? Math.min(100, (remaining / duration) * 100) : 0;
+  const large = useLargeText();
   const title = adding ? `Add ${label}` : `Sign in to ${label}`;
 
   return (
@@ -200,18 +206,18 @@ export default function SignInScreen() {
         <Pressable onPress={close} hitSlop={10} accessibilityRole="button" testID="signin-close" disabled={stage === 'complete'}
           style={{ opacity: stage === 'complete' ? 0 : 1 }}
           accessibilityLabel={stage === 'complete' ? 'Done' : stage === 'verifying' || stage === 'error' ? 'Close' : 'Cancel sign-in'}>
-          <Text style={[styles.barButton, { color: palette.brand }, stage === 'complete' && { fontWeight: '600' }]}>
+          <Text style={[styles.barButton, { color: palette.brand }, stage === 'complete' && { fontWeight: '600' }]} maxFontSizeMultiplier={1.4} numberOfLines={1}>
             {stage === 'complete' ? 'Done' : stage === 'verifying' || stage === 'error' ? 'Close' : 'Cancel'}
           </Text>
         </Pressable>
         <View style={styles.barTitle}>
           <ProviderGlyph provider={provider} size={22} />
-          <Text style={[type.headline, { flexShrink: 1 }]} numberOfLines={1} ellipsizeMode="middle">{title}</Text>
+          {large ? null : <Text style={[type.headline, { flexShrink: 1 }]} numberOfLines={1} ellipsizeMode="middle">{title}</Text>}
         </View>
         <View style={{ width: 56, alignItems: 'flex-end' }}>
           {['browser', 'safari'].includes(stage) && deadline ? (
             <Ring left={left} size={28} stroke={3} color={remaining < 60 ? palette.orange : palette.brand}>
-              <Text style={styles.ringText} accessibilityLabel={`${Math.floor(remaining / 60)} minutes ${remaining % 60} seconds left to sign in`}>
+              <Text style={styles.ringText} maxFontSizeMultiplier={1} accessibilityLabel={`${Math.floor(remaining / 60)} minutes ${remaining % 60} seconds left to sign in`}>
                 {remaining >= 60 ? `${Math.ceil(remaining / 60)}m` : `${remaining}s`}
               </Text>
             </Ring>
@@ -219,6 +225,7 @@ export default function SignInScreen() {
         </View>
       </View>
 
+      {large ? <Text style={[type.headline, { paddingHorizontal: 16, paddingBottom: 8 }]} accessibilityRole="header">{title}</Text> : null}
       {stage === 'browser' && session?.url ? (
         <View style={{ flex: 1 }}>
           <View style={styles.webWrap}>
@@ -239,11 +246,13 @@ export default function SignInScreen() {
             {pageLoading ? <View style={styles.webLoading}><ActivityIndicator /></View> : null}
           </View>
           <View style={[styles.footer, { paddingBottom: insets.bottom + 10 }]}>
-            <Text style={[type.footnote, { flex: 1, lineHeight: 17 }]}>
-              Sign in with {company}. Google or Apple sign-in not working here?
-            </Text>
+            {large ? <View style={{ flex: 1 }} /> : (
+              <Text style={[type.footnote, { flex: 1, lineHeight: 17 }]}>
+                Sign in with {company}. Google or Apple sign-in not working here?
+              </Text>
+            )}
             <Pressable onPress={openSafari} hitSlop={8} accessibilityRole="button" testID="use-safari">
-              <Text style={{ color: palette.brand, fontWeight: '600', fontSize: 15 }}>Use Safari</Text>
+              <Text style={{ color: palette.brand, fontWeight: '600', fontSize: 15 }} maxFontSizeMultiplier={1.6}>{large ? 'Not working? Use Safari' : 'Use Safari'}</Text>
             </Pressable>
           </View>
         </View>

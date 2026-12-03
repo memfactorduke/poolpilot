@@ -135,6 +135,6 @@ export default function ModelsScreen() {
 
 const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingVertical: 12 },
-  id: { fontSize: 12, fontFamily: 'Menlo', color: system.tertiaryLabel },
+  id: { fontSize: 12, fontFamily: 'Menlo', color: system.secondaryLabel },
   tags: { flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 2 },
 });
