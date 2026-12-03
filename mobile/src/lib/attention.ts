@@ -78,5 +78,5 @@ export function attention(snapshot: Snapshot | null, stats: Stats | null, showFa
     return `${providerInfo(provider).name} is serving on ${summary.ready.length} of ${plural(summary.regular.length, 'regular account')}.`;
   }).join(' ') : null;
 
-  return { critical, rows, effect, heldOut: held, count: critical.length + rows.filter((row) => row.tone === 'bad').length };
+  return { critical, rows, effect, heldOut: held, count: critical.length + rows.filter((row) => row.tone === 'bad' || row.key.startsWith('limit-')).length };
 }

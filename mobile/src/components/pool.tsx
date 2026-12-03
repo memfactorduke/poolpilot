@@ -155,7 +155,6 @@ export function PoolCard({ provider, heldOut: held = [] }: { provider: Provider;
     : `${summary.ready.length} of ${summary.regular.length} ready`;
   const levelColor_ = proxyDown || summary.level === 'down' ? palette.red : summary.level === 'degraded' ? palette.orange : palette.green;
   const refill = headline?.next ?? summary.windows.find((window) => window.next)?.next ?? null;
-  // At the largest text sizes the ring and its bars stack, so neither has to squeeze.
   // From the accessibility text sizes up, the headline figure moves out of the ring into ordinary text, and the
   // readiness pill drops under the provider name, so nothing has to squeeze.
   const stacked = useWindowDimensions().fontScale > 1.3;
@@ -170,7 +169,7 @@ export function PoolCard({ provider, heldOut: held = [] }: { provider: Provider;
         </View>
       </View>
       {summary.windows.length ? (
-        <View style={[styles.poolBody, stacked && { flexDirection: 'column', alignItems: 'stretch' }]}>
+        <View key={stacked ? 'stacked' : 'row'} style={[styles.poolBody, stacked && { flexDirection: 'column', alignItems: 'stretch' }]}>
           {headline ? (
             stacked ? (
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 14 }}
@@ -182,12 +181,12 @@ export function PoolCard({ provider, heldOut: held = [] }: { provider: Provider;
               </View>
             ) : (
               <Ring left={headline.left} size={86} stroke={9}>
-                <Text style={[styles.ringValue, type.number]} maxFontSizeMultiplier={1.3}>{Math.round(headline.left)}%</Text>
-                <Text style={styles.ringLabel} maxFontSizeMultiplier={1.3}>{headline.name === 'Weekly' ? 'week left' : 'left'}</Text>
+                <Text style={[styles.ringValue, type.number]} maxFontSizeMultiplier={1.15}>{Math.round(headline.left)}%</Text>
+                <Text style={styles.ringLabel} maxFontSizeMultiplier={1.15}>{headline.name === 'Weekly' ? 'week left' : 'left'}</Text>
               </Ring>
             )
           ) : null}
-          <View style={{ flex: stacked ? 0 : 1, gap: 10 }}>
+          <View style={stacked ? { gap: 10 } : { flex: 1, flexShrink: 1, minWidth: 0, gap: 10 }}>
             {others.map((window) => (
               <View key={window.name} accessible accessibilityLabel={`${windowTitle(window.name)}: ${Math.round(window.left)}% left across the pool`}>
                 <View style={styles.windowLine}>
@@ -308,7 +307,7 @@ const styles = StyleSheet.create({
   levelText: { fontSize: 13, fontWeight: '600' },
   poolBody: { flexDirection: 'row', alignItems: 'center', gap: 18, marginTop: 16 },
   ringValue: { fontSize: 22, fontWeight: '700', color: system.label, letterSpacing: -0.5 },
-  ringLabel: { fontSize: 11, color: system.secondaryLabel, marginTop: -2 },
+  ringLabel: { fontSize: 11, color: system.secondaryLabel, marginTop: 0 },
   windowLine: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 8, marginBottom: 5 },
   accountRow: { paddingHorizontal: 16, paddingVertical: 12, gap: 4 },
   accountTop: { flexDirection: 'row', alignItems: 'center', gap: 12 },

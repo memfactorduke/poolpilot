@@ -48,7 +48,7 @@ export default function ConnectScreen() {
       setProblem(failure.kind === 'unreachable' || failure.kind === 'timeout'
         ? { title: 'Can’t reach that address.', text: 'Check that Tailscale is on for this iPhone and the address includes the dashboard’s port (usually 8319).' }
         : failure.kind === 'forbidden'
-          ? { title: 'The hub turned this iPhone away.', text: 'Sign in to Tailscale on this iPhone with an account listed in the hub’s allowed_tailscale_users.' }
+          ? { title: 'The hub turned this iPhone away.', text: 'Sign in to Tailscale on this iPhone with an account the hub allows (its list of allowed Tailscale users).' }
           : { title: 'Couldn’t connect.', text: failure.message });
     } finally {
       setBusy(false);

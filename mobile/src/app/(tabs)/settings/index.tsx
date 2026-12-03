@@ -87,7 +87,7 @@ export default function HubScreen() {
 
       <SectionHeader title="This iPhone" />
       <Card>
-        <Row title="Connected through" value="Tailscale" />
+        <Row title="Connected through" value={/\.ts\.net$/i.test(host.split(':')[0]) || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) ? 'Tailscale' : 'Direct address'} />
         <Separator />
         <Row title="App version" value={Constants.expoConfig?.version ?? '1.0'} />
         <Separator />
