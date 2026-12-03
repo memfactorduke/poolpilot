@@ -1,9 +1,9 @@
 import { router, Stack, useLocalSearchParams } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
+import type { SFSymbol } from 'sf-symbols-typescript';
 import { useCallback, useEffect, useState } from 'react';
-import { ActionSheetIOS, Alert, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { HeaderButton } from '@/components/header';
 import { ConnectionLine, openSignIn, useTick } from '@/components/pool';
 import { Button, Callout, Card, EmptyState, Pill, ProviderGlyph, QuotaBar, Row, SectionFooter, SectionHeader, Separator, StateChip, type } from '@/components/ui';
 import { useHub } from '@/lib/hub';
@@ -15,7 +15,7 @@ import {
 import { system, usePalette } from '@/lib/theme';
 import type { Account, AuthEvent } from '@/lib/types';
 
-function QuotaWindowRow({ window, fable }: { window: Window; fable?: boolean }) {
+function QuotaWindowRow({ window, fable, muted }: { window: Window; fable?: boolean; muted?: boolean }) {
   const palette = usePalette();
   return (
     <View style={styles.window} accessible accessibilityLabel={`${windowTitle(window.name)}: ${percent(window.left)} left${window.reset ? `, resets ${relative(window.reset)}` : ''}`}>
@@ -23,7 +23,7 @@ function QuotaWindowRow({ window, fable }: { window: Window; fable?: boolean }) 
         <Text style={type.headline}>{windowTitle(window.name)}</Text>
         <Text style={[type.headline, type.number]}>{percent(window.left)}<Text style={[type.subhead, { fontWeight: '400' }]}> left</Text></Text>
       </View>
-      <QuotaBar left={window.left} height={8} color={fable ? palette.indigo : undefined} />
+      <QuotaBar left={window.left} height={8} color={muted ? palette.gray : fable ? palette.indigo : undefined} />
       <View style={styles.windowTop}>
         <Text style={type.footnote}>{window.reset ? `Resets ${relative(window.reset)}` : 'No reset reported'}</Text>
         <Text style={[type.footnote, type.number]}>{window.reset ? when(window.reset) : ''}</Text>
@@ -76,6 +76,7 @@ export default function AccountScreen() {
   const [events, setEvents] = useState<AuthEvent[] | null | 'error'>(null);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [titleShown, setTitleShown] = useState(false);
   useTick(10000);
   const account = snapshot?.accounts.find((row) => row.id === id) ?? null;
   const canSignIn = account ? SIGN_IN_PROVIDERS.includes(account.provider) : false;
@@ -113,16 +114,20 @@ export default function AccountScreen() {
   const lastSignIn = toDate(account.auth?.last_sign_in_at);
   const catalog = snapshot?.models?.[account.provider] ?? [];
   const enabled = new Map(catalog.map((model) => [model.slug ?? model.id, model.enabled]));
+  const names = new Map(catalog.map((model) => [model.slug ?? model.id, model.display_name || model.slug || model.id]));
   const offered = account.models ?? [];
   const onCount = offered.filter((model) => enabled.get(model)).length;
   const resetBusy = pending[`reset:${account.id}`];
   const pauseBusy = Boolean(pending[`pause:${account.id}`]);
   const reserveBusy = Boolean(pending[`reserve:${account.id}`]);
   const plan = planName(account);
+  const primarySignIn = canSignIn && ['signin', 'down'].includes(state) && !heldOut(account);
+  const primaryReset = state === 'limit' && Boolean(resets);
+  const primaryResume = state === 'paused';
 
   const confirmReset = () => {
     Alert.alert(`Use a banked reset on ${account.label}?`,
-      `Puts its usage limits back to full now. Uses 1 of ${plural(resets!.available, 'banked reset')}; PoolPilot never buys one.`,
+      `Puts its usage limits back to full now. Uses 1 of ${plural(resets!.available, 'banked reset')}. It won’t buy a new one.`,
       [{ text: 'Cancel', style: 'cancel' }, { text: 'Use Reset', onPress: () => hub.spendReset(account, 'standard') }]);
   };
   const confirmFable = () => {
@@ -135,28 +140,16 @@ export default function AccountScreen() {
     Alert.alert(`Pause ${account.label}?`, `It takes no requests, even when every other ${name} account is out, until you resume it.`,
       [{ text: 'Cancel', style: 'cancel' }, { text: 'Pause', style: 'destructive', onPress: () => hub.setPaused(account, true) }]);
   };
-  const moreMenu = () => {
-    const options: { label: string; run: () => void; destructive?: boolean }[] = [];
-    if (canSignIn) options.push({ label: 'Sign In Again', run: () => openSignIn(account) });
-    if (movable) options.push({ label: account.reserve ? 'Move to Regular Pool' : 'Move to Reserve', run: () => hub.setReserve(account, !account.reserve) });
-    options.push({ label: paused ? 'Resume' : 'Pause…', run: confirmPause, destructive: !paused });
-    options.push({ label: 'Read All Accounts Now', run: () => refreshNow() });
-    ActionSheetIOS.showActionSheetWithOptions({
-      title: account.label, options: [...options.map((option) => option.label), 'Cancel'], cancelButtonIndex: options.length,
-      destructiveButtonIndex: options.findIndex((option) => option.destructive),
-    }, (index) => options[index]?.run());
-  };
 
   const visibleEvents = Array.isArray(events) ? events.filter((event) => !isTokenUpdate(event)).slice(0, 5) : [];
   const toneColor = (tone: string) => (tone === 'good' ? palette.green : tone === 'bad' ? palette.red : tone === 'warn' ? palette.orange : tone === 'acc' ? palette.blue : palette.gray);
 
   return (
     <>
-      <Stack.Screen options={{
-        title: account.label,
-        headerRight: () => <HeaderButton symbol="ellipsis" label="More actions" onPress={moreMenu} disabled={!writable} testID="account-more" />,
-      }} />
+      {/* The hero names the account; the bar takes the name only once the hero has scrolled away. */}
+      <Stack.Screen options={{ title: titleShown ? account.label : '' }} />
       <ScrollView contentInsetAdjustmentBehavior="automatic" style={{ backgroundColor: system.background }} contentContainerStyle={{ paddingBottom: 48 }}
+        scrollEventThrottle={32} onScroll={(event) => setTitleShown(event.nativeEvent.contentOffset.y + event.nativeEvent.contentInset.top > 120)}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={async () => { setRefreshing(true); try { await refreshNow(); await loadEvents(); } finally { setRefreshing(false); } }} />}
         testID="account-scroll">
         <ConnectionLine problemsOnly />
@@ -184,14 +177,14 @@ export default function AccountScreen() {
 
         {/* The one action this state calls for, up front. */}
         <View style={{ marginHorizontal: 16, marginTop: 14, gap: 10 }}>
-          {canSignIn && ['signin', 'down'].includes(state) && !heldOut(account) ? (
+          {primarySignIn ? (
             <Button title="Sign In Again" symbol="key.fill" disabled={!writable} onPress={() => openSignIn(account)} testID="primary-signin" />
           ) : null}
-          {state === 'limit' && resets ? (
+          {primaryReset && resets ? (
             <Button title={`Use Banked Reset (${resets.available})`} symbol="arrow.counterclockwise" busy={resetBusy === 'standard'}
               disabled={!writable || Boolean(resetBusy)} onPress={confirmReset} testID="primary-reset" />
           ) : null}
-          {state === 'paused' ? <Button title="Resume" symbol="play.fill" busy={pauseBusy} disabled={!writable} onPress={confirmPause} testID="primary-resume" /> : null}
+          {primaryResume ? <Button title="Resume" symbol="play.fill" busy={pauseBusy} disabled={!writable} onPress={confirmPause} testID="primary-resume" /> : null}
         </View>
 
         <SectionHeader title="Quota" />
@@ -202,7 +195,7 @@ export default function AccountScreen() {
             [...main, ...caps].map((window, index) => (
               <View key={window.name}>
                 {index ? <Separator /> : null}
-                <QuotaWindowRow window={window} fable={isFable(window.name)} />
+                <QuotaWindowRow window={window} fable={isFable(window.name)} muted={paused} />
               </View>
             ))
           ) : (
@@ -213,59 +206,50 @@ export default function AccountScreen() {
           <SectionFooter>A spent Fable limit stops only Fable; the account keeps serving other models.</SectionFooter>
         ) : null}
 
-        {resets || fable || canSignIn || movable ? (
-          <>
-            <SectionHeader title="Actions" />
-            <Card>
-              {resets ? (
-                <Row title={`Use Banked Reset`} subtitle={`${plural(resets.available, 'reset')} banked${toDate(resets.next_expiry) ? ` · next expires ${when(toDate(resets.next_expiry))}` : ''}`}
-                  leading={<SymbolView name="arrow.counterclockwise.circle.fill" size={26} tintColor={palette.blue} />}
-                  onPress={confirmReset} busy={resetBusy === 'standard'} disabled={!writable || Boolean(resetBusy) || state === 'signin' || paused}
-                  testID="action-reset" accessibilityHint="Asks before spending a reset" />
-              ) : null}
-              {fable && showFable ? (
-                <>
-                  {resets ? <Separator inset={56} /> : null}
-                  <Row title="Use Fable Reset" subtitle={fableUseful ? `${plural(fable.available, 'reset')} · ${fableEffect(account)}` : fableEffect(account)}
-                    numberOfLines={1}
-                    leading={<SymbolView name="sparkles" size={24} tintColor={palette.indigo} />}
-                    onPress={confirmFable} busy={resetBusy === 'fable'} disabled={!writable || !fableUseful || Boolean(resetBusy) || state === 'signin' || paused}
-                    testID="action-fable-reset" />
-                </>
-              ) : null}
-              {canSignIn ? (
-                <>
-                  {resets || (fable && showFable) ? <Separator inset={56} /> : null}
-                  <Row title="Sign In Again" subtitle="Refresh this account’s sign-in on the hub"
-                    leading={<SymbolView name="key.fill" size={22} tintColor={palette.brand} />} disabled={!writable} onPress={() => openSignIn(account)} testID="action-signin" />
-                </>
-              ) : null}
-              {movable ? (
-                <>
-                  <Separator inset={56} />
-                  <Row title={account.reserve ? 'Move to Regular Pool' : 'Move to Reserve'}
-                    subtitle={account.reserve ? 'Takes work in turn with the other regular accounts'
-                      : account.provider === 'claude' ? 'Joins in its last 2 days before the weekly reset, or when regular accounts run out'
-                        : 'Only takes work when regular accounts run out'}
-                    leading={<SymbolView name={account.reserve ? 'tray.and.arrow.up.fill' : 'archivebox.fill'} size={22} tintColor={palette.indigo} />}
-                    disabled={!writable} onPress={() => hub.setReserve(account, !account.reserve)} busy={reserveBusy} testID="action-reserve" />
-                </>
-              ) : null}
-              <Separator inset={56} />
-              <Row title={paused ? 'Resume' : 'Pause'} destructive={!paused}
-                subtitle={paused ? 'Put it back in rotation' : 'Stop sending it any requests'}
-                leading={<SymbolView name={paused ? 'play.circle.fill' : 'pause.circle.fill'} size={26} tintColor={paused ? palette.green : palette.red} />}
-                disabled={!writable} onPress={confirmPause} busy={pauseBusy} testID="action-pause" />
-            </Card>
-          </>
-        ) : null}
+        {(() => {
+          const rows: React.ReactNode[] = [];
+          const icon = (name: SFSymbol, color: string) => <SymbolView name={name} size={20} weight="medium" tintColor={color} />;
+          if (resets && !primaryReset) {
+            rows.push(<Row key="reset" title="Use Banked Reset" subtitle={`${plural(resets.available, 'reset')} banked${toDate(resets.next_expiry) ? ` · next expires ${when(toDate(resets.next_expiry))}` : ''}`}
+              leading={icon('arrow.counterclockwise', palette.brand)} onPress={confirmReset} busy={resetBusy === 'standard'}
+              disabled={!writable || Boolean(resetBusy) || state === 'signin' || paused} testID="action-reset" accessibilityHint="Asks before spending a reset" />);
+          }
+          if (fable && showFable) {
+            rows.push(<Row key="fable" title="Use Fable Reset" subtitle={fableUseful ? `${plural(fable.available, 'reset')} · ${fableEffect(account)}` : fableEffect(account)}
+              leading={icon('sparkles', palette.brand)} onPress={confirmFable} busy={resetBusy === 'fable'}
+              disabled={!writable || !fableUseful || Boolean(resetBusy) || state === 'signin' || paused} testID="action-fable-reset" />);
+          }
+          if (canSignIn && !primarySignIn) {
+            rows.push(<Row key="signin" title="Sign In Again" subtitle="Refresh this account’s sign-in on the hub"
+              leading={icon('key', palette.brand)} disabled={!writable} onPress={() => openSignIn(account)} testID="action-signin" />);
+          }
+          if (movable) {
+            rows.push(<Row key="reserve" title={account.reserve ? 'Move to Regular Pool' : 'Move to Reserve'}
+              subtitle={account.reserve ? 'Takes work in turn with the other regular accounts'
+                : account.provider === 'claude' ? 'Joins in its last 2 days before the weekly reset, or when regular accounts run out'
+                  : 'Only takes work when regular accounts run out'}
+              leading={icon(account.reserve ? 'tray.and.arrow.up' : 'archivebox', palette.brand)}
+              disabled={!writable} onPress={() => hub.setReserve(account, !account.reserve)} busy={reserveBusy} testID="action-reserve" />);
+          }
+          if (!primaryResume) {
+            rows.push(<Row key="pause" title="Pause" destructive subtitle="Stop sending it any requests"
+              leading={icon('pause.circle', palette.red)} disabled={!writable} onPress={confirmPause} busy={pauseBusy} testID="action-pause" />);
+          }
+          if (!rows.length) return null;
+          return (
+            <>
+              <SectionHeader title="Actions" />
+              <Card>{rows.map((row, index) => <View key={index}>{index ? <Separator inset={56} /> : null}{row}</View>)}</Card>
+            </>
+          );
+        })()}
 
         <SectionHeader title="Details" />
         <Card>
-          {account.drain ? <><Row title="Drain order" value={account.drain.note} /><Separator /></> : null}
+          {account.drain ? <><Row title="Queue position" value={account.drain.note.replace(/(\d+)d (\d+)h/g, '$1 d $2 h').replace(/(\d+)d\b/g, '$1 d').replace(/(\d+)h\b/g, '$1 h')} /><Separator /></> : null}
           {canSignIn ? <><Row title="Last sign-in" value={lastSignIn ? when(lastSignIn) : 'Not recorded yet'} /><Separator /></> : null}
-          <Row title="Access token"
-            value={state === 'signin' ? 'Rejected by the provider' : expiry ? `${expiry < new Date() ? 'Expired' : 'Expires'} ${when(expiry)}` : 'Unknown'}
+          <Row title="Sign-in"
+            value={state === 'signin' ? `Refused by ${providerInfo(account.provider).company}` : expiry ? `${expiry < new Date() ? 'Expired' : 'Valid until'} ${when(expiry)}` : 'Unknown'}
             valueStyle={(state === 'signin' || (expiry && expiry < new Date())) ? { color: system.red } : undefined} />
           {canSignIn ? <><Separator /><Row title="Sign-ins, last 30 days" value={String(account.auth?.reauth_count_30d ?? 0)} /></> : null}
           {['codex', 'claude'].includes(account.provider) ? (
@@ -287,8 +271,9 @@ export default function AccountScreen() {
             <View style={styles.models}>
               {offered.map((model) => (
                 <View key={model} style={[styles.modelChip, { backgroundColor: enabled.get(model) === false ? palette.graySoft : palette.brandSoft }]}>
-                  <Text style={[styles.modelText, { color: enabled.get(model) === false ? system.secondaryLabel : palette.brand },
-                    enabled.get(model) === false && { textDecorationLine: 'line-through' }]}>{model}</Text>
+                  <Text style={[styles.modelText, { color: enabled.get(model) === false ? system.secondaryLabel : palette.brand }]}>
+                    {names.get(model) ?? model}{enabled.get(model) === false ? ' · off' : ''}
+                  </Text>
                 </View>
               ))}
             </View>
@@ -326,6 +311,6 @@ const styles = StyleSheet.create({
   windowTop: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'baseline', columnGap: 12, rowGap: 2 },
   models: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: 16, paddingBottom: 14 },
   modelChip: { paddingHorizontal: 8, paddingVertical: 4, borderRadius: 8 },
-  modelText: { fontSize: 13, fontFamily: 'Menlo', fontWeight: '500' },
+  modelText: { fontSize: 14, fontWeight: '500' },
   eventDot: { width: 9, height: 9, borderRadius: 5, marginHorizontal: 4 },
 });

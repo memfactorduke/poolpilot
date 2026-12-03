@@ -2,13 +2,13 @@ import { NativeTabs } from 'expo-router/native-tabs';
 import { useMemo } from 'react';
 
 import { useHub } from '@/lib/hub';
-import { issues } from '@/lib/model';
+import { attention } from '@/lib/attention';
 import { usePalette } from '@/lib/theme';
 
 export default function TabsLayout() {
   const { snapshot, stats, showFable } = useHub();
   const palette = usePalette();
-  const urgent = useMemo(() => issues(snapshot, stats, showFable).filter((issue) => issue.tone === 'bad').length, [snapshot, stats, showFable]);
+  const urgent = useMemo(() => attention(snapshot, stats, showFable).count, [snapshot, stats, showFable]);
   return (
     <NativeTabs tintColor={palette.brand}>
       <NativeTabs.Trigger name="pool">

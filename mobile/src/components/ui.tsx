@@ -157,15 +157,19 @@ export function Row({ title, subtitle, value, valueStyle, leading, trailing, onP
   onPress?: () => void; chevron?: boolean; destructive?: boolean; disabled?: boolean; busy?: boolean; testID?: string;
   accessibilityLabel?: string; accessibilityHint?: string; numberOfLines?: number;
 }) {
+  const palette = usePalette();
+  // A long value sits under its title instead of beside it, so neither is ever cut short.
+  const stackValue = Boolean(value) && (value!.length > 22 || title.length + value!.length > 34);
+  const titleColor = disabled ? system.tertiaryLabel : destructive ? palette.red : onPress && !chevron && !trailing ? palette.brand : undefined;
   const content = (
     <>
       {leading ? <View style={styles.rowLeading}>{leading}</View> : null}
       <View style={styles.rowMain}>
-        <Text style={[type.body, destructive && { color: system.red }, onPress && !chevron && !trailing && !destructive && { color: system.link }, disabled && { color: system.tertiaryLabel }]}
-          numberOfLines={numberOfLines}>{title}</Text>
+        <Text style={[type.body, titleColor ? { color: titleColor } : null]} numberOfLines={numberOfLines}>{title}</Text>
         {subtitle ? <Text style={[type.footnote, { marginTop: 2 }]}>{subtitle}</Text> : null}
+        {value && stackValue ? <Text style={[type.subhead, { marginTop: 2, color: system.secondaryLabel }, valueStyle]}>{value}</Text> : null}
       </View>
-      {value ? <Text style={[type.body, { color: system.secondaryLabel, flexShrink: 1, textAlign: 'right' }, valueStyle]} numberOfLines={2}>{value}</Text> : null}
+      {value && !stackValue ? <Text style={[type.body, { color: system.secondaryLabel, flexShrink: 0, maxWidth: '60%', textAlign: 'right' }, valueStyle]} numberOfLines={2}>{value}</Text> : null}
       {busy ? <ActivityIndicator style={{ marginLeft: 8 }} /> : trailing}
       {chevron ? <SymbolView name="chevron.right" size={13} weight="semibold" tintColor={system.tertiaryLabel as unknown as string} style={{ marginLeft: 8 }} /> : null}
     </>
@@ -256,7 +260,7 @@ const styles = StyleSheet.create({
   sectionFooter: { fontSize: 13, color: system.secondaryLabel, paddingHorizontal: 20, marginTop: 8, lineHeight: 18 },
   card: { backgroundColor: system.card, borderRadius: radius.card, marginHorizontal: 16, overflow: 'hidden', borderCurve: 'continuous' },
   row: { flexDirection: 'row', alignItems: 'center', minHeight: 48, paddingHorizontal: 16, paddingVertical: 11, gap: 12 },
-  rowLeading: { alignItems: 'center', justifyContent: 'center' },
+  rowLeading: { width: 28, alignItems: 'center', justifyContent: 'center' },
   rowMain: { flex: 1, minWidth: 0 },
   button: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, minHeight: 50, borderRadius: 14, paddingHorizontal: 18, paddingVertical: 10, borderCurve: 'continuous' },
   buttonText: { fontSize: 17, fontWeight: '600', letterSpacing: -0.3, textAlign: 'center', flexShrink: 1 },

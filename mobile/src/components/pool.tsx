@@ -6,10 +6,11 @@ import { SymbolView } from 'expo-symbols';
 import { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 
-import { Button, Callout, Card, Pill, ProviderGlyph, QuotaBar, Ring, Separator, StateDot, type } from '@/components/ui';
+import { Button, Callout, Card, ProviderGlyph, SectionFooter, SectionHeader, QuotaBar, Ring, Separator, StateDot, type } from '@/components/ui';
+import type { AttentionRow } from '@/lib/attention';
 import { useHub } from '@/lib/hub';
 import {
-  accountState, bankedResets, clockTime, fableResets, isFable, planName, plural, pool, providerInfo, quotaWindows, relative,
+  accountState, bankedResets, clockTime, fableResets, heldOut, isFable, planName, plural, pool, providerInfo, quotaWindows, relative,
   returnPhrase, WINDOW_ORDER, windowTitle, type Issue,
 } from '@/lib/model';
 import { levelColor, stateColor, system, usePalette } from '@/lib/theme';
@@ -92,7 +93,51 @@ export function IssueBanner({ issue }: { issue: Issue }) {
   );
 }
 
-export function PoolCard({ provider }: { provider: Provider }) {
+export function AttentionList({ rows, effect }: { rows: AttentionRow[]; effect: string | null }) {
+  const { writable } = useHub();
+  const palette = usePalette();
+  if (!rows.length) return null;
+  return (
+    <>
+      <SectionHeader title="Needs attention" />
+      <Card>
+        {rows.map((row, index) => {
+          const tint = row.tone === 'bad' ? palette.red : palette.orange;
+          const open = () => {
+            if (row.action === 'models') router.navigate('/models');
+            else if (row.account) router.push(`/pool/account/${row.account.id}`);
+          };
+          return (
+            <View key={row.key}>
+              {index ? <Separator inset={52} /> : null}
+              <Pressable onPress={row.action === 'signin' || row.action === 'inspect' || row.action === 'models' ? open : undefined}
+                accessibilityRole="button" accessibilityLabel={`${row.title}. ${row.subtitle}`} testID={`attention-${row.key}`}
+                style={({ pressed }) => [styles.attentionRow, pressed && { backgroundColor: system.fill }]}>
+                <View style={styles.attentionIcon}>
+                  <SymbolView name={row.icon === 'key' ? 'key.fill' : row.icon === 'bolt' ? 'bolt.fill' : 'exclamationmark.triangle.fill'}
+                    size={18} tintColor={tint} />
+                </View>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={type.headline} numberOfLines={2}>{row.title}</Text>
+                  <Text style={[type.footnote, { marginTop: 2, lineHeight: 18 }]} numberOfLines={3}>{row.subtitle}</Text>
+                </View>
+                {row.action === 'signin' && row.account ? (
+                  <Button title="Sign In" kind="primary" disabled={!writable} style={styles.inlineButton}
+                    onPress={() => openSignIn(row.account!)} testID={`issue-signin-${row.account.id}`} />
+                ) : row.action ? (
+                  <SymbolView name="chevron.right" size={13} weight="semibold" tintColor={system.tertiaryLabel as unknown as string} />
+                ) : null}
+              </Pressable>
+            </View>
+          );
+        })}
+      </Card>
+      {effect ? <SectionFooter>{effect}</SectionFooter> : null}
+    </>
+  );
+}
+
+export function PoolCard({ provider, heldOut: held = [] }: { provider: Provider; heldOut?: Account[] }) {
   const { snapshot, showFable } = useHub();
   const palette = usePalette();
   const summary = pool(snapshot, provider, showFable);
@@ -163,6 +208,11 @@ export function PoolCard({ provider }: { provider: Provider }) {
           summary.weighted ? 'Weighted by plan size' : summary.regular.length > 1 ? 'Plan sizes unknown, so accounts count equally' : null,
           summary.usableReserve.length ? `${plural(summary.usableReserve.length, 'reserve')} standing by` : null,
           summary.paused.length ? `${summary.paused.length} paused` : null,
+          (() => {
+            const banked = summary.all.reduce((sum, account) => sum + (bankedResets(account)?.available ?? 0), 0);
+            return banked ? `${plural(banked, 'banked reset')} available` : null;
+          })(),
+          held.length ? `${held.map((account) => account.label).join(' and ')} held out to avoid extra charges` : null,
         ].filter(Boolean);
         return notes.length && summary.windows.length ? <Text style={[type.caption, { marginTop: 12 }]}>{notes.join(' · ')}</Text> : null;
       })()}
@@ -176,52 +226,60 @@ export function AccountRow({ account, last }: { account: Account; last?: boolean
   const state = accountState(account, showFable);
   const windows = quotaWindows(account, showFable);
   const main = windows.filter((window) => WINDOW_ORDER.includes(window.name));
-  const lowest = main.length ? main.reduce((low, window) => (window.left < low.left ? window : low)) : null;
   const resets = bankedResets(account);
-  const fable = fableResets(account);
+  const fable = showFable ? fableResets(account) : null;
   const plan = planName(account);
   const busy = Object.keys(pending).some((key) => key.endsWith(`:${account.id}`));
-  const detail = state === 'limit' ? (() => {
+  const status = state === 'limit' ? (() => {
     const out = main.find((window) => window.left <= 0);
     return out?.reset ? `Back ${returnPhrase(out.reset)}` : 'At its limit';
-  })() : state === 'signin' ? 'Needs sign-in' : state === 'down' ? (/held.?out/i.test(account.status) ? 'Held out to avoid extra charges' : 'Unavailable')
-    : state === 'paused' ? 'Paused' : null;
+  })() : state === 'signin' ? 'Needs sign-in' : state === 'down' ? (heldOut(account) ? 'Held out to avoid extra charges' : 'Unavailable')
+    : state === 'paused' ? 'Paused' : state === 'reserve' ? 'Reserve' : 'Ready';
+  const statusColor = ['limit', 'signin'].includes(state) || (state === 'down' && !heldOut(account)) ? stateColor(state, palette) : undefined;
+  const extras = [
+    plan || null,
+    resets ? plural(resets.available, 'reset') : null,
+    fable ? plural(fable.available, 'Fable reset') : null,
+  ].filter(Boolean) as string[];
+  // Both columns are always laid out, so bars line up and compare down the list. A Codex account (weekly only) fills
+  // the weekly column and leaves the 5-hour one empty.
+  const columns = ['Session', 'Weekly'].map((name) => main.find((window) => window.name === name) ?? null);
+  const showBars = main.length > 0 && state !== 'signin';
   return (
     <>
       <Pressable onPress={() => router.push(`/pool/account/${account.id}`)} testID={`account-${account.id}`}
-        accessibilityRole="button"
-        accessibilityLabel={`${account.label}, ${plan ? `${plan} plan, ` : ''}${detail ?? (state === 'reserve' ? 'reserve' : 'ready')}${lowest ? `, ${Math.round(lowest.left)}% ${lowest.name === 'Session' ? 'of the 5-hour window' : 'of the week'} left` : ''}${resets ? `, ${plural(resets.available, 'banked reset')}` : ''}`}
+        accessibilityRole="button" accessibilityHint="Opens the account"
+        accessibilityLabel={[account.label, status, account.ultrafast ? 'Ultrafast' : null, ...extras,
+          ...main.map((window) => `${window.name === 'Session' ? '5-hour' : 'weekly'} ${Math.round(window.left)}% left`)].filter(Boolean).join(', ')}
         style={({ pressed }) => [styles.accountRow, pressed && { backgroundColor: system.fill }]}>
-        <View style={{ paddingTop: 6 }}><StateDot state={state} size={10} /></View>
-        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-          <View style={styles.accountTitle}>
-            <Text style={[type.headline, { flexShrink: 1 }]} numberOfLines={1}>{account.label}</Text>
-            {account.ultrafast ? <SymbolView name="bolt.fill" size={12} tintColor={palette.indigo} accessibilityLabel="Ultrafast" /> : null}
-          </View>
-          <Text style={type.footnote} numberOfLines={1}>
-            {detail ? <Text style={state !== 'paused' ? { color: stateColor(state, palette), fontWeight: '500' } : undefined}>{detail}</Text> : null}
-            {detail ? (plan ? ` · ${plan}` : '')
-              : [state === 'reserve' ? 'Reserve' : 'Ready', plan || null].filter(Boolean).join(' · ')}
-          </Text>
-          {main.length && state !== 'signin' ? (
-            <View style={styles.miniBars}>
-              {main.map((window) => (
-                <View key={window.name} style={{ flex: 1, gap: 3 }}>
-                  <QuotaBar left={window.left} height={4} color={state === 'paused' ? palette.gray : undefined} />
-                  <Text style={[type.caption, type.number]}>{window.name === 'Session' ? '5h' : 'Week'} {Math.round(window.left)}%</Text>
-                </View>
-              ))}
-            </View>
-          ) : null}
-        </View>
-        <View style={styles.accountTrail}>
+        <View style={styles.accountTop}>
+          <StateDot state={state} size={10} />
+          <Text style={[type.headline, { flexShrink: 1 }]} numberOfLines={1}>{account.label}</Text>
+          <View style={{ flex: 1 }} />
           {busy ? <Text style={type.caption}>Saving…</Text> : null}
-          {resets ? <Pill text={`↺ ${resets.available}`} color={palette.blue} background={`${palette.blue}1F`} /> : null}
-          {fable && showFable ? <Pill text={`F ${fable.available}`} color={palette.indigo} background={palette.indigoSoft} /> : null}
           <SymbolView name="chevron.right" size={13} weight="semibold" tintColor={system.tertiaryLabel as unknown as string} />
         </View>
+        <Text style={[type.footnote, styles.indent]} numberOfLines={2}>
+          <Text style={statusColor ? { color: statusColor, fontWeight: '600' } : { color: system.label as unknown as string }}>{status}</Text>
+          {account.ultrafast ? <Text style={{ color: palette.indigo, fontWeight: '600' }}>{' · Ultrafast'}</Text> : null}
+          {extras.length ? ` · ${extras.join(' · ')}` : ''}
+        </Text>
+        {showBars ? (
+          <View style={[styles.miniBars, styles.indent]}>
+            {columns.map((window, index) => (
+              <View key={index} style={{ flex: 1, gap: 4 }}>
+                {window ? (
+                  <>
+                    <QuotaBar left={window.left} height={5} color={state === 'paused' ? palette.gray : undefined} />
+                    <Text style={[type.caption, type.number]}>{window.name === 'Session' ? '5-hour' : 'Week'} · {Math.round(window.left)}% left</Text>
+                  </>
+                ) : null}
+              </View>
+            ))}
+          </View>
+        ) : null}
       </Pressable>
-      {last ? null : <Separator inset={42} />}
+      {last ? null : <Separator inset={38} />}
     </>
   );
 }
@@ -234,6 +292,9 @@ const styles = StyleSheet.create({
   connection: { flexDirection: 'row', alignItems: 'baseline', gap: 7, paddingHorizontal: 20, paddingTop: 2, paddingBottom: 4 },
   liveDot: { width: 7, height: 7, borderRadius: 4 },
   issueAccount: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  attentionRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingVertical: 12 },
+  attentionIcon: { width: 26, alignItems: 'center' },
+  inlineButton: { minHeight: 34, paddingHorizontal: 14, paddingVertical: 6, borderRadius: 999 },
   poolHead: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   levelPill: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 9, paddingVertical: 4, borderRadius: 999 },
   levelText: { fontSize: 13, fontWeight: '600' },
@@ -241,8 +302,8 @@ const styles = StyleSheet.create({
   ringValue: { fontSize: 22, fontWeight: '700', color: system.label, letterSpacing: -0.5 },
   ringLabel: { fontSize: 11, color: system.secondaryLabel, marginTop: -2 },
   windowLine: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 8, marginBottom: 5 },
-  accountRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 12, paddingHorizontal: 16, paddingVertical: 13 },
-  accountTitle: { flexDirection: 'row', alignItems: 'center', gap: 5 },
-  accountTrail: { flexDirection: 'row', alignItems: 'center', gap: 6, alignSelf: 'center' },
-  miniBars: { flexDirection: 'row', gap: 12, marginTop: 6 },
+  accountRow: { paddingHorizontal: 16, paddingVertical: 12, gap: 4 },
+  accountTop: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  indent: { marginLeft: 22 },
+  miniBars: { flexDirection: 'row', gap: 16, marginTop: 6 },
 });

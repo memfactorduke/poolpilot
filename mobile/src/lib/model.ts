@@ -318,7 +318,7 @@ export function issues(snapshot: Snapshot | null, stats: Stats | null = null, sh
     const since = signInSince(account);
     const summary = pool(snapshot, account.provider, showFable);
     list.push({ key: 'signin', tone: 'bad', icon: 'key', title: `${account.label} needs sign-in.`,
-      text: `It stopped working ${since ? relative(since) : 'recently'}, so ${providerInfo(account.provider).name} is serving on ${summary.ready.length} of ${plural(summary.regular.length, 'regular account')}.`,
+      text: `It stopped working ${since ? relative(since) : 'recently'}. ${providerInfo(account.provider).name} is serving on ${summary.ready.length} of ${plural(summary.regular.length, 'regular account')}.`,
       action: signInAction(account), accounts: [{ account, since }] });
   } else if (needing.length > 1) {
     const effects = [...new Set(needing.map((account) => account.provider))].map((provider) => {

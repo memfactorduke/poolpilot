@@ -4,20 +4,18 @@ import { RefreshControl, ScrollView, Text, View } from 'react-native';
 import Animated, { FadeIn } from 'react-native-reanimated';
 
 import { HeaderButton } from '@/components/header';
-import { AccountRow, ConnectionLine, IssueBanner, PoolCard } from '@/components/pool';
+import { AccountRow, AttentionList, ConnectionLine, IssueBanner, PoolCard } from '@/components/pool';
 import { Button, Card, EmptyState, SectionHeader, type } from '@/components/ui';
 import { useHub } from '@/lib/hub';
-import { accountsOf, issues, providerInfo, providers, sortAccounts } from '@/lib/model';
+import { attention } from '@/lib/attention';
+import { accountsOf, providerInfo, providers, sortAccounts } from '@/lib/model';
 import { system } from '@/lib/theme';
 
 export default function PoolScreen() {
   const { snapshot, stats, showFable, refreshNow, connection, writable } = useHub();
   const [refreshing, setRefreshing] = useState(false);
-  const list = useMemo(() => issues(snapshot, stats, showFable), [snapshot, stats, showFable]);
-  // Critical problems lead the screen. Below them, sign-in and unavailable accounts each get one banner; the
-  // quieter Ultrafast notes sit with the pool they concern.
-  const banners = list.filter((issue) => issue.critical || issue.tone === 'bad');
-  const notes = list.filter((issue) => !banners.includes(issue));
+  // Critical problems get a banner; everything else that needs the owner is one compact row each.
+  const needs = useMemo(() => attention(snapshot, stats, showFable), [snapshot, stats, showFable]);
   const names = providers(snapshot);
 
   const onRefresh = async () => {
@@ -43,20 +41,16 @@ export default function PoolScreen() {
           </EmptyState>
         ) : (
           <Animated.View entering={FadeIn.duration(220)}>
-            {banners.length ? (
+            {needs.critical.length ? (
               <View style={{ gap: 10, marginHorizontal: 16, marginTop: 10 }}>
-                {banners.map((issue) => <IssueBanner key={issue.key} issue={issue} />)}
+                {needs.critical.map((issue) => <IssueBanner key={issue.key} issue={issue} />)}
               </View>
             ) : null}
+            <AttentionList rows={needs.rows} effect={needs.effect} />
             <SectionHeader title="Pools" />
             <View style={{ gap: 12 }}>
-              {names.map((provider) => <PoolCard key={provider} provider={provider} />)}
+              {names.map((provider) => <PoolCard key={provider} provider={provider} heldOut={needs.heldOut[provider]} />)}
             </View>
-            {notes.length ? (
-              <View style={{ gap: 10, marginHorizontal: 16, marginTop: 12 }}>
-                {notes.map((issue) => <IssueBanner key={issue.key} issue={issue} />)}
-              </View>
-            ) : null}
             {names.map((provider) => {
               const rows = sortAccounts(accountsOf(snapshot, provider));
               return (

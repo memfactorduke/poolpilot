@@ -197,7 +197,8 @@ export default function SignInScreen() {
   return (
     <KeyboardAvoidingView behavior="padding" style={{ flex: 1, backgroundColor: system.background }}>
       <View style={[styles.bar, { paddingTop: 14 }]}>
-        <Pressable onPress={close} hitSlop={10} accessibilityRole="button" testID="signin-close"
+        <Pressable onPress={close} hitSlop={10} accessibilityRole="button" testID="signin-close" disabled={stage === 'complete'}
+          style={{ opacity: stage === 'complete' ? 0 : 1 }}
           accessibilityLabel={stage === 'complete' ? 'Done' : stage === 'verifying' || stage === 'error' ? 'Close' : 'Cancel sign-in'}>
           <Text style={[styles.barButton, { color: palette.brand }, stage === 'complete' && { fontWeight: '600' }]}>
             {stage === 'complete' ? 'Done' : stage === 'verifying' || stage === 'error' ? 'Close' : 'Cancel'}
@@ -205,7 +206,7 @@ export default function SignInScreen() {
         </Pressable>
         <View style={styles.barTitle}>
           <ProviderGlyph provider={provider} size={22} />
-          <Text style={type.headline} numberOfLines={1}>{title}</Text>
+          <Text style={[type.headline, { flexShrink: 1 }]} numberOfLines={1} ellipsizeMode="middle">{title}</Text>
         </View>
         <View style={{ width: 56, alignItems: 'flex-end' }}>
           {['browser', 'safari'].includes(stage) && deadline ? (

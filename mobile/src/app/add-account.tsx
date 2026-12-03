@@ -73,7 +73,7 @@ export default function AddAccountSheet() {
 }
 
 const styles = StyleSheet.create({
-  page: { padding: 22, paddingTop: 26 },
+  page: { padding: 22, paddingTop: 26, paddingBottom: 34 },
   head: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   close: { width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center' },
   choice: {
