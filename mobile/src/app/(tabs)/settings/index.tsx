@@ -35,9 +35,9 @@ export default function HubScreen() {
           <View style={[styles.hubIcon, { backgroundColor: palette.brandDeep }]}>
             <SymbolView name="water.waves" size={26} tintColor="#B9F0C9" />
           </View>
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text style={type.headline} numberOfLines={1}>{snapshot?.hub_name || 'PoolPilot'}</Text>
-            <Text style={type.footnote} numberOfLines={1} selectable>{host}</Text>
+          <View style={{ flex: 1, minWidth: 160 }}>
+            <Text style={type.headline}>{snapshot?.hub_name || 'PoolPilot'}</Text>
+            <Text style={type.footnote} selectable>{host}</Text>
           </View>
           <View style={[styles.status, { backgroundColor: online ? palette.greenSoft : palette.orangeSoft }]}>
             <View style={[styles.dot, { backgroundColor: online ? palette.green : palette.orange }]} />
@@ -103,13 +103,13 @@ function Tile({ label, value, sub, tone }: { label: string; value: string; sub?:
     <View style={styles.tile} accessible accessibilityLabel={`${label}: ${value}${sub ? `, ${sub}` : ''}`}>
       <Text style={type.footnote}>{label}</Text>
       <Text style={[styles.tileValue, type.number, tone ? { color: tone } : null]} numberOfLines={1} adjustsFontSizeToFit>{value}</Text>
-      {sub ? <Text style={type.caption} numberOfLines={1}>{sub}</Text> : null}
+      {sub ? <Text style={type.caption}>{sub}</Text> : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  hubHead: { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 16 },
+  hubHead: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 12, padding: 16 },
   hubIcon: { width: 48, height: 48, borderRadius: 13, alignItems: 'center', justifyContent: 'center' },
   status: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 9, paddingVertical: 4, borderRadius: 999 },
   dot: { width: 7, height: 7, borderRadius: 4 },

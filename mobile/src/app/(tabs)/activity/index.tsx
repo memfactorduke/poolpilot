@@ -108,8 +108,8 @@ export default function SignInsScreen() {
       <Card>
         <Pressable onPress={chooseAccount} style={({ pressed }) => [styles.filterRow, pressed && { backgroundColor: system.fill }]}
           accessibilityRole="button" accessibilityLabel={`Account: ${selected?.label ?? 'All accounts'}`} accessibilityHint="Chooses which account to show" testID="history-account">
-          <Text style={[type.body, { flex: 1 }]}>Account</Text>
-          <Text style={[type.body, { color: system.secondaryLabel, flexShrink: 1 }]} numberOfLines={1}>{selected?.label ?? 'All accounts'}</Text>
+          <Text style={[type.body, { flexShrink: 0 }]}>Account</Text>
+          <Text style={[type.body, { color: system.secondaryLabel, flex: 1, textAlign: 'right' }]}>{selected?.label ?? 'All accounts'}</Text>
           <SymbolView name="chevron.up.chevron.down" size={13} tintColor={system.tertiaryLabel as unknown as string} />
         </Pressable>
         <View style={[styles.filterRow, { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: system.separator as unknown as string }]}>
@@ -174,7 +174,7 @@ export default function SignInsScreen() {
 }
 
 const styles = StyleSheet.create({
-  filterRow: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 50, paddingHorizontal: 16, paddingVertical: 10 },
+  filterRow: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 12, alignItems: 'center', gap: 10, minHeight: 50, paddingHorizontal: 16, paddingVertical: 10 },
   day: { fontSize: 15, fontWeight: '600', color: system.secondaryLabel, paddingHorizontal: 20, marginTop: 24, marginBottom: 8, textTransform: 'none' },
   event: { flexDirection: 'row', gap: 12, backgroundColor: system.card, marginHorizontal: 16, paddingHorizontal: 16, paddingTop: 2 },
   eventFirst: { borderTopLeftRadius: 22, borderTopRightRadius: 22, paddingTop: 16 },

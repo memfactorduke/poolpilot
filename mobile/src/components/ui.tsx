@@ -5,7 +5,7 @@ import * as Haptics from 'expo-haptics';
 import { SymbolView } from 'expo-symbols';
 import type { SFSymbol } from 'sf-symbols-typescript';
 import React, { useEffect } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, useWindowDimensions, View, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
 import Animated, { useAnimatedProps, useAnimatedStyle, useSharedValue, withTiming, Easing, useReducedMotion } from 'react-native-reanimated';
 import Svg, { Circle, Path } from 'react-native-svg';
 
@@ -54,17 +54,18 @@ export function ProviderGlyph({ provider, size = 30 }: { provider: string; size?
 // State
 // ---------------------------------------------------------------------------
 
-export function StateDot({ state, size = 8 }: { state: AccountState; size?: number }) {
+/** `held` marks a reserve the hub is deliberately holding out to avoid extra charges: shown as a calm grey, not an outage. */
+export function StateDot({ state, size = 8, held }: { state: AccountState; size?: number; held?: boolean }) {
   const palette = usePalette();
-  return <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: stateColor(state, palette) }} />;
+  return <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: held ? palette.gray : stateColor(state, palette) }} />;
 }
 
-export function StateChip({ state, small }: { state: AccountState; small?: boolean }) {
+export function StateChip({ state, small, held }: { state: AccountState; small?: boolean; held?: boolean }) {
   const palette = usePalette();
-  const color = stateColor(state, palette);
+  const color = held ? palette.gray : stateColor(state, palette);
   return (
-    <View style={[styles.chip, small && styles.chipSmall, { backgroundColor: stateSoft(state, palette) }]}>
-      <Text style={[styles.chipText, small && styles.chipTextSmall, { color }]} numberOfLines={1}>{STATE_LABEL[state]}</Text>
+    <View style={[styles.chip, small && styles.chipSmall, { backgroundColor: held ? palette.graySoft : stateSoft(state, palette) }]}>
+      <Text style={[styles.chipText, small && styles.chipTextSmall, { color }]}>{held ? 'Held out' : STATE_LABEL[state]}</Text>
     </View>
   );
 }
@@ -134,7 +135,7 @@ export function Ring({ left, size = 64, stroke = 7, color, children }: {
 export function SectionHeader({ title, trailing, style }: { title: string; trailing?: React.ReactNode; style?: StyleProp<ViewStyle> }) {
   return (
     <View style={[styles.sectionHeader, style]}>
-      <Text style={styles.sectionTitle} accessibilityRole="header">{title}</Text>
+      <Text style={[styles.sectionTitle, { flexShrink: 1 }]} accessibilityRole="header">{title}</Text>
       {trailing}
     </View>
   );
@@ -152,14 +153,16 @@ export function Separator({ inset = 16 }: { inset?: number }) {
   return <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: system.separator, marginLeft: inset }} />;
 }
 
-export function Row({ title, subtitle, value, valueStyle, leading, trailing, onPress, chevron, destructive, disabled, busy, testID, accessibilityLabel, accessibilityHint, numberOfLines = 1 }: {
+export function Row({ title, subtitle, value, valueStyle, leading, trailing, onPress, chevron, destructive, disabled, busy, testID, accessibilityLabel, accessibilityHint, numberOfLines, stacked }: {
   title: string; subtitle?: string | null; value?: string | null; valueStyle?: StyleProp<TextStyle>; leading?: React.ReactNode; trailing?: React.ReactNode;
   onPress?: () => void; chevron?: boolean; destructive?: boolean; disabled?: boolean; busy?: boolean; testID?: string;
-  accessibilityLabel?: string; accessibilityHint?: string; numberOfLines?: number;
+  accessibilityLabel?: string; accessibilityHint?: string; numberOfLines?: number; stacked?: boolean;
 }) {
   const palette = usePalette();
-  // A long value sits under its title instead of beside it, so neither is ever cut short.
-  const stackValue = Boolean(value) && (value!.length > 22 || title.length + value!.length > 34);
+  const large = useLargeText();
+  // The value trails its title and both wrap; a row asks for `stacked` when its value is a sentence, and at the
+  // accessibility text sizes every value sits under its title, so nothing is ever cut short.
+  const stackValue = Boolean(value) && (stacked || large);
   const titleColor = disabled ? system.tertiaryLabel : destructive ? palette.red : onPress && !chevron && !trailing ? palette.brand : undefined;
   const content = (
     <>
@@ -169,7 +172,7 @@ export function Row({ title, subtitle, value, valueStyle, leading, trailing, onP
         {subtitle ? <Text style={[type.footnote, { marginTop: 2 }]}>{subtitle}</Text> : null}
         {value && stackValue ? <Text style={[type.subhead, { marginTop: 2, color: system.secondaryLabel }, valueStyle]}>{value}</Text> : null}
       </View>
-      {value && !stackValue ? <Text style={[type.body, { color: system.secondaryLabel, flexShrink: 0, maxWidth: '60%', textAlign: 'right' }, valueStyle]} numberOfLines={2}>{value}</Text> : null}
+      {value && !stackValue ? <Text style={[type.body, { color: system.secondaryLabel, flexShrink: 1, maxWidth: '55%', textAlign: 'right' }, valueStyle]}>{value}</Text> : null}
       {busy ? <ActivityIndicator style={{ marginLeft: 8 }} /> : trailing}
       {chevron ? <SymbolView name="chevron.right" size={13} weight="semibold" tintColor={system.tertiaryLabel as unknown as string} style={{ marginLeft: 8 }} /> : null}
     </>
@@ -255,7 +258,7 @@ const styles = StyleSheet.create({
   chipSmall: { paddingHorizontal: 7, paddingVertical: 2.5 },
   chipText: { fontSize: 13, fontWeight: '600' },
   chipTextSmall: { fontSize: 12 },
-  sectionHeader: { flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', paddingHorizontal: 20, marginTop: 26, marginBottom: 8 },
+  sectionHeader: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-end', justifyContent: 'space-between', columnGap: 12, paddingHorizontal: 20, marginTop: 26, marginBottom: 8 },
   sectionTitle: { fontSize: 20, fontWeight: '700', letterSpacing: -0.45, color: system.label },
   sectionFooter: { fontSize: 13, color: system.secondaryLabel, paddingHorizontal: 20, marginTop: 8, lineHeight: 18 },
   card: { backgroundColor: system.card, borderRadius: radius.card, marginHorizontal: 16, overflow: 'hidden', borderCurve: 'continuous' },
@@ -268,3 +271,8 @@ const styles = StyleSheet.create({
   empty: { alignItems: 'center', paddingHorizontal: 32, paddingVertical: 48 },
   emptyIcon: { width: 68, height: 68, borderRadius: 22, alignItems: 'center', justifyContent: 'center', marginBottom: 16 },
 });
+
+/** True from the first accessibility text size up, where side-by-side layouts stack instead of squeezing. */
+export function useLargeText() {
+  return useWindowDimensions().fontScale > 1.3;
+}

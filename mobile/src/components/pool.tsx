@@ -6,7 +6,7 @@ import { SymbolView } from 'expo-symbols';
 import { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 
-import { Button, Callout, Card, ProviderGlyph, SectionFooter, SectionHeader, QuotaBar, Ring, Separator, StateDot, type } from '@/components/ui';
+import { Button, Callout, Card, ProviderGlyph, SectionFooter, SectionHeader, useLargeText, QuotaBar, Ring, Separator, StateDot, type } from '@/components/ui';
 import type { AttentionRow } from '@/lib/attention';
 import { useHub } from '@/lib/hub';
 import {
@@ -95,6 +95,7 @@ export function IssueBanner({ issue }: { issue: Issue }) {
 
 export function AttentionList({ rows, effect }: { rows: AttentionRow[]; effect: string | null }) {
   const { writable } = useHub();
+  const large = useLargeText();
   const palette = usePalette();
   if (!rows.length) return null;
   return (
@@ -118,10 +119,14 @@ export function AttentionList({ rows, effect }: { rows: AttentionRow[]; effect: 
                     size={18} tintColor={tint} />
                 </View>
                 <View style={{ flex: 1, minWidth: 0 }}>
-                  <Text style={type.headline} numberOfLines={2}>{row.title}</Text>
-                  <Text style={[type.footnote, { marginTop: 2, lineHeight: 18 }]} numberOfLines={3}>{row.subtitle}</Text>
+                  <Text style={type.headline}>{row.title}</Text>
+                  <Text style={[type.footnote, { marginTop: 2 }]}>{row.subtitle}</Text>
+                  {large && row.action === 'signin' && row.account ? (
+                    <Button title="Sign In" kind="primary" disabled={!writable} style={{ marginTop: 10 }}
+                      onPress={() => openSignIn(row.account!)} testID={`issue-signin-${row.account.id}`} />
+                  ) : null}
                 </View>
-                {row.action === 'signin' && row.account ? (
+                {large && row.action === 'signin' ? null : row.action === 'signin' && row.account ? (
                   <Button title="Sign In" kind="primary" disabled={!writable} style={styles.inlineButton}
                     onPress={() => openSignIn(row.account!)} testID={`issue-signin-${row.account.id}`} />
                 ) : row.action ? (
@@ -145,9 +150,10 @@ export function PoolCard({ provider, heldOut: held = [] }: { provider: Provider;
   const main = summary.windows.filter((window) => WINDOW_ORDER.includes(window.name));
   const headline = main.find((window) => window.name === 'Weekly') ?? main[0] ?? null;
   const others = summary.windows.filter((window) => window !== headline);
-  const levelText = summary.level === 'down' ? 'Down' : summary.level === 'off' ? 'No accounts'
+  const proxyDown = snapshot?.proxy_ok === false;
+  const levelText = proxyDown ? 'Proxy down' : summary.level === 'down' ? 'Down' : summary.level === 'off' ? 'No accounts'
     : `${summary.ready.length} of ${summary.regular.length} ready`;
-  const levelColor_ = summary.level === 'down' ? palette.red : summary.level === 'degraded' ? palette.orange : palette.green;
+  const levelColor_ = proxyDown || summary.level === 'down' ? palette.red : summary.level === 'degraded' ? palette.orange : palette.green;
   const refill = headline?.next ?? summary.windows.find((window) => window.next)?.next ?? null;
   // At the largest text sizes the ring and its bars stack, so neither has to squeeze.
   // From the accessibility text sizes up, the headline figure moves out of the ring into ordinary text, and the
@@ -193,7 +199,7 @@ export function PoolCard({ provider, heldOut: held = [] }: { provider: Provider;
             ))}
             {refill ? (
               <Text style={type.footnote} numberOfLines={stacked ? undefined : 2}>
-                {refill.window.name === 'Weekly' ? 'Next weekly refill' : `Next ${refill.window.name === 'Session' ? '5-hour' : refill.window.name} refill`}: <Text style={{ color: system.label, fontWeight: '600' }}>{refill.account.label}</Text> {returnPhrase(refill.window.reset!)}
+                {refill.window.name === 'Weekly' ? 'Next weekly refill' : `Next ${refill.window.name === 'Session' ? '5-hour' : refill.window.name} refill`}: <Text style={{ color: system.label, fontWeight: '600' }}>{refill.account.label}</Text> {returnPhrase(refill.window.reset!).replace(/ (?=\d|AM|PM)/g, '\u00A0')}
               </Text>
             ) : !others.length ? <Text style={type.footnote}>Every window is full.</Text> : null}
           </View>
@@ -255,8 +261,8 @@ export function AccountRow({ account, last }: { account: Account; last?: boolean
           ...main.map((window) => `${window.name === 'Session' ? '5-hour' : 'weekly'} ${Math.round(window.left)}% left`)].filter(Boolean).join(', ')}
         style={({ pressed }) => [styles.accountRow, pressed && { backgroundColor: system.fill }]}>
         <View style={styles.accountTop}>
-          <StateDot state={state} size={10} />
-          <Text style={[type.headline, { flexShrink: 1 }]} numberOfLines={1}>{account.label}</Text>
+          <StateDot state={state} size={10} held={state === 'down' && heldOut(account)} />
+          <Text style={[type.headline, { flexShrink: 1 }]} numberOfLines={2}>{account.label}</Text>
           <View style={{ flex: 1 }} />
           {busy ? <Text style={type.caption}>Saving…</Text> : null}
           <SymbolView name="chevron.right" size={13} weight="semibold" tintColor={system.tertiaryLabel as unknown as string} />

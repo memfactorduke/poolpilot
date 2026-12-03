@@ -157,14 +157,14 @@ export default function AccountScreen() {
           <ProviderGlyph provider={account.provider} size={52} />
           <Text style={[type.title2, { textAlign: 'center', marginTop: 12 }]} numberOfLines={2} accessibilityRole="header">{account.label}</Text>
           <View style={styles.heroChips}>
-            <StateChip state={state} />
+            <StateChip state={state} held={state === 'down' && heldOut(account)} />
             {account.ultrafast ? (
               <Pill text={ultrafastDelivered(account) ? 'Ultrafast' : 'Ultrafast not delivered'} symbol="bolt.fill"
                 color={ultrafastDelivered(account) ? palette.indigo : palette.gray} background={ultrafastDelivered(account) ? palette.indigoSoft : palette.graySoft} />
             ) : null}
           </View>
           <Text style={[type.subhead, { textAlign: 'center', marginTop: 8 }]}>
-            {name} · {plan ? `${plan} plan` : 'Plan unknown'}
+            {name} · {plan ? `${plan} plan` : canSignIn ? 'Plan unknown' : 'API key'}
             {paused ? ', not counted while paused' : account.reserve ? ', not counted while in reserve'
               : share !== null ? `, ${percent(share)} of the pool’s capacity` : ''}
           </Text>
@@ -246,11 +246,11 @@ export default function AccountScreen() {
 
         <SectionHeader title="Details" />
         <Card>
-          {account.drain ? <><Row title="Queue position" value={account.drain.note.replace(/(\d+)d (\d+)h/g, '$1 d $2 h').replace(/(\d+)d\b/g, '$1 d').replace(/(\d+)h\b/g, '$1 h')} /><Separator /></> : null}
+          {account.drain ? <><Row title="Queue position" stacked value={account.drain.note.replace(/(\d+)d (\d+)h/g, '$1 d $2 h').replace(/(\d+)d\b/g, '$1 d').replace(/(\d+)h\b/g, '$1 h')} /><Separator /></> : null}
           {canSignIn ? <><Row title="Last sign-in" value={lastSignIn ? when(lastSignIn) : 'Not recorded yet'} /><Separator /></> : null}
-          <Row title="Sign-in"
+          {canSignIn ? <Row title="Sign-in"
             value={state === 'signin' ? `Refused by ${providerInfo(account.provider).company}` : expiry ? `${expiry < new Date() ? 'Expired' : 'Valid until'} ${when(expiry)}` : 'Unknown'}
-            valueStyle={(state === 'signin' || (expiry && expiry < new Date())) ? { color: system.red } : undefined} />
+            valueStyle={(state === 'signin' || (expiry && expiry < new Date())) ? { color: system.red } : undefined} /> : <Row title="Access" value="API key" />}
           {canSignIn ? <><Separator /><Row title="Sign-ins, last 30 days" value={String(account.auth?.reauth_count_30d ?? 0)} /></> : null}
           {['codex', 'claude'].includes(account.provider) ? (
             <><Separator /><Row title="Banked resets" value={resets ? `${resets.available}` : account.resets ? 'None' : 'Not read yet'} /></>

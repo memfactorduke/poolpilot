@@ -4,7 +4,7 @@
 // nothing from the owner.
 
 import {
-  accountsOf, accountState, failureCause, heldOut, issues, plural, pool, providerInfo, providers, relative, signInSince,
+  accountsOf, accountState, bankedResets, failureCause, heldOut, issues, plural, pool, providerInfo, providers, relative, signInSince,
   SIGN_IN_PROVIDERS, isPaused, type Issue,
 } from './model';
 import type { Account, Snapshot, Stats } from './types';
@@ -56,6 +56,13 @@ export function attention(snapshot: Snapshot | null, stats: Stats | null, showFa
     rows.push({ key: `down-${account.id}`, tone: 'bad', icon: 'alert', account, title: `${account.label} is unavailable`,
       subtitle: `${providerInfo(account.provider).name} · ${cause[0].toUpperCase()}${cause.slice(1)}. The hub routes around it.`, action: 'inspect' });
   }
+  for (const account of accountsOf(snapshot)) {
+    if (accountState(account, showFable) !== 'limit' || downProviders.has(account.provider)) continue;
+    const banked = bankedResets(account)?.available ?? 0;
+    if (!banked) continue;
+    rows.push({ key: `limit-${account.id}`, tone: 'warn', icon: 'alert', account, title: `${account.label} is at its limit`,
+      subtitle: `${providerInfo(account.provider).name} · ${plural(banked, 'banked reset')} ready to bring it back now`, action: 'inspect' });
+  }
   // Critical banners and the rows above cover the sign-in and unavailable issues; the rest (Ultrafast, trace storage)
   // become quieter rows of their own.
   for (const issue of list) {
@@ -65,7 +72,7 @@ export function attention(snapshot: Snapshot | null, stats: Stats | null, showFa
       action: issue.action?.kind === 'models' ? 'models' : issue.action ? 'inspect' : null });
   }
 
-  const affected = [...new Set(rows.filter((row) => row.tone === 'bad' && row.account).map((row) => row.account!.provider))];
+  const affected = [...new Set(rows.filter((row) => row.account && (row.tone === 'bad' || row.key.startsWith('limit-'))).map((row) => row.account!.provider))];
   const effect = affected.length ? affected.map((provider) => {
     const summary = pool(snapshot, provider, showFable);
     return `${providerInfo(provider).name} is serving on ${summary.ready.length} of ${plural(summary.regular.length, 'regular account')}.`;
