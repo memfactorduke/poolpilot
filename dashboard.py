@@ -216,6 +216,26 @@ CLAUDE_WEIGHTS = {'pro': 1, 'max': 5, 'ultra': 10, 'team': 1.25, 'team_premium':
 CAPABILITY_ORDER = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
 
 
+def account_plan(provider, seat, file, detected):
+    """An account's plan and weight, freshest evidence first, so a plan that changes upstream changes here too.
+
+    `detected` is what the provider said most recently: a Codex usage reply's `plan_type`, or the Claude profile
+    the hub reads every CLAUDE_PLAN_SECONDS. Then comes the plan in the Codex sign-in token, then the plan set by
+    hand in the account metadata, which only stands in when the provider says nothing the hub can weigh. A `weight`
+    in the account metadata overrides the plan's.
+    """
+    weights = CLAUDE_WEIGHTS if provider == 'claude' else PLAN_WEIGHTS
+    claims = file.get('id_token') if isinstance(file.get('id_token'), dict) else {}
+    token = claims.get('plan_type') or claims.get('chatgpt_plan_type') or file.get('plan_type') or ''
+    for plan in (detected, token):
+        if plan in weights:
+            break
+    else:
+        plan = seat.get('plan') or detected or token or ''
+    weight = seat.get('weight')
+    return plan, weights.get(plan) if weight is None else weight
+
+
 def ultrafast_entitlement(seat, plan, native_tiers, account_models, configured_models):
     """Return the models an account may serve at Ultrafast and the evidence used.
 
@@ -866,6 +886,7 @@ class Dashboard:
                 }
                 rows = []
                 names = {}
+                plan_sources = {}  # account -> (its metadata, its credential), to re-weigh it after a usage read
                 quota_jobs = []
                 reset_jobs = []
                 ultrafast_ids = []
@@ -904,12 +925,8 @@ class Dashboard:
                         reset_jobs.append((identifier, file["auth_index"], upstream_id, provider))
                     priority = int(file.get("priority") or 0)
                     names[identifier] = file["name"]
-                    claims = file.get('id_token') or {}
-                    detected = plan_cache.get(identifier, (0, ''))[1] if provider == 'claude' else ''
-                    plan = seat.get('plan') or claims.get('chatgpt_plan_type') or detected or file.get('plan_type') or ''
-                    weight = seat.get('weight')
-                    if weight is None:
-                        weight = (CLAUDE_WEIGHTS if provider == 'claude' else PLAN_WEIGHTS).get(plan)
+                    plan_sources[identifier] = (seat, file)
+                    plan, weight = account_plan(provider, seat, file, plan_cache.get(identifier, (0, ''))[1])
                     model_ids = [item["id"] for item in record_models]
                     ultra_models, ultra_source = ([], None)
                     if provider == "codex":
@@ -977,6 +994,17 @@ class Dashboard:
                         for job, (quota, body), error in pool.map(fetch, quota_jobs):
                             identifier, provider = job[0], job[1]
                             old = quota_cache.get(identifier, (float("-inf"), {}))
+                            # A Codex usage reply names the account's current plan, so a plan change shows within
+                            # one usage read. A failed read keeps the last plan.
+                            live = body.get("plan_type") if provider == "codex" and isinstance(body, dict) else None
+                            if isinstance(live, str) and live:
+                                previous = plan_cache.get(identifier, (0, ""))[1]
+                                if live != previous:
+                                    known = "" if live in PLAN_WEIGHTS else " (unknown plan, its weight isn't set)"
+                                    label = plan_sources[identifier][0].get("label", names[identifier])
+                                    print(f"Codex plan: {label} reads {live}"
+                                          f"{f', was {previous}' if previous else ''}{known}", file=sys.stderr, flush=True)
+                                plan_cache[identifier] = (now, live)
                             if quota:
                                 quota_cache[identifier] = (now, quota)
                                 quota_retry.pop(identifier, None)
@@ -1000,6 +1028,10 @@ class Dashboard:
                     with self.lock:
                         for row in rows:
                             row["quota"] = quota_cache.get(row["id"], (0, {}))[1]
+                            if row["provider"] == "codex":
+                                row["plan"], row["weight"] = account_plan(
+                                    "codex", *plan_sources[row["id"]], plan_cache.get(row["id"], (0, ""))[1])
+                                row["capacity_known"] = row["weight"] is not None
                             if row["provider"] == "claude":
                                 row["resets"] = self.resets.summary_for(row["id"])
                                 row["fable_resets"] = self.resets.fable_for(row["id"])

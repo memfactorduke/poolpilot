@@ -101,6 +101,18 @@ def fable_resets(snapshot, identifier):
     return count, mb.parse_time(reset_time(resets.get('next_expiry'))), refills
 
 
+def held_reason(row):
+    """Why the hub holds a ready account out, from its drain note ('Held out · reserve keeps 75% of its week, 78%
+    left · back in 1d 21h'): 'Reserve keeps 75% of its week, 78% left'. Empty when the hub isn't holding it out.
+    The note's own return time is left off; the row's right text keeps that one current."""
+    if row.get('status') != 'Held out':
+        return ''
+    note = str((row.get('drain') or {}).get('note') or '')
+    parts = [part for part in note.split(' · ') if part and part != 'Held out' and not part.startswith('back ')]
+    reason = ' · '.join(parts)
+    return reason[:1].upper() + reason[1:] if reason else 'Held out of rotation by the hub'
+
+
 def seat_record(row, fable=True):
     week = quota_window(row, 'Weekly', 10080)
     short = quota_window(row, 'Session', 300)
@@ -118,6 +130,9 @@ def seat_record(row, fable=True):
     plan, weight = row.get('plan', ''), row.get('weight')
     return {'name': row['id'], 'label': row['label'], 'provider': row['provider'],
             'state': state, 'detail': row.get('status', '') if state == 'blocked' else '',
+            # Held out by the hub (a reserve at its floor, or an account that would bill extra usage): not spent,
+            # so the menu says why instead of 'Out'.
+            'held': held_reason(row) if state == 'cooldown' else '',
             'priority': row.get('priority', 0), 'reserve': row.get('reserve', False),
             'plan': plan, 'weight': weight, 'capacity_known': row.get('capacity_known', False),
             'week': week, 'short': short,
@@ -232,6 +247,17 @@ class ClaudeUI(claude.PoolUI):
             seat.plan = mb.plan_badge(data.get('plan', ''), None, claude.PLAN_NAMES)
         seat.scoped = [mb.Scoped(item['name'], item['used'], mb.parse_time(item['reset_at']))
                        for item in data.get('scoped', [])]
+        seat.held = data.get('held') or ''
+
+    @staticmethod
+    def state_label(seat, text):
+        return 'Held out' if getattr(seat, 'held', '') else text
+
+    @staticmethod
+    def seat_lines(seat, m, stale, has_detail):
+        held = getattr(seat, 'held', '')
+        line = [('pause.circle.fill', mb.C.secondary(), held, mb.C.secondary())] if held else []
+        return line + claude.PoolUI.seat_lines(seat, m, stale, has_detail)
 
     @staticmethod
     def footer_rows(layout, y, row_height, font):

@@ -22,6 +22,20 @@ def row(label, **fields):
 
 
 class MenuStatusTest(unittest.TestCase):
+    def test_an_account_the_hub_holds_out_says_why_instead_of_out(self):
+        note = 'Held out · reserve keeps 75% of its week, 78% left · back in 1d 21h'
+        record = poolpilot.seat_record(row('Reserve', available=False, status='Held out', reserve=True,
+                                           drain={'position': None, 'note': note, 'out_until': None}))
+        self.assertEqual((record['state'], record['held']), ('cooldown', 'Reserve keeps 75% of its week, 78% left'))
+        seat = poolpilot.mb.parse_seat(record, 'claude')
+        self.assertEqual(poolpilot.ClaudeUI.state_label(seat, 'Out'), 'Held out')
+        spent = poolpilot.mb.parse_seat(poolpilot.seat_record(row('Spent', available=False, status='Cooling down')),
+                                        'claude')
+        self.assertEqual(poolpilot.ClaudeUI.state_label(spent, 'Out'), 'Out')
+        paid = poolpilot.seat_record(row('Paid', available=False, status='Held out', drain={
+            'note': 'Held out · past its limit, and its paid-usage cap is $0 · back at 5:30 pm'}))
+        self.assertEqual(paid['held'], 'Past its limit, and its paid-usage cap is $0')
+
     def test_banked_resets_reach_the_seat(self):
         record = poolpilot.seat_record(row('Work', provider='codex', available=False, status='error',
                                            resets={'available': 2, 'next_expiry': 1795000000}))
