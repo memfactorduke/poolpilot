@@ -1,0 +1,33 @@
+import { NativeTabs } from 'expo-router/native-tabs';
+import { useMemo } from 'react';
+
+import { useHub } from '@/lib/hub';
+import { attention } from '@/lib/attention';
+import { usePalette } from '@/lib/theme';
+
+export default function TabsLayout() {
+  const { snapshot, stats, showFable } = useHub();
+  const palette = usePalette();
+  const urgent = useMemo(() => attention(snapshot, stats, showFable).count, [snapshot, stats, showFable]);
+  return (
+    <NativeTabs tintColor={palette.brand}>
+      <NativeTabs.Trigger name="pool">
+        <NativeTabs.Trigger.Label>Pool</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Icon sf={{ default: 'square.stack.3d.up', selected: 'square.stack.3d.up.fill' }} />
+        {urgent ? <NativeTabs.Trigger.Badge>{String(urgent)}</NativeTabs.Trigger.Badge> : null}
+      </NativeTabs.Trigger>
+      <NativeTabs.Trigger name="models">
+        <NativeTabs.Trigger.Label>Models</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Icon sf={{ default: 'cpu', selected: 'cpu.fill' }} />
+      </NativeTabs.Trigger>
+      <NativeTabs.Trigger name="activity">
+        <NativeTabs.Trigger.Label>Sign-ins</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Icon sf={{ default: 'clock.arrow.circlepath', selected: 'clock.arrow.circlepath' }} />
+      </NativeTabs.Trigger>
+      <NativeTabs.Trigger name="settings">
+        <NativeTabs.Trigger.Label>Hub</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Icon sf={{ default: 'server.rack', selected: 'server.rack' }} />
+      </NativeTabs.Trigger>
+    </NativeTabs>
+  );
+}
