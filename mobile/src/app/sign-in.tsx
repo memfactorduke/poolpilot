@@ -325,7 +325,7 @@ function Step({ n, text }: { n: number; text: string }) {
 
 const styles = StyleSheet.create({
   bar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingBottom: 12, gap: 8 },
-  barButton: { fontSize: 17, width: 56 },
+  barButton: { fontSize: 17, minWidth: 56 },
   barTitle: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
   ringText: { fontSize: 9, fontWeight: '700', color: system.secondaryLabel },
   webWrap: { flex: 1, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: system.separator as unknown as string, backgroundColor: '#fff' },
