@@ -187,16 +187,61 @@ class InventoryTest(unittest.TestCase):
         plans = {'plus': 'plus', 'pro100': 'prolite', 'pro200': 'pro', 'pro500': 'promax',
                  'premium': 'self_serve_business_prolite'}
         _, rows = collect_once([{'name': name, 'id': name, 'provider': 'codex', 'status': 'active',
-                                 'id_token': {'chatgpt_plan_type': plan}} for name, plan in plans.items()],
+                                 'id_token': {'plan_type': plan}} for name, plan in plans.items()],
                                labels={name: {'label': name} for name in plans})
         self.assertEqual({label: row['weight'] for label, row in rows.items()},
                          {'plus': 1, 'pro100': 10, 'pro200': 20, 'pro500': 50, 'premium': 10})
 
-    def test_operator_plan_and_weight_win(self):
-        _, rows = collect_once([claude_file('max.json', 'a')],
-                               {'a': {'organization_type': 'claude_max', 'rate_limit_tier': 'default_claude_max_20x'}},
-                               {'max.json': {'label': 'Max', 'plan': 'team', 'weight': 3}})
-        self.assertEqual((rows['Max']['plan'], rows['Max']['weight']), ('team', 3))
+    def test_codex_plan_follows_the_usage_reply_over_a_stale_pin(self):
+        # Pinned as Pro $500 by hand, then moved to Pro $100 upstream: the usage reply says so.
+        files = [{'name': 'fd.json', 'id': 'fd.json', 'provider': 'codex', 'auth_index': 'f', 'status': 'active',
+                  'id_token': {'plan_type': 'promax'}}]
+        app, rows = collect_once(files, labels={'fd.json': {'label': 'FD', 'plan': 'promax'}},
+                                 bodies={'f': {'plan_type': 'prolite'}})
+        self.assertEqual((rows['FD']['plan'], rows['FD']['weight'], rows['FD']['capacity_known']), ('prolite', 10, True))
+
+    def test_a_failed_usage_read_keeps_the_last_codex_plan(self):
+        files = [{'name': 'fd.json', 'id': 'fd.json', 'provider': 'codex', 'auth_index': 'f', 'status': 'active',
+                  'id_token': {'plan_type': 'promax'}}]
+        app, _ = collect_once(files, labels={'fd.json': {'label': 'FD'}})
+        passes = []
+
+        class SecondPassFails(OnePass):
+            def wait(self, _):
+                passes.append({row['label']: (row['plan'], row['weight']) for row in app.snapshot['accounts']})
+                if len(passes) == 2:
+                    raise Stop
+                app.proxy.quotas = {'f': OSError('down')}
+                app.quota_stale = {row['id'] for row in app.snapshot['accounts']}
+
+        app.proxy.bodies = {'f': {'plan_type': 'prolite'}}
+        app.inventory_changed = SecondPassFails()
+        run_pass(app)
+        self.assertEqual(passes, [{'FD': ('prolite', 10)}, {'FD': ('prolite', 10)}])
+
+    def test_an_unknown_codex_plan_falls_back_to_the_token_then_the_pin(self):
+        files = [{'name': 'a.json', 'id': 'a.json', 'provider': 'codex', 'auth_index': 'a', 'status': 'active',
+                  'id_token': {'plan_type': 'pro'}},
+                 {'name': 'b.json', 'id': 'b.json', 'provider': 'codex', 'auth_index': 'b', 'status': 'active'}]
+        app, _ = collect_once(files, labels={'a.json': {'label': 'A'}, 'b.json': {'label': 'B', 'plan': 'plus'}},
+                              bodies={'a': {'plan_type': 'pro_ultra'}, 'b': {'plan_type': 'pro_ultra'}})
+        rows = run_pass(app)
+        self.assertEqual((rows['A']['plan'], rows['A']['weight']), ('pro', 20))
+        self.assertEqual((rows['B']['plan'], rows['B']['weight']), ('plus', 1))
+
+    def test_operator_weight_wins_but_a_pinned_plan_yields_to_the_provider(self):
+        _, rows = collect_once([claude_file('max.json', 'a'), claude_file('pin.json', 'b')],
+                               {'a': {'organization_type': 'claude_max', 'rate_limit_tier': 'default_claude_max_20x'},
+                                'b': {'organization_type': 'claude_max', 'rate_limit_tier': 'default_claude_max_20x'}},
+                               {'max.json': {'label': 'Max', 'plan': 'team', 'weight': 3},
+                                'pin.json': {'label': 'Pin', 'plan': 'team'}})
+        self.assertEqual((rows['Max']['plan'], rows['Max']['weight']), ('ultra', 3))
+        self.assertEqual((rows['Pin']['plan'], rows['Pin']['weight']), ('ultra', 10))
+
+    def test_a_pinned_plan_stands_in_when_the_provider_says_nothing(self):
+        _, rows = collect_once([claude_file('quiet.json', 'q')], {'q': {}},
+                               {'quiet.json': {'label': 'Quiet', 'plan': 'team_premium'}})
+        self.assertEqual((rows['Quiet']['plan'], rows['Quiet']['weight']), ('team_premium', 6.25))
 
     def test_codex_rows_carry_banked_resets(self):
         app, rows = collect_once([{'name': 'a.json', 'id': 'a.json', 'provider': 'codex', 'auth_index': 'x',
