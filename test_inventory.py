@@ -153,6 +153,26 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(app.proxy.quota_calls, ['a'])
         self.assertEqual(app.proxy.profile_calls, ['a'])
 
+    def test_refused_claude_refresh_needs_sign_in_once_its_token_runs_out(self):
+        # The proxy keeps retrying a Claude refresh the provider refused, so it never sets requires_sign_in.
+        refused = {'code': 'invalid_grant', 'http_status': 400,
+                   'message': 'token refresh failed with status 400: {"error": "invalid_grant", '
+                              '"error_description": "Refresh token expired"}'}
+        app, rows = collect_once(
+            [claude_file('dead.json', 'a', status='error', unavailable=True, requires_sign_in=False,
+                         refresh_error=refused, access_token_expires_at='2026-01-01T00:00:00Z'),
+             claude_file('fresh.json', 'b', status='error', unavailable=True, requires_sign_in=False,
+                         refresh_error=refused, access_token_expires_at='2999-01-01T00:00:00Z')],
+            {'a': {'organization_type': 'claude_team'}, 'b': {'organization_type': 'claude_team'}},
+            {'dead.json': {'label': 'Dead'}, 'fresh.json': {'label': 'Fresh'}})
+        dead, fresh = rows['Dead'], rows['Fresh']
+        self.assertEqual((dead['status'], dead['requires_sign_in'], dead['available']),
+                         ('Sign-in required', True, False))
+        self.assertEqual(dead['refresh_error'], refused)
+        # A token that still works keeps serving while the proxy retries the refresh.
+        self.assertEqual((fresh['status'], fresh['requires_sign_in']), ('Cooling down', False))
+        self.assertEqual(app.proxy.quota_calls, ['b'])
+
     def test_claude_plan_sets_account_weight(self):
         _, rows = collect_once(
             [claude_file('max.json', 'a'), claude_file('five.json', 'b'), claude_file('pro.json', 'c'),
