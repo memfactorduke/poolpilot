@@ -87,11 +87,19 @@ CHATGPT_LOGIN_AUTH = '''# Use this Mac's ChatGPT sign-in for the desktop's nativ
 # Codex refreshes that sign-in, so a revoked one fails account reads (and T3 Code's probe) until `codex login`.
 requires_openai_auth = true'''
 GATEWAY_ONLY_AUTH = '''# Authenticate with the gateway key alone: Codex never reads or refreshes a ChatGPT sign-in here.
-# Requests still carry service_tier (Fast, Ultrafast). Codex hides image_gen and the desktop's speed picker.
+# Codex desktop then hides its speed picker and sends every request at Standard; the CLI still sends service_tier.
 requires_openai_auth = false'''
+MANAGED_PROVIDER_KEYS = {"name", "base_url", "model_catalog_url", "wire_api", "supports_websockets",
+                         "requires_openai_auth", "experimental_bearer_token"}
+DESKTOP_APPS = (Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli"), Path("/Applications/Codex.app"),
+                Path.home() / "Applications/Codex.app")
 
 
-def provider(client_key, catalog, inference=INFERENCE, chatgpt_login=True):
+def codex_desktop_installed(candidates=DESKTOP_APPS):
+    return any(path.exists() for path in candidates)
+
+
+def provider(client_key, catalog, inference=INFERENCE, chatgpt_login=True, extra=""):
     return f'''
 [model_providers.poolpilot]
 name = "PoolPilot"
@@ -101,7 +109,7 @@ wire_api = "responses"
 supports_websockets = true
 {CHATGPT_LOGIN_AUTH if chatgpt_login else GATEWAY_ONLY_AUTH}
 experimental_bearer_token = {json.dumps(client_key)}
-'''
+''' + extra
 
 
 def installed_chatgpt_login(raw):
@@ -149,6 +157,37 @@ def remove_managed_block(raw, begin, end):
     return before.rstrip() + ("\n\n" + kept + "\n" if kept else "\n") + (("\n" + after) if after.strip() else "")
 
 
+def provider_extras(raw, begin, end):
+    """Settings added to the PoolPilot provider that the installer doesn't manage, such as `stream_max_retries`.
+
+    Returns the config without the lines after the END marker that still belong to the provider table
+    (left there, they would land in whatever table precedes the rewritten block), and the text to carry
+    into the new block: lines after the managed keys and after END verbatim, then any other unmanaged keys.
+    """
+    match = re.search(re.escape(begin) + r"\n?([\s\S]*?)" + re.escape(end) + r"\n?", raw)
+    if match is None:
+        return raw, ""
+    header = re.compile(r"^\s*\[")
+
+    def until_header(lines):
+        stop = next((index for index, text in enumerate(lines) if header.match(text)), len(lines))
+        return "".join(lines[:stop]).strip("\n"), stop
+
+    block = match.group(1).splitlines(keepends=True)
+    token = next((index for index, text in enumerate(block)
+                  if re.match(r"^\s*experimental_bearer_token\s*=", text)), None)
+    kept, _ = until_header(block[token + 1:]) if token is not None else ("", 0)
+    tail = raw[match.end():].splitlines(keepends=True)
+    moved, stop = until_header(tail)
+    verbatim = "\n".join(filter(None, [kept, moved]))
+    listed = set(tomllib.loads(verbatim)) if verbatim else set()
+    provider_table = tomllib.loads(raw).get("model_providers", {}).get("poolpilot", {})
+    loose = [f"{key} = {json.dumps(value)}" for key, value in provider_table.items()
+             if key not in MANAGED_PROVIDER_KEYS and key not in listed and isinstance(value, (str, int, float, bool))]
+    extra = "\n".join(filter(None, [verbatim, *loose]))
+    return raw[:match.end()] + "".join(tail[stop:]), (extra + "\n" if extra else "")
+
+
 def codex_config(raw, client_key, catalog, inference=INFERENCE, chatgpt_login=None):
     begin = "# BEGIN POOLPILOT MANAGED PROVIDER"
     end = "# END POOLPILOT MANAGED PROVIDER"
@@ -158,13 +197,15 @@ def codex_config(raw, client_key, catalog, inference=INFERENCE, chatgpt_login=No
     if chatgpt_login is None:
         installed = installed_chatgpt_login(raw) if begin in raw else None
         chatgpt_login = True if installed is None else installed
+    extra = ""
     if begin in raw:
+        raw, extra = provider_extras(raw, begin, end)
         raw = remove_managed_block(raw, begin, end)
     elif "poolpilot" in original.get("model_providers", {}):
         raise ValueError("A different PoolPilot provider already exists.")
     raw = select_default_provider(raw)
     raw = pin_catalog_discovery(raw)
-    block = provider(client_key, catalog, inference, chatgpt_login).lstrip()
+    block = provider(client_key, catalog, inference, chatgpt_login, extra).lstrip()
     updated = raw.rstrip() + "\n\n" + begin + "\n" + block + end + "\n"
     tomllib.loads(updated)
     return updated
@@ -178,8 +219,12 @@ def main():
     parser.add_argument('--inference', default=INFERENCE)
     parser.add_argument("--chatgpt-login", choices=("use", "skip"),
                         help="use: rely on this Mac's ChatGPT sign-in (desktop speed picker, image_gen). "
-                             "skip: the gateway key alone, never needing `codex login`. "
+                             "skip: the gateway key alone, never needing `codex login`; Codex desktop then "
+                             "sends every request at Standard. "
                              "Default: keep the installed choice, or use on a first install.")
+    parser.add_argument("--allow-desktop-standard", action="store_true",
+                        help="Allow --chatgpt-login skip on a Mac with the Codex desktop app, "
+                             "which then loses Fast and Ultrafast.")
     args = parser.parse_args()
     key = args.key_file.read_text().strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{24,256}", key):
@@ -194,6 +239,10 @@ def main():
     global_raw = global_config.read_text() if global_config.exists() else ""
     if args.chatgpt_login:
         chatgpt_login = args.chatgpt_login == "use"
+        if not chatgpt_login and codex_desktop_installed() and not args.allow_desktop_standard:
+            parser.error("--chatgpt-login skip makes the Codex desktop app on this Mac hide its speed picker and "
+                         "send every request at Standard, so Fast and Ultrafast stop working there. Keep the "
+                         "ChatGPT sign-in (omit the flag or pass `use`), or add --allow-desktop-standard.")
     else:
         installed = [installed_chatgpt_login(path.read_text()) for path in (global_config, profile) if path.exists()]
         chatgpt_login = next((value for value in installed if value is not None), True)
@@ -222,6 +271,9 @@ def main():
         atomic_private(global_config, updated_codex)
         atomic_private(claude_config, updated_claude)
     print("PoolPilot Codex profile installed" + (" and Codex and Claude Code defaults updated." if args.defaults else "."))
+    if not chatgpt_login and codex_desktop_installed():
+        print("Warning: Codex uses the gateway key alone here, so the Codex desktop app sends every request at "
+              "Standard. Rerun with --chatgpt-login use to get Fast and Ultrafast back in the desktop.")
 
 
 if __name__ == "__main__":
