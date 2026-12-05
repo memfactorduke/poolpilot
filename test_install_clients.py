@@ -1,5 +1,8 @@
+import contextlib
 import importlib.util
+import io
 import os
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -73,6 +76,27 @@ class CodexConfigTest(unittest.TestCase):
         self.assertEqual(again.count('[hooks.state]'), 1)
         self.assertEqual(self.configure(again, expect_login=False), again)
 
+    def test_settings_added_after_the_block_stay_in_the_provider(self):
+        # Keys written after END still belong to [model_providers.poolpilot]. A reinstall used to move
+        # them above the new block, into whatever table came before it.
+        first = self.configure('[tui]\nscreen_reader_detection_done = true\n')
+        tuned = first + '# Retry through upstream overloads.\nstream_max_retries = 12\nrequest_max_retries = 8\n'
+        again = self.configure(tuned)
+        parsed = tomllib.loads(again)
+        self.assertEqual(parsed['tui'], {'screen_reader_detection_done': True})
+        provider = parsed['model_providers']['poolpilot']
+        self.assertEqual((provider['stream_max_retries'], provider['request_max_retries']), (12, 8))
+        self.assertIn('# Retry through upstream overloads.', again)
+        self.assertEqual(self.configure(again), again)
+        self.assertEqual(self.configure(again, chatgpt_login=False, expect_login=False).count('stream_max_retries'), 1)
+
+    def test_settings_added_inside_the_block_survive_a_reinstall(self):
+        first = self.configure('model = "x"\n')
+        tuned = first.replace('wire_api = "responses"\n', 'wire_api = "responses"\nstream_max_retries = 12\n')
+        again = self.configure(tuned)
+        self.assertEqual(tomllib.loads(again)['model_providers']['poolpilot']['stream_max_retries'], 12)
+        self.assertEqual(self.configure(again), again)
+
     def test_installed_choice_reads_none_without_a_provider(self):
         self.assertIsNone(install_clients.installed_chatgpt_login(''))
         self.assertIsNone(install_clients.installed_chatgpt_login('model = "x"\n'))
@@ -95,6 +119,43 @@ class CodexConfigTest(unittest.TestCase):
         raw = 'instructions = """\nmodel_provider = keep me\n"""\nmodel_provider = "openai"\n'
         updated = self.configure(raw)
         self.assertEqual(tomllib.loads(updated)['instructions'], 'model_provider = keep me\n')
+
+
+class DesktopGuardTest(unittest.TestCase):
+    def run_installer(self, *flags, desktop=True):
+        with tempfile.TemporaryDirectory() as home:
+            key = Path(home) / 'key'
+            key.write_text(KEY)
+            argv, environ, detect = sys.argv, dict(os.environ), install_clients.codex_desktop_installed
+            sys.argv = ['install-clients.py', str(key), '--defaults', *flags]
+            os.environ['HOME'] = home
+            install_clients.codex_desktop_installed = lambda: desktop
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                    install_clients.main()
+                return tomllib.loads((Path(home) / '.codex' / 'config.toml').read_text()), err.getvalue()
+            finally:
+                sys.argv, install_clients.codex_desktop_installed = argv, detect
+                os.environ.clear()
+                os.environ.update(environ)
+
+    def test_skip_is_refused_where_the_codex_desktop_app_is_installed(self):
+        # Without the ChatGPT sign-in, Codex desktop sends every request at Standard.
+        with self.assertRaises(SystemExit):
+            self.run_installer('--chatgpt-login', 'skip')
+
+    def test_skip_is_allowed_without_the_desktop_app_or_when_asked(self):
+        for flags, desktop in ((('--chatgpt-login', 'skip'), False),
+                               (('--chatgpt-login', 'skip', '--allow-desktop-standard'), True)):
+            config, _ = self.run_installer(*flags, desktop=desktop)
+            self.assertIs(config['model_providers']['poolpilot']['requires_openai_auth'], False)
+
+    def test_desktop_detection_checks_each_candidate(self):
+        with tempfile.TemporaryDirectory() as root:
+            present = Path(root) / 'Codex.app'
+            self.assertFalse(install_clients.codex_desktop_installed((present,)))
+            present.mkdir()
+            self.assertTrue(install_clients.codex_desktop_installed((Path(root) / 'missing', present)))
 
 
 class FileWriteTest(unittest.TestCase):

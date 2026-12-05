@@ -23,6 +23,8 @@ def main():
     parser.add_argument('--menu-only', action='store_true')
     parser.add_argument('--chatgpt-login', choices=('use', 'skip'),
                         help="Passed to install-clients.py: rely on this Mac's ChatGPT sign-in, or skip it")
+    parser.add_argument('--allow-desktop-standard', action='store_true',
+                        help='Passed to install-clients.py: allow skip even though Codex desktop then runs at Standard')
     args = parser.parse_args()
     hub = args.hub.rstrip('/')
     parsed = urlsplit(hub)
@@ -55,7 +57,8 @@ def main():
         if not args.menu_only:
             subprocess.run([sys.executable, str(ROOT / 'install-clients.py'), str(args.key_file.resolve()),
                             '--defaults', '--catalog', hub + '/codex/models', '--inference', inference,
-                            *(['--chatgpt-login', args.chatgpt_login] if args.chatgpt_login else [])], check=True)
+                            *(['--chatgpt-login', args.chatgpt_login] if args.chatgpt_login else []),
+                            *(['--allow-desktop-standard'] if args.allow_desktop_standard else [])], check=True)
         subprocess.run(['launchctl', 'bootout', f'gui/{os.getuid()}/local.poolpilot.menu'], capture_output=True)
         subprocess.run(['pkill', '-TERM', '-f', str(destination / 'Contents/MacOS/PoolPilot')], capture_output=True)
         deadline = time.monotonic() + 5
