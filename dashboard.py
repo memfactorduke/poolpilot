@@ -27,7 +27,7 @@ import traces
 import usage_source
 from reauth import Reauth, ReauthError
 from model_policy import ModelPolicy, excluded
-from auth_history import AuthHistory
+from auth_history import AuthHistory, timestamp
 from alerts import Alerts
 from resets import CLAUDE_STATUS_URL, BankedResets, claude_grants, fable_grants, fable_summary, summary as reset_summary
 import drain
@@ -589,6 +589,22 @@ def account_id(row):
     return hashlib.sha256(row["name"].encode()).hexdigest()[:24]
 
 
+def needs_sign_in(file, now=None):
+    """Whether a proxy credential can only come back with a new sign-in.
+
+    The proxy flags a revoked Codex sign-in itself, but it keeps retrying a Claude refresh the provider refused
+    with invalid_grant ("Refresh token expired") and calls the account "error (retrying)". Once its access token
+    has run out too, nothing can serve it until someone signs in again.
+    """
+    if file.get("requires_sign_in"):
+        return True
+    error = file.get("refresh_error")
+    if not isinstance(error, dict) or error.get("code") != "invalid_grant":
+        return False
+    expiry = timestamp(file.get("access_token_expires_at"))
+    return expiry is not None and expiry <= (time.time() if now is None else now)
+
+
 class Dashboard:
     def __init__(self, config):
         self.config = config
@@ -782,7 +798,7 @@ class Dashboard:
             if not file.get("name") or (file.get("provider") or file.get("type")) != "codex":
                 continue
             identifier = account_id(file)
-            if (not file.get("auth_index") or file.get("disabled") or file.get("requires_sign_in")
+            if (not file.get("auth_index") or file.get("disabled") or needs_sign_in(file)
                     or now - cache.get(identifier, (float("-inf"), {}))[0] < NATIVE_CATALOG_SECONDS):
                 continue
             seat = self.labels.get(file["name"], {})
@@ -813,7 +829,7 @@ class Dashboard:
             identifier = account_id(file)
             # An account the hub holds out keeps its plan: the reserve is held out most of every week.
             switched_on = not file.get("disabled") or file["name"] in self.held_out
-            if (file.get("auth_index") and switched_on and not file.get("requires_sign_in")
+            if (file.get("auth_index") and switched_on and not needs_sign_in(file)
                     and now - cache.get(identifier, (float("-inf"), ""))[0] >= CLAUDE_PLAN_SECONDS):
                 jobs.append((identifier, file["auth_index"]))
 
@@ -904,7 +920,7 @@ class Dashboard:
                     provider = file.get("provider") or file.get("type") or "unknown"
                     held_out = file["name"] in self.held_out
                     enabled = not bool(file.get("disabled")) or held_out
-                    requires_sign_in = bool(file.get("requires_sign_in"))
+                    requires_sign_in = needs_sign_in(file)
                     available = enabled and not held_out and not bool(file.get("unavailable")) and not requires_sign_in
                     # The proxy marks a rate-limited or backing-off credential unavailable with status
                     # "error"; only requires_sign_in means the account needs a new sign-in.
@@ -1431,7 +1447,7 @@ class Dashboard:
         for file in self.proxy.manage("/credentials")["files"]:
             if file.get("name") and account_id(file) == identifier:
                 fields = {"paused": paused, "enabled": not paused,
-                          "available": not paused and not file.get("requires_sign_in") and not file.get("unavailable")}
+                          "available": not paused and not needs_sign_in(file) and not file.get("unavailable")}
                 with self.status_lock:
                     self.proxy.manage("/credentials/status", "PATCH", {"name": file["name"], "disabled": paused})
                     # The operator owns the switch from here: the drain no longer holds the account out, so it never
@@ -1460,7 +1476,7 @@ class Dashboard:
             raise ReauthError(400, "Only Codex and Claude accounts have banked resets.")
         if kind == "fable" and provider != "claude":
             raise ReauthError(400, "Only Claude accounts have Fable resets.")
-        if record.get("requires_sign_in") or not record.get("auth_index"):
+        if needs_sign_in(record) or not record.get("auth_index"):
             raise ReauthError(409, f"Sign in to {label} again before using a reset.")
         upstream_id = ((record.get("id_token") or {}).get("chatgpt_account_id")
                        or self.labels.get(record["name"], {}).get("account_id"))
