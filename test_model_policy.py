@@ -136,21 +136,22 @@ class ModelPolicyTest(unittest.TestCase):
         self.assertNotIn('ultrafast', [tier['id'] for tier in models[0].get('service_tiers', [])])
 
     def test_catalog_capability_order_and_speed_metadata(self):
-        order = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
+        order = ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
         upstream = [{'slug': slug, 'priority': 99 - i,
                      'service_tiers': [{'id': 'priority'}], 'context_window': 12345}
                     for i, slug in enumerate(reversed(order))]
         self.proxy.get_models = lambda provider, version: upstream
-        app = self.app({'ultrafast_models': order[:2]}, [
+        app = self.app({'ultrafast_models': order[1:3]}, [
             {'provider': 'codex', 'enabled': True, 'available': True, 'ultrafast': True,
-             'ultrafast_models': order[:2], 'models': order}])
+             'ultrafast_models': order[1:3], 'models': order}])
         self.policy.initialize()
         models = app.codex_catalog('0.166.0')['models']
         self.assertEqual([m['slug'] for m in models], order)
         self.assertEqual([m['slug'] for m in sorted(models, key=lambda m: m['priority'])], order)
-        self.assertEqual([t['id'] for t in models[0]['service_tiers']], ['priority', 'ultrafast'])
-        self.assertEqual(models[0]['service_tiers'][1]['name'], 'Ultrafast')
-        self.assertEqual([t['id'] for t in models[2]['service_tiers']], ['priority'])
+        self.assertEqual([t['id'] for t in models[0]['service_tiers']], ['priority'])
+        self.assertEqual([t['id'] for t in models[1]['service_tiers']], ['priority', 'ultrafast'])
+        self.assertEqual(models[1]['service_tiers'][1]['name'], 'Ultrafast')
+        self.assertEqual([t['id'] for t in models[3]['service_tiers']], ['priority'])
         self.assertTrue(all(m['context_window'] == 12345 for m in models))
 
     def test_ultrafast_appears_only_with_an_enabled_entitled_account(self):
