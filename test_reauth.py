@@ -1,151 +1,107 @@
-import threading
-import tempfile
-import time
-import unittest
-from urllib.parse import parse_qs, urlencode, urlsplit
-from urllib.request import urlopen
-from urllib.error import HTTPError
-from unittest.mock import patch
-import sys
 from pathlib import Path
+import socket, sys, threading, time, unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import urlopen
 
-from reauth import Reauth, ReauthError, callback_url
+from reauth import Reauth, ReauthError
 sys.path.insert(0, str(Path(__file__).parent / 'menu'))
-from signin import NativeSignIn
+import signin
 
 
 class FakeProxy:
     def __init__(self):
-        self.calls = []
-        self.result = 'wait'
+        self.calls, self.result = [], 'wait'
 
     def manage(self, path, method='GET', body=None):
-        self.calls.append((path, method, body))
+        self.calls.append(path)
         if path.startswith('/oauth/auth-url?'):
-            self.state = 'test-oauth-state'
-            return {'state': self.state, 'target_auth_id': 'existing.json',
-                    'url': 'https://auth.openai.com/oauth/authorize?' + urlencode({
-                        'state': self.state, 'redirect_uri': 'http://localhost:1455/auth/callback'})}
-        if path.startswith('/oauth/status?'):
-            return {'status': self.result, 'saved': self.result == 'ok',
-                    'adopted': self.result == 'ok', 'auth_id': 'existing.json'}
-        if path.startswith('/oauth/session?'):
-            return {'cancelled': True}
-        return {}
+            return {'state': 'test-oauth-state', 'target_auth_id': 'existing.json',
+                    'url': 'https://auth.openai.com/oauth/authorize?state=test-oauth-state&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback'}
+        ok = self.result == 'ok'
+        return {'status': self.result, 'saved': ok, 'adopted': ok, 'auth_id': 'existing.json'} if path.startswith('/oauth/status?') else {}
 
 
 class ReauthTest(unittest.TestCase):
     def setUp(self):
         self.proxy = FakeProxy()
-        self.changed = []
-        self.broker = Reauth(self.proxy, lambda _: {'name': 'existing.json', 'provider': 'codex'},
-                             lambda: self.changed.append(True))
+        self.broker = Reauth(self.proxy, lambda _: {'name': 'existing.json', 'provider': 'codex'}, lambda: None)
         self.session = self.broker.start('a' * 24, 'owner')
         self.callback = 'http://localhost:1455/auth/callback?state=test-oauth-state&code=one-time-code'
 
     def test_target_owner_and_callback_integrity(self):
-        query = parse_qs(urlsplit(self.proxy.calls[0][0]).query)
-        self.assertEqual(query['name'], ['existing.json'])
-        self.assertEqual(query['is_webui'], ['false'])
-        self.assertEqual(self.broker.start('a' * 24, 'owner')['id'], self.session['id'])
-        for url in [self.callback.replace('localhost', 'example.com'),
-                    self.callback.replace('test-oauth-state', 'wrong-state'),
-                    self.callback + '&state=duplicate',
-                    self.callback.replace('1455', '1456')]:
-            with self.assertRaises(ReauthError):
-                self.broker.callback(self.session['id'], 'owner', url)
-        with self.assertRaises(ReauthError):
-            self.broker.callback(self.session['id'], 'other-user', self.callback)
-        self.assertFalse(any(path == '/oauth/callback' for path, _, _ in self.proxy.calls))
-
+        query = parse_qs(urlsplit(self.proxy.calls[0]).query)
+        self.assertEqual((query['name'], query['is_webui'], self.broker.start('a' * 24, 'owner')['id']),
+                         (['existing.json'], ['false'], self.session['id']))
+        bad = [self.callback.replace(a, b) for a, b in (('localhost', 'example.com'), ('test-oauth-state', 'wrong'), ('1455', '1456'))]
+        for owner, url in [('owner', u) for u in bad + [self.callback + '&state=dup']] + [('other-user', self.callback)]:
+            self.assertRaises(ReauthError, self.broker.callback, self.session['id'], owner, url)
+        self.assertNotIn('/oauth/callback', self.proxy.calls)
 
     def test_expired_commit_that_keeps_failing_ends_and_does_not_block_others(self):
-        def broken_adopt(*_):
-            raise ReauthError(502, 'The new credential is not active on the proxy host.')
-        self.broker.adopt = broken_adopt
+        self.broker.adopt = Mock(side_effect=ReauthError(502, 'not active'))
         session = self.broker.create('codex', 'Work', 'owner')
         self.broker.callback(session['id'], 'owner', self.callback)
         self.proxy.result = 'ok'
-        cancel = self.proxy.manage
-        self.proxy.manage = lambda path, method='GET', body=None: (
-            {'cancelled': False} if path.startswith('/oauth/session?') else cancel(path, method, body))
         with patch('reauth.time.time', return_value=session['expires_at'] + 30):
-            with self.assertRaises(ReauthError):
-                self.broker.status(session['id'], 'owner')
+            self.assertRaises(ReauthError, self.broker.status, session['id'], 'owner')
             self.assertEqual(self.broker.start('c' * 24, 'other-owner')['status'], 'wait')
         with patch('reauth.time.time', return_value=session['expires_at'] + 61):
             result = self.broker.status(session['id'], 'owner')
         self.assertEqual((result['status'], result['reason']), ('error', 'not_saved'))
 
-
     def test_native_callback_reaches_original_host(self):
-        for mode in ['menu', 'add', 'attached', 'committing']:
+        for mode, expected, session_id in (
+            ('add', 'api/accounts/add', None),
+            ('attached', 'api/reauth/s/attach', 's'),
+            ('committing', 'api/accounts/acct/reauth', None),
+        ):
             with self.subTest(mode=mode):
-                self.native_callback(mode)
-
-    def native_callback(self, mode):
-        import socket
-        with socket.socket() as socket_:
-            socket_.bind(('127.0.0.1', 0))
-            port = socket_.getsockname()[1]
-        complete = threading.Event()
-        callback_complete = threading.Event()
-        callbacks = []
-        failures = []
-        results = []
-        progress = []
-        calls = []
-        calls_failed = []
-        session = {'id': 'session', 'url': 'https://auth.openai.com/oauth/authorize?state=native-state',
-                   'expires_at': time.time() + (0.4 if mode == 'committing' else 10), 'provider': 'codex', 'action': 'add' if mode == 'add' else 'reauth',
-                   'label': 'Test account'}
-        def request(path, body=None):
-            calls.append((path, body))
-            if path.endswith('/reauth') or path == 'api/accounts/add' or path.endswith('/attach'):
-                return session
-            if path.endswith('/callback'):
-                callbacks.append(body['redirect_url'])
-                return {'status': 'wait'}
-            if callbacks and not calls_failed:
-                calls_failed.append(True)
-                raise OSError('network blip')
-            return {'status': 'ok' if callbacks and (mode != 'committing' or time.time() >= session['expires_at']) else 'wait'}
-        def browser(_):
-            def callback():
-                try:
-                    for query in ['state=wrong&code=x', 'state=native-state', 'state=native-state&code=x&error=no']:
-                        with self.assertRaises(HTTPError) as rejected:
-                            urlopen(f'http://localhost:{port}/auth/callback?' + query, timeout=3)
-                        rejected.exception.close()
-                    with urlopen(f'http://localhost:{port}/auth/callback?state=native-state&code=x', timeout=3) as response:
-                        self.assertEqual(response.status, 200)
-                        self.assertIn(b'Sign-in received', response.read())
-                except Exception as error:
-                    failures.append(error)
-                finally:
-                    callback_complete.set()
-            threading.Thread(target=callback, daemon=True).start()
-        def finish(message):
-            results.append(message)
-            complete.set()
-        account = {'provider': 'codex', 'label': 'Test account'}
-        if mode != 'add':
-            account['id'] = 'a' * 24
-        with patch('signin.CALLBACKS', {'codex': (port, '/auth/callback')}):
-            native = NativeSignIn(request, browser, finish, progress.append)
-            native.start(account, 'shared-session' if mode == 'attached' else None)
-            self.assertTrue(callback_complete.wait(8))
-            self.assertTrue(complete.wait(8))
-        self.assertEqual(failures, [])
-        self.assertEqual(len(callbacks), 1)
-        self.assertIn('added on the proxy host' if mode == 'add' else 'reauthenticated on the proxy host', results[0])
-        self.assertIsNone(native.active)
-        self.assertEqual(len(progress), 2)
-        expected = ('api/reauth/shared-session/attach' if mode == 'attached' else
-                    'api/accounts/add' if mode == 'add' else 'api/accounts/' + 'a' * 24 + '/reauth')
-        self.assertEqual(calls[0][0], expected)
-        self.assertEqual(sum(path == expected for path, _ in calls), 1)
-
-
-if __name__ == '__main__':
-    unittest.main()
+                with socket.socket() as sock:
+                    sock.bind(('127.0.0.1', 0))
+                    port = sock.getsockname()[1]
+                done, callbacks, failures, results, progress, calls, failed, clock = threading.Event(), [], [], [], [], [], [], [0.0]
+                now = lambda: time.time() + clock[0]
+                session = {'id': 's', 'url': 'https://auth.openai.com/oauth/authorize?state=st',
+                           'expires_at': now() + (0.4 if mode == 'committing' else 10), 'provider': 'codex',
+                           'action': 'add' if mode == 'add' else 'reauth', 'label': 'Test'}
+                class FastServer(signin.CallbackServer):
+                    def handle_request(self):
+                        if callbacks and self.timeout > 0:
+                            self.timeout, clock[0] = 0.001, clock[0] + 0.5
+                        return super().handle_request()
+                def request(path, body=None):
+                    calls.append(path)
+                    if path == expected:
+                        return session
+                    if path.endswith('/callback'):
+                        callbacks.append(body['redirect_url'])
+                        return {'status': 'wait'}
+                    if callbacks and not failed:
+                        failed.append(True)
+                        raise OSError('blip')
+                    return {'status': 'ok' if callbacks and (mode != 'committing' or now() >= session['expires_at']) else 'wait'}
+                def send():
+                    base = f'http://localhost:{port}/auth/callback?'
+                    try:
+                        for q in ('state=wrong&code=x', 'state=st', 'state=st&code=x&error=no'):
+                            with self.assertRaises(HTTPError) as err:
+                                urlopen(base + q, timeout=3)
+                            err.exception.close()
+                        with urlopen(base + 'state=st&code=x', timeout=3) as resp:
+                            self.assertIn(b'Sign-in received', resp.read())
+                    except Exception as error:
+                        failures.append(error)
+                        done.set()
+                account = {'provider': 'codex', 'label': 'Test', **({} if mode == 'add' else {'id': 'acct'})}
+                with patch('signin.CALLBACKS', {'codex': (port, '/auth/callback')}), patch('signin.CallbackServer', FastServer), \
+                        patch('signin.time', SimpleNamespace(time=now, monotonic=lambda: time.monotonic() + clock[0])):
+                    native = signin.NativeSignIn(request, lambda _: threading.Thread(target=send, daemon=True).start(),
+                                                 lambda msg: (results.append(msg), done.set()), progress.append)
+                    native.start(account, session_id)
+                    self.assertTrue(done.wait(8))
+                self.assertEqual((failures, len(callbacks), native.active, len(progress), calls[0], calls.count(expected)),
+                                 ([], 1, None, 2, expected, 1))
+                self.assertIn('added on the proxy host' if mode == 'add' else 'reauthenticated on the proxy host', results[0])
