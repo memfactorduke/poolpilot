@@ -117,7 +117,7 @@ Pause takes an account out of the pool until you resume it. Reserve accounts sti
 
 Pausing disables the credential on the proxy, so the setting survives a restart. Pausing a Claude account the hub is holding out to avoid extra usage hands that switch to you: the hub won't put it back in rotation, and on resume it joins the drain plan again. A paused account stays listed, under **Paused** in the web UI and with a Paused pill in the menu. Its quota and token keep refreshing, but it isn't counted in the pool's remaining quota. Paused accounts raise no sign-in or unavailable issues. If every Codex or Claude account is paused, the event feed reports that pool as down. A paused Ultrafast account stays in the scheduler's list, which skips it, so Ultrafast requests run as Fast elsewhere instead of being rejected. Paused accounts also drop out of the Ultrafast tier in the Codex catalog. `POST /api/accounts/<id>/pause` with `{"paused": true}` or `{"paused": false}` does the same for scripts on an authorized device.
 
-An account the proxy has rate-limited or put on backoff shows as cooling down, with the time it returns, and keeps refreshing its usage. Only an account whose sign-in ended asks for a re-login.
+The menu shows **Out** when a session or weekly allowance is spent and **Cooling down** when the proxy is waiting to retry an account with quota left. The hub keeps checking usage. If Codex starts a new week early, the next successful usage read can release the old weekly hold without spending a banked reset. The hub checks the workspace, the old weekly deadline, and OpenAI's confirmation that usage is allowed and every reported plan window is full. It leaves other cooldowns and pauses alone.
 
 ## Speed fallback
 

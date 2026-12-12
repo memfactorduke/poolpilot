@@ -78,10 +78,14 @@ class InventoryTest(unittest.TestCase):
             ('missing flags', {}, {}, week),
             ('same window', {}, ready, {'Weekly': {'used': 0, 'reset': 4070908801}}),
             ('session spent', {}, ready, {**week, 'Session': {'used': 100}}),
+            ('no weekly evidence', {'quota': {}}, ready, week),
+            ('short hold', {'next_retry_after': '2098-12-31T19:00:00Z'}, ready, week),
         ]:
             with self.subTest(case=case):
+                prefix = 'X-Codex-Secondary-' if 'Session' in quota else 'X-Codex-Primary-'
                 file = acct('c.json', 'idx', 'codex', id_token={'chatgpt_account_id': 'workspace'},
                             unavailable=True, quota_blocked=True, next_retry_after='2099-01-01T00:00:00Z',
+                            quota={'signals': {prefix + 'Window-Minutes': '10080', prefix + 'Reset-At': '4070908801'}},
                             cooldowns=[hold, {'scope': 'model', 'reason': 'quota'}])
                 file.update(fields)
                 app, _ = collect_once([file], labels={'c.json': {'label': 'C'}},

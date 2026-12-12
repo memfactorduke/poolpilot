@@ -122,10 +122,10 @@ def seat_record(row, fable=True):
     signed_out = row.get('requires_sign_in') is True or row.get('status') == 'Sign-in required'
     state = ('disabled' if not row.get('enabled', True) else
              'blocked' if signed_out else
-             'cooldown' if not row.get('available') else
+             'cooldown' if not row.get('available') and (row.get('status') == 'Held out' or not exhausted) else
              'exhausted' if exhausted else 'ready')
     until = next((w['reset_at'] for w in (short, week) if (w['used'] or 0) >= 100), None)
-    if state == 'cooldown':
+    if not row.get('available') and state in mb.OUT_STATES:
         until = reset_time(row.get('cooldown_until')) or until
     plan, weight = row.get('plan', ''), row.get('weight')
     return {'name': row['id'], 'label': row['label'], 'provider': row['provider'],
@@ -251,9 +251,6 @@ class ClaudeUI(claude.PoolUI):
 
     @staticmethod
     def state_label(seat, text):
-        # Keep the provider-specific held-out wording, while deriving every other label from the
-        # canonical state map. This prevents a caller carrying an old "Out" fallback from hiding
-        # the difference between an exhausted quota and a temporary cooldown.
         return 'Held out' if getattr(seat, 'held', '') else mb.STATE_PILL.get(seat.state, text)
 
     @staticmethod
@@ -308,7 +305,9 @@ def seat_right_text(seat, now):
     week, short = upcoming(seat.week), upcoming(seat.short)
     hours = f'{int(seat.short.minutes or 300) // 60}h' if seat.short is not None else '5h'
     if seat.state in mb.OUT_STATES + ('parked',):
-        back = seat.until if seat.until and seat.until > now else week
+        back = seat.until if seat.until and seat.until > now else None
+        if back is None and (seat.state != 'cooldown' or getattr(seat, 'held', '')):
+            back = week
         if back is None:
             return 'Back soon'
         # The weekly reset is worth showing only when the account returns before it.
