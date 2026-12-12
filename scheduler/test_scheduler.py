@@ -82,12 +82,8 @@ class RoutingTest(unittest.TestCase):
         for tier in ["auto", "default", "standard", "priority", "fast"]:
             self.assertEqual(self.select(tier, [("ordinary", "codex", 0)]), {"handled": False})
 
-    def strict(self, **extra):
-        self.policy.write_text(json.dumps({"ultrafast_auth_id": "reserve-special", "ultrafast_fallback": False, **extra}))
-
     def body(self, result):
         return json.loads(base64.b64decode(result["Body"]))
-
 
     def test_fast_policy_does_not_authorize_ultrafast_or_bypass_priority(self):
         self.policy.write_text(json.dumps({
@@ -100,7 +96,6 @@ class RoutingTest(unittest.TestCase):
         self.policy.write_text('{"fast_auth_ids":[]}')
         self.assertTrue(self.select("fast", candidates)["reject"])
         self.assertTrue(self.select("ultrafast", candidates)["reject"])
-
 
     def test_ultrafast_goes_only_to_credentials_entitled_for_the_model(self):
         # A Pro seat whose catalog offers Ultrafast for gpt-6.2-sol only, ranked below the Pro Max seat.
@@ -121,7 +116,6 @@ class RoutingTest(unittest.TestCase):
                                            "ultrafast_models": {"pro": ["gpt-6.2-sol"]}}))
         self.assertTrue(self.select("ultrafast", both, "gpt-6.1-sol")["reject"])
         self.assertEqual(self.intercept("ultrafast", "pro", model="gpt-6.1-sol")["StatusCode"], 409)
-
 
     def test_missing_policy_fails_closed_for_ultrafast(self):
         self.policy.unlink()

@@ -44,7 +44,6 @@ class MenuStatusTest(unittest.TestCase):
             'note': 'Held out · past its limit, and its paid-usage cap is $0 · back at 5:30 pm'}))
         self.assertEqual(paid['held'], 'Past its limit, and its paid-usage cap is $0')
 
-
     def test_fable_resets_say_what_they_would_refill(self):
         fable = {'available': 2, 'next_expiry': '2027-03-09T07:59:00+00:00', 'clears_session': True}
         team = row('ai', quota={'Session': {'used': 0.0}, 'Weekly': {'used': 100.0}, 'Fable': {'used': 96}},
@@ -60,12 +59,10 @@ class MenuStatusTest(unittest.TestCase):
         self.assertEqual(poolpilot.fable_resets({'accounts': [signed_out]}, 'Out')[0], 0)
         self.assertEqual(poolpilot.fable_resets({'accounts': []}, 'gone'), (0, None, []))
 
-
     def reset_text(self, **fields):
         seat = poolpilot.mb.parse_seat(poolpilot.seat_record(row('a', **fields)), 'claude')
         now = poolpilot.mb.parse_time('2026-11-04T21:00:00+00:00')
         return poolpilot.seat_right_text(seat, now)
-
 
     def test_out_account_shows_return_and_weekly_reset(self):
         self.assertEqual(self.reset_text(available=False, status='Cooling down', quota={
