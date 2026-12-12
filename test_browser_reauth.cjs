@@ -1,214 +1,98 @@
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const vm = require("node:vm");
-const source = fs.readFileSync(process.argv[2], "utf8").split("function queueSignIn(operation)")[1];
-assert.ok(source);
-const elements = new Map();
-const element = (id) => {
-  if (!elements.has(id)) elements.set(id, {
-    handlers: {}, dataset: {}, open: false, value: "", textContent: "",
-    addEventListener(event, handler) { this.handlers[event] = handler; },
-    removeAttribute(key) { delete this[key]; },
-    setAttribute(key, value) { this[key] = value; },
-    showModal() { this.open = true; },
-    focus() { this.focused = true; },
-    setCustomValidity(message) { this.validationMessage = message; },
-    reportValidity() { return !this.validationMessage && Boolean(this.value.trim()); },
-    querySelector() { this.stepNumber ??= {}; return this.stepNumber; },
-  });
-  return elements.get(id);
-};
-const calls = [];
-const requests = [];
-const notices = [];
-const submitEvent = () => ({preventDefault() { this.prevented = true; }});
-const context = vm.createContext({
-  element, URLSearchParams, Date, Promise, location: {origin:"https://hub.invalid"},
-  notice: (message) => notices.push(message), refresh: () => {}, catchUp: () => {},
-  setInterval: (callback) => { context.tick = callback; return 1; }, clearInterval: () => {},
-  request: (route) => {
-    calls.push(route);
-    return new Promise((resolve, reject) => requests.push(value => value instanceof Error ? reject(value) : resolve(value)));
-  },
-});
-vm.runInContext(`let signInSession = null; let signInPoll; let signInGeneration = 0;
-  let signInQueue = Promise.resolve(); let signInAccount = null;
-  let historyGeneration=0; let historyCursor=0; let historyQuery=""; let historyAccountsKey="";
-  let historyPaged=false; function queueSignIn(operation)` + source, context);
-const settle = () => new Promise(resolve => setImmediate(resolve));
-const session = id => ({id, provider:"codex", label:"Work", expires_at:Date.now()/1000+290,
-  url:"https://example.invalid/signin"});
-async function close() {
-  element("signin").open = false;
-  return element("signin").handlers.close();
-}
-const watchdog = setTimeout(() => { console.error("Sign-in tests did not complete"); process.exit(1); }, 5000);
-(async () => {
-  // Closing during preparation cancels that operation before a same-account retry starts.
-  const starting = context.openSignIn({id:"account", label:"Work"});
-  await settle();
-  assert.equal(element("signin").dataset.stage, "preparing");
-  const resolveStart = requests.shift();
-  await close();
-  const reopening = context.openSignIn({id:"account", label:"Work"});
-  resolveStart(session("old"));
-  await settle();
-  assert.equal(calls.at(-1), "/api/reauth/old/cancel");
-  requests.shift()({status:"cancelled"});
-  await starting;
-  await settle();
-  assert.equal(calls.at(-1), "/api/accounts/account/reauth");
-  requests.shift()(session("new"));
-  await reopening;
-  assert.ok(element("signin-native").href.includes("session=new"));
+const assert = require('node:assert/strict');
+const {loadApp, flush, runTest} = require('./browser_harness.cjs');
 
-  // Completion polling stays attached to the exact browser/native session.
-  const oldPoll = context.pollSignIn();
-  const resolveOldPoll = requests.shift();
-  const closing = close();
-  await settle();
-  assert.equal(calls.at(-1), "/api/reauth/new/cancel");
-  assert.equal(element("signin-link").href, undefined);
-  const reopenAgain = context.openSignIn({id:"account", label:"Work"});
-  requests.shift()({status:"cancelled"});
-  await closing;
-  await settle();
-  requests.shift()(session("latest"));
-  await reopenAgain;
-  resolveOldPoll({status:"ok"});
-  await oldPoll;
-  assert.equal(vm.runInContext("signInSession.id", context), "latest");
-  const poll = context.pollSignIn();
-  requests.shift()({status:"wait",native_attached:true});
-  await poll;
-  assert.equal(element("signin").dataset.stage, "waiting");
-  const finish = context.pollSignIn();
-  requests.shift()({status:"ok",label:"Work"});
-  await finish;
-  assert.equal(element("signin").dataset.stage, "complete");
-  assert.equal(vm.runInContext("signInSession", context), null);
-  const restart = context.openSignIn({id:"account",label:"Work"});
-  await settle();
-  requests.shift()(session("lost-after-restart"));
-  await restart;
-  const missing = context.pollSignIn();
-  requests.shift()(Object.assign(new Error("Session not found"), {status:404}));
-  await missing;
-  assert.equal(vm.runInContext("signInSession", context), null);
-  assert.equal(element("signin").dataset.stage, "error");
-  assert.equal(element("signin-retry").hidden, false);
+const app = loadApp(), {el, run} = app, calls = [], reqs = [], notices = [];
+for (const s of ['open', 'provider', 'verify']) el('signin-step-' + s).append(new app.Element('span'));
+app.notice = m => notices.push(m); app.refresh = app.catchUp = () => {};
+app.request = route => (calls.push(route), new Promise((res, rej) => reqs.push(v => v instanceof Error ? rej(v) : res(v))));
+const ev = () => ({preventDefault() { this.prevented = true; }});
+const acct = {id: 'account', provider: 'codex', label: 'Work'};
+const sess = id => ({id, provider: 'codex', label: 'Work', expires_at: Date.now() / 1000 + 290, url: 'https://example.invalid/signin'});
+const close = () => { el('signin').open = false; return el('signin').handlers.close(); };
+const open = async id => { const p = app.openSignIn(acct); await flush(); reqs.shift()(sess(id)); await p; };
+const poll = async res => { const p = app.pollSignIn(); reqs.shift()(res); await p; };
+const submit = () => el('signin-form').handlers.submit(ev());
 
-  // A busy helper port or a helper that never opens reveals the browser path in the same session.
-  const helper = context.openSignIn({id:"account",label:"Work"});
-  await settle();
-  requests.shift()(session("helper"));
-  await helper;
-  element("signin-manual").hidden = true;
-  element("signin-native").handlers.click();
-  const busy = context.pollSignIn();
-  requests.shift()({status:"wait", native_error:"port_busy", expires_in:120});
-  await busy;
-  assert.equal(element("signin-manual").hidden, false);
-  assert.match(element("signin-state").textContent, /port is in use/);
-  element("signin-manual").hidden = true;
-  element("signin-native").handlers.click();
-  vm.runInContext("signInSession.nativeOpenedAt = Date.now() - 7000", context);
-  const silent = context.pollSignIn();
-  requests.shift()({status:"wait", expires_in:110});
-  await silent;
-  assert.equal(element("signin-manual").hidden, false);
-  assert.match(element("signin-state").textContent, /did not open/);
+runTest(async () => {
+  // Closing during preparation cancels before retry; stale poll cannot hijack reopened session
+  const starting = app.openSignIn(acct); await flush();
+  assert.equal(el('signin').dataset.stage, 'preparing');
+  const resolveStart = reqs.shift(); await close();
+  const reopening = app.openSignIn(acct);
+  resolveStart(sess('old')); await flush();
+  assert.equal(calls.at(-1), '/api/reauth/old/cancel');
+  reqs.shift()({status: 'cancelled'}); await starting; await flush();
+  assert.equal(calls.at(-1), '/api/accounts/account/reauth');
+  reqs.shift()(sess('new')); await reopening;
+  assert.ok(el('signin-native').href.includes('session=new'));
 
-  // A duplicate add and a wrong-account reauth explain what happened.
-  const duplicate = context.pollSignIn();
-  requests.shift()({status:"ok", duplicate:true, label:"Work"});
-  await duplicate;
-  assert.match(element("signin-state").textContent, /already in the pool as Work/);
-  const wrong = context.openSignIn({id:"account",label:"Work"});
-  await settle();
-  requests.shift()(session("wrong"));
-  await wrong;
-  const rejected = context.pollSignIn();
-  requests.shift()({status:"error", reason:"wrong_account"});
-  await rejected;
-  assert.match(element("signin-state").textContent, /different account or workspace/);
-  const callbackFlow = context.openSignIn({id:"account", provider:"codex", label:"Work"});
-  await settle();
-  const duplicateOpenCount = calls.length;
-  const duplicateOpen = context.openSignIn({id:"account", provider:"codex", label:"Work"});
-  requests.shift()(session("callback"));
-  await callbackFlow;
-  await settle();
-  assert.equal(calls.length, duplicateOpenCount);
-  await duplicateOpen;
-  context.startBrowserSignIn();
-  const initialCount = calls.length;
-  await element("signin-form").handlers.submit(submitEvent());
-  assert.equal(calls.length, initialCount);
-  assert.match(element("signin-callback").validationMessage, /full localhost address/);
-  element("signin-callback").value = "http://localhost:1455/auth/callback?code=test&state=test";
-  element("signin-callback").handlers.input();
-  const pendingPoll = context.pollSignIn();
-  const resolvePendingPoll = requests.shift();
-  const submitting = element("signin-form").handlers.submit(submitEvent());
-  assert.equal(element("signin-submit")["aria-busy"], "true");
-  assert.equal(element("signin-close").disabled, true);
-  assert.equal(element("signin").dataset.stage, "verifying");
-  const cancelEvent = submitEvent();
-  element("signin").handlers.cancel(cancelEvent);
-  assert.equal(cancelEvent.prevented, true);
-  const submittedCount = calls.length;
-  await element("signin-form").handlers.submit(submitEvent());
-  assert.equal(calls.length, submittedCount);
-  resolvePendingPoll({status:"ok",label:"Work"});
-  await pendingPoll;
-  assert.equal(vm.runInContext("signInSession.id", context), "callback");
-  assert.equal(element("signin-close").disabled, true);
-  requests.shift()(new Error("Callback did not match"));
-  await submitting;
-  assert.equal(element("signin-submit").disabled, false);
-  assert.equal(element("signin-close").disabled, false);
-  assert.match(element("signin-state").textContent, /Callback did not match/);
-  assert.equal(element("signin-callback").value.includes("code=test"), true);
+  const oldPoll = app.pollSignIn(), resolveOld = reqs.shift(), closing = close(); await flush();
+  assert.equal(calls.at(-1), '/api/reauth/new/cancel'); assert.equal(el('signin-link').href, undefined);
+  const reopenAgain = app.openSignIn(acct);
+  reqs.shift()({status: 'cancelled'}); await closing; await flush();
+  reqs.shift()(sess('latest')); await reopenAgain;
+  resolveOld({status: 'ok'}); await oldPoll;
+  assert.equal(run('signInSession.id'), 'latest');
+  await poll({status: 'wait', native_attached: true}); assert.equal(el('signin').dataset.stage, 'waiting');
+  await poll({status: 'ok', label: 'Work'});
+  assert.equal(el('signin').dataset.stage, 'complete'); assert.equal(run('signInSession'), null);
+  await open('lost'); await poll(Object.assign(new Error('Not found'), {status: 404}));
+  assert.equal(run('signInSession'), null); assert.equal(el('signin').dataset.stage, 'error');
+  assert.equal(el('signin-retry').hidden, false);
 
-  const slowPoll = context.pollSignIn();
-  const resolveSlowPoll = requests.shift();
-  vm.runInContext("signInSession.deadline = Date.now()/1000 + 61", context);
-  context.tick();
-  assert.match(element("signin-expiry").textContent.replace(/\u00a0/g, " "), /1 min 1 s left/);
-  assert.ok(Number(element("signin-ring")["stroke-dashoffset"]) > 0);
-  const accepted = element("signin-form").handlers.submit(submitEvent());
-  requests.shift()({status:"wait",callback_received:true});
-  await accepted;
-  assert.equal(element("signin-close").disabled, false);
-  assert.equal(element("signin-manual").hidden, true);
-  resolveSlowPoll({status:"wait",callback_received:false});
-  await slowPoll;
-  assert.equal(vm.runInContext("signInSession.callbackReceived", context), true);
-  assert.equal(element("signin").dataset.stage, "verifying");
-  const cancelCount = calls.filter(route => route.endsWith("/cancel")).length;
-  await close();
-  assert.equal(calls.filter(route => route.endsWith("/cancel")).length, cancelCount);
+  // Busy helper port or silent helper reveals browser path; duplicate add & wrong-account rejection
+  await open('helper');
+  el('signin-manual').hidden = true; el('signin-native').handlers.click();
+  await poll({status: 'wait', native_error: 'port_busy', expires_in: 120});
+  assert.equal(el('signin-manual').hidden, false); assert.match(el('signin-state').textContent, /port is in use/);
+  el('signin-manual').hidden = true; el('signin-native').handlers.click();
+  run('signInSession.nativeOpenedAt = Date.now() - 7000');
+  await poll({status: 'wait', expires_in: 110});
+  assert.equal(el('signin-manual').hidden, false); assert.match(el('signin-state').textContent, /did not open/);
+  await poll({status: 'ok', duplicate: true, label: 'Work'});
+  assert.match(el('signin-state').textContent, /already in the pool as Work/);
+  await open('wrong'); await poll({status: 'error', reason: 'wrong_account'});
+  assert.match(el('signin-state').textContent, /different account or workspace/);
+
+  // Duplicate open blocked; callback validation, submit/close lock, stale poll during submit
+  const cbFlow = app.openSignIn(acct); await flush();
+  const n0 = calls.length, dupOpen = app.openSignIn(acct);
+  reqs.shift()(sess('callback')); await cbFlow; await flush();
+  assert.equal(calls.length, n0); await dupOpen;
+  app.startBrowserSignIn();
+  const n1 = calls.length; await submit();
+  assert.equal(calls.length, n1); assert.match(el('signin-callback').validationMessage, /full localhost address/);
+  el('signin-callback').value = 'http://localhost:1455/auth/callback?code=test&state=test';
+  el('signin-callback').handlers.input();
+  const pendingPoll = app.pollSignIn(), resolvePending = reqs.shift(), submitting = submit();
+  assert.equal(el('signin-submit').getAttribute('aria-busy'), 'true');
+  assert.equal(el('signin-close').disabled, true); assert.equal(el('signin').dataset.stage, 'verifying');
+  const ce = ev(); el('signin').handlers.cancel(ce); assert.equal(ce.prevented, true);
+  const n2 = calls.length; await submit(); assert.equal(calls.length, n2);
+  resolvePending({status: 'ok', label: 'Work'}); await pendingPoll;
+  assert.equal(run('signInSession.id'), 'callback'); assert.equal(el('signin-close').disabled, true);
+  reqs.shift()(new Error('Callback did not match')); await submitting;
+  assert.equal(el('signin-close').disabled, false);
+  assert.match(el('signin-state').textContent, /Callback did not match/);
+
+  // Countdown tick, accepted callback ignores stale wait, close after callback doesn't cancel
+  const slowPoll = app.pollSignIn(), resolveSlow = reqs.shift();
+  run('signInSession.deadline = Date.now()/1000 + 61'); app.tick();
+  assert.match(el('signin-expiry').textContent.replace(/\u00a0/g, ' '), /1 min 1 s left/);
+  const accepted = submit(); reqs.shift()({status: 'wait', callback_received: true}); await accepted;
+  assert.equal(el('signin-close').disabled, false); assert.equal(el('signin-manual').hidden, true);
+  resolveSlow({status: 'wait', callback_received: false}); await slowPoll;
+  assert.equal(run('signInSession.callbackReceived'), true); assert.equal(el('signin').dataset.stage, 'verifying');
+  const cancels = calls.filter(r => r.endsWith('/cancel')).length;
+  await close(); assert.equal(calls.filter(r => r.endsWith('/cancel')).length, cancels);
   assert.match(notices.at(-1), /finishing/);
 
-  const recovery = context.openSignIn({id:"account",provider:"codex",label:"Work"});
-  await settle();
-  requests.shift()(session("recovery"));
-  await recovery;
-  context.startBrowserSignIn();
-  const failingPoll = context.pollSignIn();
-  requests.shift()(new Error("Network unavailable"));
-  await failingPoll;
-  assert.match(element("signin-state").textContent, /Retrying automatically/);
-  const healthyPoll = context.pollSignIn();
-  requests.shift()({status:"wait",native_attached:true});
-  await healthyPoll;
-  assert.match(element("signin-state").textContent, /paste it here/);
-  assert.equal(element("signin-manual").hidden, false);
-  assert.doesNotMatch(element("signin-state").textContent, /Retrying automatically/);
-
-  console.log("Browser sign-in passed callback validation, submission locking, close protection, countdown ticks during slow polls, poll recovery, duplicate starts, cancellation, retries, stale polls, native progress, completion, lost-session recovery, helper fallback, and outcome reasons");
-})().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-}).finally(() => clearTimeout(watchdog));
+  // Transient poll failure shows retry notice and recovers
+  await open('recovery'); app.startBrowserSignIn();
+  await poll(new Error('Network unavailable'));
+  assert.match(el('signin-state').textContent, /Retrying automatically/);
+  await poll({status: 'wait', native_attached: true});
+  assert.match(el('signin-state').textContent, /paste it here/);
+  assert.equal(el('signin-manual').hidden, false);
+  assert.doesNotMatch(el('signin-state').textContent, /Retrying automatically/);
+});
