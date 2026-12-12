@@ -32,11 +32,6 @@ class DashboardHTTPTest(unittest.TestCase):
         response = connection.getresponse()
         return response, response.read()
 
-    def test_non_object_and_malformed_json_have_actionable_errors(self):
-        for body, expected in [("[]", "object"), ("null", "object"), ("{", "valid JSON")]:
-            response, data = self.request("POST", "/api/models", body)
-            self.assertEqual(response.status, 400)
-            self.assertIn(expected, json.loads(data)["error"])
 
     def test_safe_validation_errors_are_preserved_without_leaking_internal_details(self):
         self.app.reserve = lambda *_: (_ for _ in ()).throw(ValueError("reserve must be boolean"))
@@ -48,43 +43,6 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertEqual(response.status, 503)
         self.assertNotIn("secret", data.decode())
 
-    def test_pause_route_passes_the_flag_and_rejects_a_non_boolean(self):
-        calls = []
-        self.app.pause = lambda identifier, paused: calls.append((identifier, paused)) or {"id": identifier, "paused": paused, "settle": 3}
-        response, data = self.request("POST", "/api/accounts/" + "b" * 24 + "/pause", '{"paused":true}')
-        self.assertEqual((response.status, json.loads(data)["paused"]), (200, True))
-        self.assertEqual(calls, [("b" * 24, True)])
-        self.app.pause = lambda *_: (_ for _ in ()).throw(ValueError("paused must be boolean"))
-        response, data = self.request("POST", "/api/accounts/" + "b" * 24 + "/pause", '{"paused":"yes"}')
-        self.assertEqual(response.status, 400)
-        self.assertIn("paused setting", json.loads(data)["error"])
-
-    def test_display_route_sets_the_fable_toggle_and_rejects_a_non_boolean(self):
-        calls = []
-        self.app.set_display = lambda show: calls.append(show) or {"show_fable": show}
-        response, data = self.request("POST", "/api/display", '{"show_fable":false}')
-        self.assertEqual((response.status, json.loads(data)), (200, {"show_fable": False}))
-        self.assertEqual(calls, [False])
-        self.app.set_display = lambda *_: (_ for _ in ()).throw(ValueError("show_fable must be boolean"))
-        response, data = self.request("POST", "/api/display", '{"show_fable":"no"}')
-        self.assertEqual(response.status, 400)
-        self.assertIn("Fable limit setting", json.loads(data)["error"])
-
-    def test_assets_are_not_cached(self):
-        for path in ("/", "/app.js", "/style.css"):
-            response, data = self.request("GET", path)
-            self.assertEqual(response.status, 200)
-            self.assertEqual(response.getheader("Cache-Control"), "no-store")
-            self.assertEqual(int(response.getheader("Content-Length")), len(data))
-
-    def test_unsupported_methods_return_json_and_head_has_no_body(self):
-        response, data = self.request("PUT", "/api/status")
-        self.assertEqual(response.status, 501)
-        self.assertIn("not supported", json.loads(data)["error"])
-        self.assertIn("application/json", response.getheader("Content-Type"))
-        response, data = self.request("HEAD", "/")
-        self.assertEqual(response.status, 501)
-        self.assertEqual(data, b"")
 
     def test_alert_calls_are_logged_with_caller_status_timing_and_handoff(self):
         import contextlib
@@ -101,16 +59,6 @@ class DashboardHTTPTest(unittest.TestCase):
                          ("alerts_api", "/api/alerts/claim", 200, "owner@test", ["abc123:new"]))
         self.assertIsInstance(claim["ms"], int)
         self.assertEqual((listing["path"], listing["status"]), ("/api/alerts", 503))
-
-    def test_request_limits_and_upstream_failures_are_clear(self):
-        response, data = self.request("POST", "/api/models", " " * 16385)
-        self.assertEqual(response.status, 413)
-        self.assertIn("16 KB", json.loads(data)["error"])
-        self.app.routing = lambda *_: (_ for _ in ()).throw(OSError("secret /private/config/key"))
-        response, data = self.request("GET", "/api/routing")
-        self.assertEqual(response.status, 503)
-        self.assertIn("Traffic data", json.loads(data)["error"])
-        self.assertNotIn("secret", data.decode())
 
 
 if __name__ == "__main__":

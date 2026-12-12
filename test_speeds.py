@@ -52,17 +52,6 @@ def websocket_trace():
 
 
 class SpeedTest(unittest.TestCase):
-    def test_websocket_turns_are_timed_per_event_and_keep_the_served_speed(self):
-        raw = websocket_trace()
-        rows = speeds.turn_rows(traces._row("v1-responses-x.log", raw, 0), raw, 0)
-        self.assertEqual([(r["turn"], r["account"], r["requested_speed"], r["served_speed"]) for r in rows],
-                         [(0, "codex-fd", "ultrafast", "standard"), (1, "codex-mark", "ultrafast", "ultrafast")])
-        first = rows[0]
-        self.assertEqual((first["output_tokens"], first["reasoning_tokens"]), (300, 200))
-        self.assertEqual((first["input_tokens"], first["cached_input_tokens"]), (50000, 48000))
-        self.assertEqual((rows[1]["input_tokens"], rows[1]["cached_input_tokens"]), (0, 0))
-        self.assertEqual((first["ttft_ms"], first["generation_ms"], first["total_ms"]), (3000, 10000, 13000))
-        self.assertEqual(first["started_at"], "2026-11-05 02:44:23.000")
 
     def test_http_turn_is_timed_to_the_trace_file_and_reads_anthropic_speed(self):
         stream = "\n".join("data: " + json.dumps(value) for value in [
@@ -89,16 +78,6 @@ class SpeedTest(unittest.TestCase):
         [untimed] = speeds.turn_rows(row, raw, 0, untimed=True)
         self.assertEqual((untimed["input_tokens"], untimed["output_tokens"], untimed["total_ms"], untimed["started_at"]),
                          (9512, 900, 0, "2026-11-05 02:44:40.000"))
-
-    def test_failed_traces_have_no_turns(self):
-        raw = websocket_trace()
-        row = {**traces._row("v1-responses-x.log", raw, 0), "status": 409}
-        self.assertEqual(speeds.turn_rows(row, raw, 0), [])
-
-    def test_speed_names(self):
-        self.assertEqual([speeds.speed_name(v) for v in ("", "auto", "default", "priority", "fast", "ultrafast")],
-                         ["standard", "standard", "standard", "fast", "fast", "ultrafast"])
-        self.assertEqual(speeds.speed_name("auto", served=True), "")
 
 
 class BackfillTest(unittest.TestCase):

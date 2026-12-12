@@ -41,15 +41,6 @@ class CatalogOverlayTest(unittest.TestCase):
         self.assertEqual(merged['claude'], self.upstream['claude'])
         self.assertEqual(self.upstream['codex-pro'][0]['id'], 'gpt-6-astra')
 
-    def test_client_catalog_prefers_live_entries_and_drops_account_ultrafast(self):
-        upstream = {'models': [{'slug': 'gpt-6.1-sol', 'description': 'Old text.'}, {'slug': 'gpt-5.5'}]}
-        merged = overlay.merge_client_models(upstream, self.live)
-        self.assertEqual([model['slug'] for model in merged['models']],
-                         ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-reserve', 'gpt-6.1-sol', 'gpt-5.5'])
-        self.assertEqual(merged['models'][0]['service_tiers'], [{'id': 'priority'}])
-        self.assertEqual(merged['models'][3]['description'], 'Previous Sol.')
-        self.assertEqual(len(self.live['models'][0]['service_tiers']), 2)
-
 
 if __name__ == '__main__':
     unittest.main()

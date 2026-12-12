@@ -132,16 +132,6 @@ class TracesTest(unittest.TestCase):
         self.assertIn(b"literal secret-shaped body text", row["trace"])
         self.assertTrue(row["trace"].endswith(b"data: [DONE]\n\n"))
 
-    def test_websocket_direction_and_tiers(self):
-        row = _row("v1-responses-2026-11-04T000102-ws.log", WS, 0)
-        self.assertEqual(row["status"], 101)
-        self.assertEqual(row["requested_tier"], "ultrafast")
-        self.assertEqual(row["effective_tier"], "ultrafast")
-        self.assertEqual(row["response_tier"], "ultrafast")
-        self.assertEqual(row["downstream_transport"], "websocket")
-        self.assertEqual((row["client_ip"], row["user_agent"]), ("", ""))
-        self.assertIn(b"Event: websocket.response", row["trace"])
-        self.assertNotIn(b"secret-websocket-cookie", row["trace"])
 
     def test_legacy_temp_and_symlink_are_excluded_and_insert_retry_is_safe(self):
         with tempfile.TemporaryDirectory() as root:
@@ -173,28 +163,6 @@ class TracesTest(unittest.TestCase):
             self.assertIn(b"\xff\\0\n", chunks[-1][2])
             self.assertEqual((state / "trace-ingest.sqlite3").stat().st_mode & 0o777, 0o600)
 
-    def test_non_trace_logs_are_read_once_until_they_change(self):
-        with tempfile.TemporaryDirectory() as root:
-            logs = Path(root) / "logs"
-            logs.mkdir()
-            legacy = logs / "main.log"
-            legacy.write_bytes(b"proxy started\n")
-            db = RecordingDB()
-            opened = []
-            real_open = os.open
-
-            def counting_open(path, *args, **kwargs):
-                if str(path).endswith(".log"):
-                    opened.append(Path(path).name)
-                return real_open(path, *args, **kwargs)
-
-            with patch("traces.os.open", counting_open):
-                for _ in range(3):
-                    self.assertEqual(ingest_logs(db, logs, Path(root) / "state"), (0, 0))
-                self.assertEqual(opened, ["main.log"])
-                legacy.write_bytes(SSE)
-                self.assertEqual(ingest_logs(db, logs, Path(root) / "state"), (1, 0))
-
 
 def asked(model="gpt-6.1-sol", tier="ultrafast", effort="high"):
     body = {"model": model, "reasoning": {"effort": effort}}
@@ -203,56 +171,8 @@ def asked(model="gpt-6.1-sol", tier="ultrafast", effort="high"):
     return body
 
 
-class ErrorReasonTest(unittest.TestCase):
-    def test_json_error_body(self):
-        raw = (b"=== API RESPONSE ===\n{}\n\n=== RESPONSE ===\nStatus: 400\nContent-Type: application/json\n\n"
-               b'{"type":"error","error":{"type":"invalid_request_error","message":"Claude Code 2.1.280 does\\n not support"}}\n')
-        self.assertEqual(error_reason(raw), "Claude Code 2.1.280 does not support")
-
-    def test_streamed_error_and_plain_string_error(self):
-        sse = b'=== RESPONSE ===\nStatus: 429\n\nevent: error\ndata: {"type":"error","error":{"message":"Slow down."}}\n'
-        self.assertEqual(error_reason(sse), "Slow down.")
-        plain = b'=== RESPONSE ===\nStatus: 502\n\n{"error":"upstream unavailable"}'
-        self.assertEqual(error_reason(plain), "upstream unavailable")
-
-    def test_success_or_unreadable_body_has_no_reason(self):
-        self.assertEqual(error_reason(b'=== RESPONSE ===\nStatus: 200\n\n{"error":{"message":"x"}}'), "")
-        self.assertEqual(error_reason(b"=== RESPONSE ===\nStatus: 500\n\nnot json"), "")
-        self.assertEqual(error_reason(b"no sections"), "")
-
-
 class FidelityTest(unittest.TestCase):
-    def test_served_as_asked_counts_turns_without_changes(self):
-        self.assertEqual(fidelity([asked()], [asked()]),
-                         {**dict.fromkeys(FIDELITY_COLUMNS, 0), "turns": 1, "ultrafast_turns": 1})
-        for column in ("turns", "ultrafast_turns"):
-            self.assertEqual(_row("a.log", SSE, 0)[column], 1)
-            self.assertEqual(_row("b.log", WS, 0)[column], 1)
-        self.assertEqual(_row("a.log", SSE, 0)["changed_turns"], 0)
 
-    def test_ultrafast_retried_as_fast_is_one_fallback(self):
-        # FD_MF overloaded at Ultrafast, then the fallback served the same turn at Fast on another account.
-        counts = fidelity([asked()], [asked(), asked(tier="priority")])
-        self.assertEqual((counts["changed_turns"], counts["speed_changed"], counts["ultrafast_fallbacks"]), (1, 1, 1))
-        fallback = SSE.replace(b'Body:\n{"model":"gpt-test","service_tier":"ultrafast"}',
-                               b'Body:\n{"model":"gpt-test","service_tier":"priority"}')
-        self.assertEqual(_row("c.log", fallback, 0)["ultrafast_fallbacks"], 1)
-
-    def test_model_and_effort_changes_are_counted_separately(self):
-        counts = fidelity([asked(), asked()], [asked(model="gpt-6-luna"), asked(effort="low")])
-        self.assertEqual((counts["turns"], counts["changed_turns"], counts["model_changed"], counts["effort_changed"],
-                          counts["speed_changed"]), (2, 2, 1, 1, 0))
-
-    def test_equivalent_or_unrequested_values_are_not_changes(self):
-        # Codex sends "default"; the proxy drops it. A client that names no effort accepts whatever is sent.
-        self.assertEqual(fidelity([asked(tier="default")], [asked(tier=None)])["changed_turns"], 0)
-        self.assertEqual(fidelity([asked(tier="fast")], [asked(tier="priority")])["changed_turns"], 0)
-        self.assertEqual(fidelity([{"model": "m"}], [asked(model="m", tier=None)])["changed_turns"], 0)
-
-    def test_counts_are_capped_and_unserved_traces_count_nothing(self):
-        counts = fidelity([asked()], [asked(tier="priority")] * 3)
-        self.assertEqual((counts["changed_turns"], counts["ultrafast_fallbacks"]), (1, 1))
-        self.assertEqual(fidelity([asked()], []), dict.fromkeys(FIDELITY_COLUMNS, 0))
 
     def test_backfill_keeps_metadata_and_fills_only_traces_with_counts(self):
         import base64

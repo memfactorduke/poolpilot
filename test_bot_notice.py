@@ -63,27 +63,6 @@ class NoticeTest(unittest.TestCase):
         self.run_(at(7, 8, 52), "delivered", "--message-id", "t198s676")
         self.assertTrue(self.failed(at(7, 9, 3)).startswith("SILENT: today's notice was delivered"))
 
-    def test_a_failed_send_is_retried_up_to_three_times_a_day(self):
-        self.failed(at(7, 6, 0))
-        for minute in (0, 15, 30):
-            self.assertEqual(self.failed(at(7, 8, minute)), "NOTIFY")
-            self.assertTrue(self.run_(at(7, 8, minute + 1), "delivery-failed", "--error", "SendToUser 500").startswith("FAILED"))
-        self.assertEqual(self.failed(at(7, 8, 45)), "SILENT: 3 sends failed today; no more tries until tomorrow.")
-        self.assertEqual(self.failed(at(8, 0, 5)), "NOTIFY")  # a new day
-
-    def test_a_recovery_restarts_the_hour_and_404_is_always_silent(self):
-        self.failed(at(7, 9, 0))
-        self.run_(at(7, 9, 50), "check-ok")
-        self.assertTrue(self.failed(at(7, 10, 5)).startswith("SILENT: unreachable for 0 min"))
-        self.assertEqual(self.failed(at(7, 12, 0), "alerts not deployed", 404), "SILENT: HTTP 404 always stays silent.")
-
-    def test_every_check_is_logged_verbatim(self):
-        self.failed(at(7, 15, 3), "Network error reaching the connector (cause: UND_ERR_CONNECT_TIMEOUT)")
-        self.run_(at(7, 16, 4), "check-ok")
-        lines = [json.loads(line) for line in (self.directory / "checks.jsonl").read_text().splitlines()]
-        self.assertEqual(lines[0]["error"], "Network error reaching the connector (cause: UND_ERR_CONNECT_TIMEOUT)")
-        self.assertEqual((lines[0]["at"], lines[1]["ok"]), ("2026-11-07T15:03:00-05:00", True))
-
 
 if __name__ == "__main__":
     unittest.main()

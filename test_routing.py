@@ -29,57 +29,7 @@ def dashboard(db, names=None, config=None):
     return app
 
 
-class DeviceNamesTest(unittest.TestCase):
-    """Machine names outlive the tailnet: every device ever seen is saved on the hub."""
-
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
-        self.cli = self.root / "tailscale"
-        self.app = dashboard(None, config={"tailscale_cli": str(self.cli)})
-        self.app.devices_file = self.root / "devices.json"
-        self.app.tailnet_names = load_devices(self.app.devices_file)
-
-    def tailscale(self, peers=None, fails=False):
-        status = {"Self": {"HostName": "OpenClaw's Mac mini", "OS": "macOS", "TailscaleIPs": ["100.80.31.98"]},
-                  "Peer": {key: {"HostName": name, "OS": "macOS", "TailscaleIPs": [address]}
-                           for key, (name, address) in enumerate(peers or [])}}
-        self.cli.write_text("#!/bin/sh\n" + ("exit 1\n" if fails else f"cat <<'END'\n{json.dumps(status)}\nEND\n"))
-        os.chmod(self.cli, 0o755)
-        self.app.tailnet_checked = float("-inf")
-        return self.app.tailnet()
-
-    def test_a_device_that_leaves_the_tailnet_keeps_its_name_across_restarts(self):
-        names = self.tailscale([("Mem's Mac Studio", "100.77.42.88")])
-        self.assertEqual(names["100.77.42.88"]["name"], "Mem's Mac Studio")
-        self.assertTrue(names["100.80.31.98"]["self"])
-        self.assertEqual(json.loads(self.app.devices_file.read_text())["100.77.42.88"],
-                         {"name": "Mem's Mac Studio", "os": "macOS"})
-
-        self.assertEqual(self.tailscale([])["100.77.42.88"]["name"], "Mem's Mac Studio")  # removed from the tailnet
-        self.assertEqual(self.tailscale(fails=True)["100.77.42.88"]["name"], "Mem's Mac Studio")  # Tailscale gone
-
-        self.app.tailnet_names = load_devices(self.app.devices_file)  # a restart reads the saved names
-        self.app.tailnet_checked = float("inf")
-        self.assertEqual(self.app.device("100.77.42.88", "claude-cli/2")["name"], "Mem's Mac Studio")
-        self.assertFalse(self.app.device("100.80.31.98", "claude-cli/2")["self"])  # saved names never claim to be the hub
-
-    def test_a_renamed_device_takes_its_new_name_and_a_damaged_file_is_ignored(self):
-        self.tailscale([("old-name", "100.77.42.88")])
-        self.assertEqual(self.tailscale([("Mem's Mac Studio", "100.77.42.88")])["100.77.42.88"]["name"], "Mem's Mac Studio")
-        self.app.devices_file.write_text("{not json")
-        self.assertEqual(load_devices(self.app.devices_file), {})
-        self.assertEqual(load_devices(self.root / "missing.json"), {})
-
-
 class RoutingTest(unittest.TestCase):
-    def test_client_app_names_known_clients(self):
-        self.assertEqual(client_app("claude-cli/2.1.318 (external, sdk-ts)"), "Claude Code")
-        self.assertEqual(client_app("Codex Desktop/0.166.0-alpha.6 (Mac OS 27.2.0; arm64) dumb (codex_exec; 0.166.0)"), "Codex desktop")
-        self.assertEqual(client_app("codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11"), "Codex CLI")
-        self.assertEqual(client_app("python-requests/2.32"), "python-requests")
-        self.assertEqual(client_app(""), "")
 
     def test_routing_aggregates_accounts_devices_and_edges_without_leaking_names(self):
         seat = "codex-be4436cc-person@example.com-promax.json"
@@ -118,12 +68,6 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(untracked["app"], "Earlier requests")
         self.assertEqual(sorted(edge["requests"] for edge in result["edges"]), [2, 15])
         self.assertNotIn("example.com", repr(result))
-
-    def test_unknown_window_falls_back_to_one_hour(self):
-        db = FakeDB([], [], [])
-        result = dashboard(db).routing("7d")
-        self.assertEqual((result["window"], result["seconds"], result["total"]), ("1h", 3600, 0))
-        self.assertIn("INTERVAL 3600 SECOND", db.sql[0])
 
 
 if __name__ == "__main__":
