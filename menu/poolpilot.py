@@ -251,7 +251,10 @@ class ClaudeUI(claude.PoolUI):
 
     @staticmethod
     def state_label(seat, text):
-        return 'Held out' if getattr(seat, 'held', '') else text
+        # Keep the provider-specific held-out wording, while deriving every other label from the
+        # canonical state map. This prevents a caller carrying an old "Out" fallback from hiding
+        # the difference between an exhausted quota and a temporary cooldown.
+        return 'Held out' if getattr(seat, 'held', '') else mb.STATE_PILL.get(seat.state, text)
 
     @staticmethod
     def seat_lines(seat, m, stale, has_detail):

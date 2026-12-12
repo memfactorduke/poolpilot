@@ -212,7 +212,7 @@ DISPLAY_ORDER_TIP = ('Serving and ready accounts appear first; unavailable accou
 SERVING, READY = 'active', 'ready'
 OUT_STATES = ('exhausted', 'cooldown')
 UNAVAILABLE = OUT_STATES + ('parked', 'disabled', 'blocked')   # rows that cannot serve are dimmed
-STATE_PILL = {'active': 'Serving', 'ready': 'Ready', 'exhausted': 'Out', 'cooldown': 'Out',
+STATE_PILL = {'active': 'Serving', 'ready': 'Ready', 'exhausted': 'Out', 'cooldown': 'Cooling down',
               'parked': 'Parked', 'blocked': 'Blocked', 'disabled': 'Off'}
 SIGN_IN_ENDED = 'OpenAI ended this sign-in'   # a seat that still serves on its access token: Re-login soon
 
@@ -2257,24 +2257,25 @@ class PopoverLayout:
 
     def state_badge(self, seat: Seat, mid: float, stale: bool) -> float:
         """Draws the seat's state at the right edge, centred on `mid`; returns its width.
-        Capsules for the states that need a look (Serving, Out, Parked, Blocked); plain text for Ready/Off."""
+        Capsules for the states that need a look (Serving, Out, Cooling down, Parked, Blocked); plain text for
+        Ready/Off."""
         m = self.m
         text = STATE_PILL.get(seat.state, seat.state.title() or 'Unknown')
         if m.ui and hasattr(m.ui, 'state_label'):
             text = m.ui.state_label(seat, text)
-        if seat.state in (READY, 'disabled') or text not in ('Serving', 'Out', 'Parked', 'Blocked'):
+        if seat.state in (READY, 'disabled') or text not in ('Serving', 'Out', 'Cooling down', 'Parked', 'Blocked'):
             f = font(11, NSFontWeightMedium)
             w = text_width(text, f)
             color = C.tertiary() if seat.state == 'disabled' else C.secondary()
             self.text(text, WIDTH - PAD - w, mid - line_height(f) / 2, f, color)
             return w
         quiet = C.secondary(), C.wash(0.07)
-        if stale or text == 'Out' or (seat.serving and not m.serving_now):
+        if stale or seat.state == 'exhausted' or (seat.serving and not m.serving_now):
             fg, bg = quiet
         elif seat.serving:
             hot = seat.reserve or seat.spending
             fg, bg = (C.red_text(), C.soft(C.red())) if hot else (C.green_text(), C.soft(C.green()))
-        elif seat.state == 'parked':
+        elif seat.state in ('cooldown', 'parked'):
             fg, bg = C.orange_text(), C.soft(C.orange())
         else:
             fg, bg = C.red_text(), C.soft(C.red())
