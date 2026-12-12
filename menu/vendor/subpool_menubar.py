@@ -392,6 +392,11 @@ class Seat:
     def unavailable(self) -> bool:  # dimmed row, grey bars
         return self.state in UNAVAILABLE
 
+    @property
+    def reset_helps(self) -> bool:
+        spent = any(w is not None and w.used is not None and w.used >= 100 for w in (self.week, self.short))
+        return self.state in OUT_STATES and spent
+
 
 @dataclass
 class Sample:
@@ -2159,7 +2164,7 @@ class PopoverLayout:
             loud = m.status in ('allout', 'reserve')   # it is the thing to wait for
             lines.append((f'Next back: {label} in {fmt_span((at - m.now).total_seconds())}',
                           font(12, NSFontWeightMedium) if loud else font(11), C.label() if loud else C.secondary()))
-        resettable = [s.label for s in m.seats if s.resets and s.unavailable and s.state != 'disabled'] \
+        resettable = [s.label for s in m.seats if s.resets and s.reset_helps] \
             if m.reporting else []
         if resettable:
             lines.append((f'Reset available for {", ".join(resettable)} · click the seat', font(11, NSFontWeightMedium),
@@ -2315,7 +2320,7 @@ class PopoverLayout:
                 C.secondary() if stale else C.red_text() if blocked else C.orange_text()
         else:
             right = seat_right_text(seat, m.now)
-            if seat.resets and seat.unavailable and not stale and seat.state != 'disabled' and not compact:
+            if seat.resets and seat.reset_helps and not stale and not compact:
                 right = f'{right} · reset available' if right else 'Reset available'
             rf, rc = small_f, C.secondary()
             if compact:
@@ -2341,7 +2346,7 @@ class PopoverLayout:
         if seat.resets and not stale:   # ↺ n, blue when the seat is out (a reset brings it back now)
             rf = font(11, NSFontWeightMedium)
             count = str(seat.resets)
-            rc = C.blue_text() if seat.unavailable else C.secondary()
+            rc = C.blue_text() if seat.reset_helps else C.secondary()
             cw = text_width(count, rf)
             rx = WIDTH - PAD - badge_w - 8 - cw
             self.text(count, rx, top + name_f.ascender() - rf.ascender(), rf, rc, width=cw + 1)

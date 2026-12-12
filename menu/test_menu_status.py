@@ -44,6 +44,40 @@ class MenuStatusTest(unittest.TestCase):
             'note': 'Held out · past its limit, and its paid-usage cap is $0 · back at 5:30 pm'}))
         self.assertEqual(paid['held'], 'Past its limit, and its paid-usage cap is $0')
 
+    def test_codex_cooldown_with_quota_left_keeps_its_countdown_and_no_reset_hint(self):
+        def codex(label, **fields):
+            record = poolpilot.seat_record(row(label, provider='codex', **fields))
+            return record, poolpilot.mb.parse_seat(record)   # the default pool: Codex
+        now = poolpilot.mb.parse_time('2026-12-12T17:00:00+00:00')
+        banked = {'available': 2, 'next_expiry': '2027-01-01T00:00:00+00:00'}
+        full = {'Weekly': {'used': 0.0, 'reset': '2026-12-18T00:00:00+00:00'},
+                'Session': {'used': 0.0, 'reset': '2026-12-12T21:00:00+00:00'}}
+        record, cooling = codex('Cooling', available=False, status='Cooling down',
+                                cooldown_until='2026-12-12T18:30:00Z', quota=full, resets=banked)
+        self.assertEqual((record['state'], poolpilot.mb.STATE_PILL[cooling.state]), ('cooldown', 'Cooling down'))
+        self.assertEqual(poolpilot.seat_right_text(cooling, now), 'Back in 1h 30m · week resets in 5d 7h')
+        self.assertEqual((cooling.resets, cooling.reset_helps), (2, False))
+        self.assertEqual(poolpilot.seat_right_text(cooling, cooling.until), 'Back soon')
+
+        for spent_window in ('Session', 'Weekly'):
+            quota = {**full, spent_window: {**full[spent_window], 'used': 100.0}}
+            record, out = codex('Spent', available=False, status='Cooling down', quota=quota, resets=banked)
+            self.assertEqual((record['state'], poolpilot.mb.STATE_PILL[out.state]), ('exhausted', 'Out'), spent_window)
+            self.assertEqual((out.resets, out.reset_helps), (2, True), spent_window)
+            self.assertTrue(poolpilot.seat_right_text(out, now).startswith('Back in '), spent_window)
+
+        held = poolpilot.mb.parse_seat(poolpilot.seat_record(row(
+            'Held', available=False, status='Held out', quota={'Weekly': {'used': 100.0}, 'Session': {'used': 0.0}},
+            resets=banked, drain={'note': 'Held out · past its limit, and its paid-usage cap is $0'})), 'claude')
+        self.assertEqual((held.state, poolpilot.ClaudeUI.state_label(held, 'Out')), ('cooldown', 'Held out'))
+        self.assertEqual((held.resets, held.reset_helps), (2, True))
+        record, blocked = codex('Blocked', available=False, requires_sign_in=True, resets=banked)
+        self.assertEqual((blocked.state, poolpilot.mb.STATE_PILL[blocked.state], blocked.resets),
+                         ('blocked', 'Blocked', 0))
+        record, paused = codex('Paused', enabled=False, available=False, resets=banked)
+        self.assertEqual((paused.state, poolpilot.mb.STATE_PILL[paused.state], paused.resets, paused.reset_helps),
+                         ('disabled', 'Paused', 0, False))
+
     def test_fable_resets_say_what_they_would_refill(self):
         fable = {'available': 2, 'next_expiry': '2027-03-09T07:59:00+00:00', 'clears_session': True}
         team = row('ai', quota={'Session': {'used': 0.0}, 'Weekly': {'used': 100.0}, 'Fable': {'used': 96}},

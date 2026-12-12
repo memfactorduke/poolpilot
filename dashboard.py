@@ -589,6 +589,34 @@ def account_id(row):
     return hashlib.sha256(row["name"].encode()).hexdigest()[:24]
 
 
+def codex_refilled(file, account, quota, body):
+    """A new weekly window can start before the retry time on a previous Codex 429."""
+    if not (file.get("unavailable") and file.get("quota_blocked") and not file.get("disabled")
+            and not needs_sign_in(file) and account and body and body.get("account_id") == account):
+        return False
+    holds = file.get("cooldowns") or []
+    if not any(h.get("scope") == "credential" and h.get("reason") == "credential_quota" for h in holds):
+        return False
+    if any(h.get("reason") not in ("credential_quota", "quota") for h in holds):
+        return False
+    limit = body.get("rate_limit") or {}
+    if limit.get("allowed") is not True or limit.get("limit_reached") is not False or body.get("rate_limit_reached_type"):
+        return False
+    retry = timestamp(file.get("next_retry_after"))
+    week = quota.get("Weekly") or {}
+    if not retry or retry <= time.time() or (timestamp(week.get("reset")) or 0) <= retry + 60:
+        return False
+    # A five-hour hold also ends before the weekly reset. Match the old weekly
+    # header to the deadline (the two clocks can differ by a second).
+    signals = (file.get("quota") or {}).get("signals") or {}
+    for prefix in ("X-Codex-Primary-", "X-Codex-Secondary-"):
+        if signals.get(prefix + "Window-Minutes") == "10080":
+            reset = str(signals.get(prefix + "Reset-At", ""))
+            return (reset.isdecimal() and abs(int(reset) - retry) < 60
+                    and all(w.get("used") == 0 for w in quota.values()))
+    return False
+
+
 def needs_sign_in(file, now=None):
     """Whether a proxy credential can only come back with a new sign-in.
 
@@ -1008,7 +1036,7 @@ class Dashboard:
                             return job, ({}, None), error
                     with ThreadPoolExecutor(max_workers=3) as pool:
                         for job, (quota, body), error in pool.map(fetch, quota_jobs):
-                            identifier, provider = job[0], job[1]
+                            identifier, provider, auth_index, upstream_id = job
                             old = quota_cache.get(identifier, (float("-inf"), {}))
                             # A Codex usage reply names the account's current plan, so a plan change shows within
                             # one usage read. A failed read keeps the last plan.
@@ -1024,6 +1052,8 @@ class Dashboard:
                             if quota:
                                 quota_cache[identifier] = (now, quota)
                                 quota_retry.pop(identifier, None)
+                                if provider == "codex":
+                                    self.release_quota_hold(identifier, plan_sources[identifier][1], upstream_id, quota, body)
                             else:
                                 # Keep the last numbers and try again soon, backing off while it keeps failing,
                                 # so one refusal doesn't blank the account (or its drain place) for a whole interval.
@@ -1032,7 +1062,7 @@ class Dashboard:
                                 quota_retry[identifier] = (failed, now + wait)
                                 quota_cache[identifier] = (old[0], old[1])
                                 reason = str(error) if isinstance(error, UsageReadError) else type(error).__name__ if error else "no usage windows"
-                                print(f"Usage read failed: {provider} {job[2]} {reason}; retry in {wait}s",
+                                print(f"Usage read failed: {provider} {auth_index} {reason}; retry in {wait}s",
                                       file=sys.stderr, flush=True)
                             figures = drain.paid_usage(body) if provider == "claude" else None
                             if figures is not None:
@@ -1066,6 +1096,22 @@ class Dashboard:
             with self.lock:
                 self.passes_done = current
             self.inventory_changed.wait(15)
+
+    def release_quota_hold(self, identifier, previous, upstream_id, quota, body):
+        if not codex_refilled(previous, upstream_id, quota, body):
+            return
+        # A pause or a new error may have arrived while the usage request was in flight.
+        try:
+            current = self.resolve_account(identifier)
+            if any(current.get(k) != previous.get(k) for k in ("auth_index", "updated_at", "next_retry_after")):
+                return
+            if not codex_refilled(current, upstream_id, quota, body):
+                return
+            self.proxy.manage("/routing/cooldown/reset", "POST", {"auth_index": current["auth_index"]})
+            print(f"Cleared stale Codex quota cooldown for {identifier}", file=sys.stderr, flush=True)
+            self.inventory_changed.set()
+        except (OSError, ValueError, ReauthError) as error:
+            print(f"Cooldown refresh failed for {identifier}: {type(error).__name__}", file=sys.stderr, flush=True)
 
     def paid_state(self, identifier, name, label):
         """An account's extra usage for drain.plan: Anthropic's figures, the cap set for it, and whether a reply was
