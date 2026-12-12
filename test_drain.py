@@ -62,3 +62,22 @@ class DrainTest(unittest.TestCase):
         self.assertTrue(drain.plan(pool, NOW)['ai']['pause'])
         pool[0] = {**pool[0], 'cooldown_until': at(1)}
         self.assertFalse(drain.plan(pool, NOW)['ai']['pause'])
+
+    def test_paid_usage_from_a_usage_read(self):
+        block = {'is_enabled': True, 'monthly_limit': 10000, 'used_credits': 2512.0, 'decimal_places': 2,
+                 'disabled_reason': None, 'spend_limit_reached': False}
+        read = lambda **changes: drain.paid_usage({'extra_usage': {**block, **changes}})
+        self.assertEqual((read(), read(monthly_limit=None)),
+                         ({'enabled': True, 'used': 25.12, 'limit': 100.0}, {'enabled': True, 'used': 25.12, 'limit': None}))
+        self.assertEqual([read(used_credits=10038.0)['enabled'], read(is_enabled=False, disabled_reason='out_of_credits')['enabled'],
+                          read(spend_limit_reached=True)['enabled'], drain.paid_usage({'five_hour': {}}), drain.paid_usage(None)],
+                         [False, False, False, None, None])
+
+    def test_a_billed_response_or_a_used_up_week_steps_back_before_the_next_usage_read(self):
+        # The usage read is minutes old and says 98%, but a response was just billed.
+        order = drain.plan([claude('fourboxes', (40, 100), (10, 2)),
+                            claude('ai', (14, 90), (98, 3), paid={'enabled': True, 'used': 1.0, 'cap': 100, 'billing': True})], NOW)
+        self.assertEqual((order['ai']['pause'], positions(order)), (True, ['fourboxes']))
+        order = drain.plan([claude('ai', (100, 16)), claude('data', (26, 100))], NOW)
+        self.assertEqual(positions(order), ['data'])
+        self.assertTrue(0 < order['ai']['priority'] < order['data']['priority'])
