@@ -39,6 +39,17 @@ class ShapeTest(unittest.TestCase):
         self.assertTrue(files[2]["disabled"])
         self.assertNotIn("email", files[0])
 
+    def test_routed_models_come_from_the_account_under_its_listed_name(self):
+        rows = [{**CODEX, "models": ["gpt-6.2-sol", "gpt-6-luna"]}, {**CLAUDE, "models": []},
+                {**CODEX, "id": "c" * 24, "models": ["gpt-6-luna"]}]
+        self.assertEqual(usage_source.routed_models(rows, "FD_MF"),
+                         (200, {"models": [{"id": "gpt-6.2-sol"}, {"id": "gpt-6-luna"}]}))
+        self.assertEqual(usage_source.routed_models(rows, "FD_MF (2)"), (200, {"models": [{"id": "gpt-6-luna"}]}))
+        # Held out: the proxy routes nothing to it, and T3 leaves it out of every thread's limits.
+        self.assertEqual(usage_source.routed_models(rows, "Main"), (200, {"models": []}))
+        self.assertEqual(usage_source.routed_models(rows, "Nobody")[0], 404)
+        self.assertEqual(usage_source.routed_models(rows, "")[0], 404)
+
     def test_codex_usage_has_the_wham_shape(self):
         status, body = self.call(CODEX, usage_source.CODEX_USAGE)
         self.assertEqual(status, 200)
@@ -135,6 +146,11 @@ class HTTPTest(unittest.TestCase):
             "header": {"Authorization": "Bearer $TOKEN$"}})
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body["body"])["seven_day"]["utilization"], 61.0)
+        self.app.snapshot["accounts"] = [{**CODEX, "label": "Main 20x", "models": ["gpt-6.2-sol"]}, CLAUDE]
+        self.assertEqual(self.request("GET", "/t3/v0/management/auth-files/models?name=Main%2020x"),
+                         (200, {"models": [{"id": "gpt-6.2-sol"}]}))
+        self.assertEqual(self.request("GET", "/t3/v0/management/auth-files/models?name=Gone")[0], 404)
+        self.assertEqual(self.request("GET", "/t3/v0/management/auth-files/models?name=Main%2020x", key=None)[0], 401)
         self.assertEqual(self.request("POST", "/t3/v0/management/reset-quota", {"auth_index": "a" * 24})[0], 200)
         self.assertEqual(self.request("GET", "/t3/v0/management/config")[0], 404)
         self.assertEqual(self.spent, [])

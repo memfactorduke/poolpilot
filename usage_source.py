@@ -1,9 +1,10 @@
 """The pool's accounts on T3 Code's usage page.
 
 T3 Code can list a pool's accounts from a CLIProxyAPI management API: it reads `auth-files`, then asks
-`api-call` to fetch each account's ChatGPT or Anthropic usage with that account's token. The hub already
-reads every account's usage every few minutes, so this answers those calls from the hub's copy. It never
-calls OpenAI or Anthropic for T3, and never hands out a token or a credit ID.
+`api-call` to fetch each account's ChatGPT or Anthropic usage with that account's token, and
+`auth-files/models` for the models routed to each account. The hub already reads every account's usage
+and models every few minutes, so this answers those calls from the hub's copy. It never calls OpenAI or
+Anthropic for T3, and never hands out a token or a credit ID.
 
 In T3 Code, add a CLI Proxy usage source with the URL `<public_url>/t3` and the key in the hub's
 `usage_source_key_file`. Anyone holding that key can also use a banked Codex reset from T3's usage page,
@@ -14,6 +15,7 @@ import hashlib
 import hmac
 import json
 from pathlib import Path
+from urllib.parse import parse_qs
 
 from reauth import ReauthError
 
@@ -59,6 +61,15 @@ def auth_files(rows):
             entry["id_token"] = {"plan_type": row["plan"]}
         files.append(entry)
     return {"files": files}
+
+
+def routed_models(rows, name):
+    """The models the proxy routes to one account. T3 uses them to show a thread only the accounts behind
+    its model; an account the proxy routes nothing to (held out, say) answers with an empty list."""
+    row = pool_accounts(rows).get(name)
+    if row is None:
+        return 404, {"error": "PoolPilot has no such account."}
+    return 200, {"models": [{"id": model} for model in row.get("models") or []]}
 
 
 def epoch_seconds(value):
@@ -182,13 +193,15 @@ def api_call(rows, body, use_reset):
     return {"status_code": status, "body": json.dumps(payload)}
 
 
-def handle(app, method, path, read_body):
+def handle(app, method, path, read_body, query=""):
     """Route one request under PREFIX. Returns (HTTP status, JSON payload)."""
     name = path[len(PREFIX):] if path.startswith(PREFIX) else None
     with app.lock:
         rows = [dict(row) for row in app.snapshot["accounts"]]
     if method == "GET" and name == "auth-files":
         return 200, auth_files(rows)
+    if method == "GET" and name == "auth-files/models":
+        return routed_models(rows, (parse_qs(query).get("name") or [""])[0])
     if method == "POST" and name == "api-call":
         return 200, api_call(rows, read_body(), app.use_reset)
     if method == "POST" and name == "reset-quota":

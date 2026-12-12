@@ -60,7 +60,7 @@ T3 Code's usage page can show every pool account with its quota bars and banked 
 - **URL:** the dashboard's public URL followed by `/t3`, for example `https://YOUR-HUB.YOUR-TAILNET.ts.net:8319/t3`
 - **Management key:** the contents of the file `usage_source_key_file` names in the hub configuration
 
-T3 Code speaks the CLIProxyAPI management API. The hub answers only the two calls T3 makes, `auth-files` and `api-call`, from the usage it already reads every five minutes. T3 never reaches OpenAI or Anthropic through it, and no account token or credit ID leaves the hub. Accounts appear under their PoolPilot names. An account that needs a new sign-in shows as unreadable. Claude banked resets don't show, because T3 reads resets only for Codex accounts.
+T3 Code speaks the CLIProxyAPI management API. The hub answers only the calls T3 makes: `auth-files`, `auth-files/models` and `api-call`, from the usage and model lists it already reads every five minutes. The model lists let T3 show a thread only the accounts that serve its model. T3 never reaches OpenAI or Anthropic through it, and no account token or credit ID leaves the hub. Accounts appear under their PoolPilot names. An account that needs a new sign-in shows as unreadable. Claude banked resets don't show, because T3 reads resets only for Codex accounts.
 
 **Use reset** on a Codex account in T3 redeems through the hub, exactly like the web UI's button. If the account's reset count changed since T3 last read it, the click is refused instead of spending another reset. The usage-source key therefore grants reset redemption as well as reads. Keep it out of client machines' shared key files. Without `usage_source_key_file`, the `/t3/` paths answer 401.
 
