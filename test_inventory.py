@@ -20,6 +20,11 @@ class FakeProxy:
         self.patches = []
     def manage(self, path, method='GET', body=None, timeout=None):
         if path == '/credentials': return {'files': self.files}
+        if path == '/routing/cooldown/reset' and method == 'POST':
+            self.patches.append(body)
+            target = next(f for f in self.files if f['auth_index'] == body['auth_index'])
+            target.update(unavailable=False, quota_blocked=False, status='active', cooldowns=[])
+            return {}
         if path.startswith('/credentials/models?'): return {'models': [{'id': m} for m in self.models]}
         if path == '/credentials/fields': self.patches.append(body)
         if path == '/credentials/status':
@@ -57,6 +62,37 @@ acct = lambda name, idx, provider='claude', **f: {'name': name, 'id': name, 'pro
 
 
 class InventoryTest(unittest.TestCase):
+    def test_only_a_fresh_codex_refill_releases_the_old_quota_hold(self):
+        hold = {'scope': 'credential', 'reason': 'credential_quota'}
+        ready = {'account_id': 'workspace', 'rate_limit': {'allowed': True, 'limit_reached': False}}
+        week = {'Weekly': {'used': 0, 'reset': 4071504000}}
+        for case, fields, usage, quota in [
+            ('weekly', {}, ready, week),
+            ('team', {}, ready, {**week, 'Session': {'used': 0, 'reset': 4070908900}}),
+            ('paused', {'disabled': True}, ready, week),
+            ('signed out', {'requires_sign_in': True}, ready, week),
+            ('backoff', {'cooldowns': [{'scope': 'credential', 'reason': 'transient_error'}]}, ready, week),
+            ('mixed', {'cooldowns': [hold, {'scope': 'model', 'reason': 'forbidden'}]}, ready, week),
+            ('wrong workspace', {}, {**ready, 'account_id': 'other'}, week),
+            ('still limited', {}, {'account_id': 'workspace', 'rate_limit': {'allowed': False, 'limit_reached': True}}, week),
+            ('missing flags', {}, {}, week),
+            ('same window', {}, ready, {'Weekly': {'used': 0, 'reset': 4070908801}}),
+            ('session spent', {}, ready, {**week, 'Session': {'used': 100}}),
+        ]:
+            with self.subTest(case=case):
+                file = acct('c.json', 'idx', 'codex', id_token={'chatgpt_account_id': 'workspace'},
+                            unavailable=True, quota_blocked=True, next_retry_after='2099-01-01T00:00:00Z',
+                            cooldowns=[hold, {'scope': 'model', 'reason': 'quota'}])
+                file.update(fields)
+                app, _ = collect_once([file], labels={'c.json': {'label': 'C'}},
+                                      quotas={'idx': quota}, bodies={'idx': usage})
+                row = run_pass(app)['C']
+                recovered = case in ('weekly', 'team')
+                self.assertEqual(app.proxy.patches, [{'auth_index': 'idx'}] if recovered else [])
+                self.assertEqual(row['available'], recovered)
+                if recovered:
+                    self.assertEqual((row['status'], row['cooldown_until']), ('active', None))
+
     def test_claude_plan_sets_account_weight(self):
         cases = [
             ('Max', 'a', ('claude_max', 'default_claude_max_20x'), ('ultra', 10, True)),
