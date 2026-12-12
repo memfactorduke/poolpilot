@@ -22,7 +22,7 @@ def row(label, **fields):
 
 
 class MenuStatusTest(unittest.TestCase):
-    def test_an_account_the_hub_holds_out_says_why_instead_of_out(self):
+    def test_cooldown_is_distinct_from_exhausted_quota(self):
         note = 'Held out · reserve keeps 75% of its week, 78% left · back in 1d 21h'
         record = poolpilot.seat_record(row('Reserve', available=False, status='Held out', reserve=True,
                                            drain={'position': None, 'note': note, 'out_until': None}))
@@ -31,7 +31,15 @@ class MenuStatusTest(unittest.TestCase):
         self.assertEqual(poolpilot.ClaudeUI.state_label(seat, 'Out'), 'Held out')
         spent = poolpilot.mb.parse_seat(poolpilot.seat_record(row('Spent', available=False, status='Cooling down')),
                                         'claude')
-        self.assertEqual(poolpilot.ClaudeUI.state_label(spent, 'Out'), 'Out')
+        self.assertEqual(poolpilot.mb.STATE_PILL[spent.state], 'Cooling down')
+        self.assertEqual(poolpilot.ClaudeUI.state_label(spent, 'Out'), 'Cooling down')
+        self.assertEqual(poolpilot.mb.STATE_PILL['exhausted'], 'Out')
+        full_quota = poolpilot.seat_record(row('Full quota', available=False, status='Cooling down',
+                                               cooldown_until='2026-12-12T18:00:00Z', quota={
+                                                   'Weekly': {'used': 0.0}, 'Session': {'used': 0.0}}))
+        self.assertEqual((full_quota['state'], full_quota['week']['used'], full_quota['short']['used']),
+                         ('cooldown', 0.0, 0.0))
+        self.assertEqual(poolpilot.mb.STATE_PILL[full_quota['state']], 'Cooling down')
         paid = poolpilot.seat_record(row('Paid', available=False, status='Held out', drain={
             'note': 'Held out · past its limit, and its paid-usage cap is $0 · back at 5:30 pm'}))
         self.assertEqual(paid['held'], 'Past its limit, and its paid-usage cap is $0')
