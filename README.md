@@ -135,6 +135,23 @@ routing:
 
 The proxy reloads this setting without a restart. A `Retry-After` hint from upstream still takes precedence, and quota limits keep their own backoff.
 
+## Overloaded refusals
+
+OpenAI sometimes refuses a Codex request with "Our servers are currently overloaded" (the Codex app shows "Selected model is at capacity"). The refusal arrives inside a normal reply, about half a second after the reply opens. By default the proxy has already started relaying that reply, so all it can do is close the connection: Codex shows "stream disconnected before completion" and retries. When an account is refused often, a turn can use up all of Codex's retries.
+
+The hub's proxy configuration holds back a reply's opening frames until output starts. A refusal that arrives in that window moves the request to another account, and the client never sees it:
+
+```yaml
+upstream:
+    codex:
+        stream-bootstrap-buffering: true
+        stream-bootstrap-timeout: "20s"
+```
+
+The proxy tries each Codex account once, then each once more after the transient-error cooldown, before the client gets an error. The thread stays on the account that answered, as it does after any failure, so the prompt cache is used the same way with or without the setting. The timeout stops the hold 20 seconds after OpenAI starts replying, so a slow reasoning turn isn't kept silent; without it the proxy can hold a reply's opening for several minutes. An Ultrafast request refused on the Ultrafast account runs as Fast on another account, the same as under [Speed fallback](#speed-fallback).
+
+The proxy reloads both settings without a restart, and running turns continue. Each refusal the proxy absorbs is logged as `upstream execution failed: provider=codex` with status 503. A trace file whose name starts with `error-` means the client saw the failure. A reply that breaks off after output has started still reaches the client as an error, because it can't be replayed on another account.
+
 ## Served as requested
 
 The Traces page reports what share of requests in the last 7 and 30 days didn't run as asked. A request counts when the hub sent it upstream at a different speed, model or reasoning effort than the client asked for, for example an Ultrafast turn that ran as Fast. Each WebSocket turn is one request. A retry counts once per turn. Standard, `default` and `auto` are the same speed. A field the client left out isn't compared. Requests that never reached a provider aren't counted. A third tile shows the share of Ultrafast requests that ran as Fast. `GET /api/stats` and the event feed return the same numbers as `request_fidelity`, with a relayable `message` per window. The MCP `poolpilot_status` tool reads them out.
