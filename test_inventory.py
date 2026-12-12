@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import tempfile
@@ -16,9 +17,11 @@ def stop(_): raise Stop
 class FakeProxy:
     def __init__(self, files, profiles, quotas, bodies, models):
         self.files, self.profiles, self.quotas, self.bodies, self.models, self.statuses = files, profiles, quotas, bodies, models, []
+        self.patches = []
     def manage(self, path, method='GET', body=None, timeout=None):
         if path == '/credentials': return {'files': self.files}
         if path.startswith('/credentials/models?'): return {'models': [{'id': m} for m in self.models]}
+        if path == '/credentials/fields': self.patches.append(body)
         if path == '/credentials/status':
             self.statuses.append(body)
             for f in self.files:
@@ -134,3 +137,64 @@ class InventoryTest(unittest.TestCase):
         fd['disabled'], main['requires_sign_in'] = True, True
         run_pass(app)
         self.assertEqual(app.ultrafast_targets, [])
+
+    def test_claude_drain_order_becomes_priorities(self):
+        soon, later = '2099-01-01T00:00:00+00:00', '2099-01-03T00:00:00+00:00'
+        files = [acct('late.json', 'l'), acct('soon.json', 's'), acct('main.json', 'm', priority=-100)]
+        quotas = {'l': {'Session': {'used': 10.0, 'reset': soon}, 'Weekly': {'used': 50.0, 'reset': later}},
+                  's': {'Session': {'used': 10.0, 'reset': soon}, 'Weekly': {'used': 50.0, 'reset': soon}},
+                  'm': {'Weekly': {'used': 5.0, 'reset': later}}}
+        app, rows = collect_once(files, labels={'late.json': {'label': 'Late'}, 'soon.json': {'label': 'Soon'},
+                                                'main.json': {'label': 'Main'}}, quotas=quotas)
+        self.assertEqual(app.proxy.patches, [{'name': 'late.json', 'priority': 99}, {'name': 'soon.json', 'priority': 100}])
+        self.assertEqual((rows['Soon']['drain']['position'], rows['Late']['drain']['position'], rows['Main']['priority']),
+                         (1, 2, -100))
+        # The head of the queue and a reserve that can still take work have their usage read often.
+        self.assertEqual(app.drain_head, {rows['Soon']['id'], rows['Main']['id']})
+        # An unchanged order writes nothing.
+        files[0]['priority'], files[1]['priority'] = 99, 100
+        app.proxy.patches.clear()
+        run_pass(app)
+        self.assertEqual(app.proxy.patches, [])
+
+    def test_a_reserve_past_a_quarter_of_its_week_is_held_out(self):
+        soon, later = '2099-01-01T00:00:00+00:00', '2099-01-03T00:00:00+00:00'
+        quotas = {'t': {'Session': {'used': 10.0, 'reset': soon}, 'Weekly': {'used': 50.0, 'reset': soon}},
+                  'm': {'Weekly': {'used': 20.0, 'reset': later}}}
+        app, rows = collect_once([acct('team.json', 't'), acct('main.json', 'm', priority=-100)],
+                                 labels={'team.json': {'label': 'Team'}, 'main.json': {'label': 'Main'}}, quotas=quotas)
+        self.assertEqual((app.proxy.statuses, rows['Main']['available']), ([], True))
+        # A reply says Main has reached 22% before its next usage read does: the pass that follows holds it out.
+        app.weekly_seen['main.json'] = (22.0, datetime(2099, 1, 3, tzinfo=timezone.utc))
+        main = run_pass(app)['Main']
+        self.assertEqual((app.proxy.statuses, main['status'], main['available'], main['drain']['out_until']),
+                         ([{'name': 'main.json', 'disabled': True}], 'Held out', False, later))
+        self.assertNotIn(main['id'], app.drain_head)
+        # A reading from a week that has since reset no longer counts.
+        app.weekly_seen['main.json'] = (23.0, datetime(2000, 1, 1, tzinfo=timezone.utc))
+        run_pass(app)
+        self.assertEqual(app.proxy.statuses[-1], {'name': 'main.json', 'disabled': False})
+        self.assertNotIn('main.json', app.held_out)
+
+    def test_a_billed_reply_wakes_the_next_pass(self):
+        app, _ = collect_once([])
+        app.speeds_ready, app.inventory_changed = False, Event()
+        trace = (b"=== API RESPONSE 1 ===\nStatus: 200\nHeaders:\nAnthropic-Ratelimit-Unified-Overage-In-Use: true\n"
+                 b"Anthropic-Ratelimit-Unified-Overage-Utilization: 0.5\nBody:\n")
+        app.on_trace({'provider': 'claude', 'account': 'ai.json', 'status': 200, 'trace_id': 't'}, trace, 0)
+        self.assertEqual((app.inventory_changed.is_set(), app.billing_seen['ai.json'][1]), (True, 0.5))
+        # A reply that wasn't billed, or a body that only mentions the header, wakes nothing.
+        app.inventory_changed.clear()
+        for quiet in (trace.replace(b"true", b"false"), b"=== API RESPONSE 1 ===\nStatus: 200\nHeaders:\nBody:\n" + trace[-90:]):
+            app.on_trace({'provider': 'claude', 'account': 'other.json', 'status': 200, 'trace_id': 'u'}, quiet, 0)
+        self.assertEqual((app.inventory_changed.is_set(), 'other.json' in app.billing_seen), (False, False))
+
+    def test_use_reset_passes_the_chosen_kind_through(self):
+        app, rows = collect_once([acct('team.json', 'a')], {'a': {'organization_type': 'claude_team'}}, {'team.json': {'label': 'Team'}})
+        spent = []
+        app.resets.redeem = lambda *args: spent.append(args[-1]) or {'reset': True}
+        app.recollect = lambda: 0
+        for kind in (('fable',), (), ('standard',)):
+            app.use_reset(rows['Team']['id'], *kind)
+        self.assertRaises(ValueError, app.use_reset, rows['Team']['id'], 'bogus')
+        self.assertEqual(spent, [True, False, False])

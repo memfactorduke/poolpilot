@@ -55,3 +55,10 @@ class DrainTest(unittest.TestCase):
         self.assertTrue(order['ai']['pause'] and order['data']['pause'])
         self.assertIn('at its $100 cap ($100.38 this month)', order['ai']['note'])
         self.assertIn('cap is $0', order['data']['note'])
+
+    def test_a_passing_cooldown_still_counts_as_free(self):
+        pool = [claude('fourboxes', (40, 100), (10, 2), available=False, cooldown_until=at(0.01)),
+                claude('ai', (14, 90), (100, 3), paid={'enabled': True, 'used': 1.0, 'cap': 100})]
+        self.assertTrue(drain.plan(pool, NOW)['ai']['pause'])
+        pool[0] = {**pool[0], 'cooldown_until': at(1)}
+        self.assertFalse(drain.plan(pool, NOW)['ai']['pause'])

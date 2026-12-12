@@ -13,13 +13,15 @@ import signin
 
 class FakeProxy:
     def __init__(self):
-        self.calls, self.result = [], 'wait'
+        self.calls, self.result, self.cancels = [], 'wait', True
 
     def manage(self, path, method='GET', body=None):
         self.calls.append(path)
         if path.startswith('/oauth/auth-url?'):
             return {'state': 'test-oauth-state', 'target_auth_id': 'existing.json',
                     'url': 'https://auth.openai.com/oauth/authorize?state=test-oauth-state&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback'}
+        if path.startswith('/oauth/session?'):
+            return {'cancelled': self.cancels}
         ok = self.result == 'ok'
         return {'status': self.result, 'saved': ok, 'adopted': ok, 'auth_id': 'existing.json'} if path.startswith('/oauth/status?') else {}
 
@@ -40,11 +42,29 @@ class ReauthTest(unittest.TestCase):
             self.assertRaises(ReauthError, self.broker.callback, self.session['id'], owner, url)
         self.assertNotIn('/oauth/callback', self.proxy.calls)
 
+    def test_reauth_url_is_pinned_and_add_url_asks_for_account(self):
+        broker = Reauth(self.proxy, lambda _: {'name': 'existing.json', 'provider': 'codex', 'email': 'work@example.com',
+                                                'id_token': {'chatgpt_account_id': 'ws-123'}}, lambda: None)
+        pinned = parse_qs(urlsplit(broker.start('c' * 24, 'owner')['url']).query)
+        self.assertEqual((pinned['login_hint'], pinned['current_workspace_id'], pinned['state'], 'prompt' in pinned),
+                         (['work@example.com'], ['ws-123'], ['test-oauth-state'], False))
+        added = parse_qs(urlsplit(broker.create('codex', 'Fresh', 'owner')['url']).query)
+        self.assertEqual((added['prompt'], 'login_hint' in added), (['login'], False))
+
+    def test_add_sessions_do_not_mix_labels_or_reuse_nearly_expired_links(self):
+        work = self.broker.create('codex', 'Work', 'owner')
+        personal = self.broker.create('codex', 'Personal', 'owner')
+        other_owner = self.broker.create('codex', 'Work', 'other-owner')
+        self.assertEqual((personal['label'], len({work['id'], personal['id'], other_owner['id']})), ('Personal', 3))
+        with patch('reauth.time.time', return_value=work['expires_at'] - 30):
+            self.assertNotEqual(self.broker.create('codex', 'Work', 'owner')['id'], work['id'])
+            self.assertEqual(self.broker.status(work['id'], 'owner')['status'], 'cancelled')
+
     def test_expired_commit_that_keeps_failing_ends_and_does_not_block_others(self):
         self.broker.adopt = Mock(side_effect=ReauthError(502, 'not active'))
         session = self.broker.create('codex', 'Work', 'owner')
         self.broker.callback(session['id'], 'owner', self.callback)
-        self.proxy.result = 'ok'
+        self.proxy.result, self.proxy.cancels = 'ok', False
         with patch('reauth.time.time', return_value=session['expires_at'] + 30):
             self.assertRaises(ReauthError, self.broker.status, session['id'], 'owner')
             self.assertEqual(self.broker.start('c' * 24, 'other-owner')['status'], 'wait')

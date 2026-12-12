@@ -77,6 +77,7 @@ class ResetTest(unittest.TestCase):
 
     def test_refusals_keep_the_grant(self):
         for answer, status, text in (({'result': 'not_limited'}, 409, "doesn't need a reset"),
+                                     ({'result': 'cooldown'}, 409, 'allows the next one later'),
                                      ({'result': 'ineligible', 'reason': 'surface'}, 502, 'ineligible: surface')):
             proxy = FakeProxy([grant('one')], [(200, answer)])
             resets = BankedResets(proxy, self.state)
@@ -103,3 +104,14 @@ class ResetTest(unittest.TestCase):
                           logged['kind'], logged['outcome']),
                          ([('launch-2610-fable', 'cedar_ember')], 'fable', 1, 1, None, ['idx'], 'fable', 'reset'))
         self.assertIn('Fable limit is back to full and its 5-hour window is reset', result['message'])
+
+    def test_a_fable_reset_that_would_be_wasted_is_kept(self):
+        unused = {'seven_day': 34, 'seven_day_overage_included': 0}
+        for item, text in (({**grant('f', 1, True, unused), 'clears': ['seven_day_overage_included']}, "hasn't used any Fable this week"),
+                           ({**grant('f', 1, True, {'seven_day_overage_included': 96}), 'usable_now': False}, "won't take")):
+            proxy = FakeProxy([item])
+            resets = BankedResets(proxy, self.state)
+            with self.assertRaises(ReauthError) as raised:
+                resets.redeem('acct', 'Main', 'idx', None, 'claude', fable=True)
+            self.assertEqual((raised.exception.status, proxy.posts, resets.fable_for('acct')['available']), (409, [], 1))
+            self.assertIn(text, str(raised.exception))

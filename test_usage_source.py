@@ -22,6 +22,15 @@ class ShapeTest(unittest.TestCase):
         after = {**CODEX, "resets": {"available": 1, "next_expiry": "2026-11-30T00:00:00Z"}}
         self.assertEqual((json.loads(call(after)["body"]), len(spent)), ({"code": "already_redeemed"}, 1))
 
+    def test_unknown_usage_and_sign_in_are_failures_not_empty_bars(self):
+        call = lambda row, url, index=None: usage_source.api_call(
+            [row], {"auth_index": index or row["id"], "method": "GET", "url": url}, None)["status_code"]
+        usable = {**CODEX, "quota": {"Weekly": {"used": 30, "reset": "2026-11-15T09:00:00+00:00"}}}
+        self.assertEqual([call(usable, usage_source.CODEX_USAGE), call(CODEX, usage_source.CODEX_USAGE),
+                          call({**usable, "requires_sign_in": True}, usage_source.CODEX_USAGE),
+                          call(CLAUDE, usage_source.CODEX_USAGE), call(usable, "https://chatgpt.com/backend-api/me"),
+                          call(usable, usage_source.CODEX_USAGE, "z")], [200, 503, 401, 403, 403, 404])
+
 
 class HTTPTest(unittest.TestCase):
     def setUp(self):
