@@ -22,6 +22,15 @@ class ShapeTest(unittest.TestCase):
         after = {**CODEX, "resets": {"available": 1, "next_expiry": "2026-11-30T00:00:00Z"}}
         self.assertEqual((json.loads(call(after)["body"]), len(spent)), ({"code": "already_redeemed"}, 1))
 
+    def test_claude_fable_limit_follows_the_weekly_one(self):
+        row = {**CLAUDE, "quota": {"Session": {"used": 4, "reset": None}, **CLAUDE["quota"],
+                                   "Fable": {"used": 80, "reset": "2026-11-15T09:00:00.894252+00:00"}}}
+        reply = usage_source.api_call([row], {"auth_index": row["id"], "method": "GET", "url": usage_source.CLAUDE_USAGE}, None)
+        body = json.loads(reply["body"])
+        self.assertEqual((body["seven_day"]["utilization"], body["limits"]),
+                         (61.0, [{"kind": "weekly_scoped", "percent": 80.0, "resets_at": "2026-11-15T09:00:00Z",
+                                  "scope": {"model": {"display_name": "Fable"}}}]))
+
     def test_unknown_usage_and_sign_in_are_failures_not_empty_bars(self):
         call = lambda row, url, index=None: usage_source.api_call(
             [row], {"auth_index": index or row["id"], "method": "GET", "url": url}, None)["status_code"]
