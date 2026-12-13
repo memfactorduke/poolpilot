@@ -25,7 +25,6 @@ CODEX_CREDITS = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
 CODEX_CONSUME = CODEX_CREDITS + "/consume"
 CLAUDE_USAGE = "https://api.anthropic.com/api/oauth/usage"
 WINDOW_SECONDS = {"Session": 18000, "Weekly": 604800}
-CLAUDE_SCOPED = {"Opus": "Opus", "Sonnet": "Sonnet"}
 
 
 def key_ok(config, client_ip, authorization):
@@ -120,6 +119,8 @@ def codex_usage(row):
 
 
 def claude_usage(row):
+    """Session and Weekly, then every per-model weekly cap (Fable, Opus, Sonnet) as Anthropic lists them, so T3
+    shows each one under the weekly bar as "Weekly · <model>"."""
     windows = usable_windows(row.get("quota"))
 
     def shape(name):
@@ -129,8 +130,8 @@ def claude_usage(row):
             "seven_day": shape("Weekly") if "Weekly" in windows else None,
             "limits": [{"kind": "weekly_scoped", "percent": percent(windows[name]["used"]),
                         "resets_at": iso(windows[name].get("reset")),
-                        "scope": {"model": {"display_name": display}}}
-                       for name, display in CLAUDE_SCOPED.items() if name in windows]}
+                        "scope": {"model": {"display_name": name}}}
+                       for name in windows if name not in ("Session", "Weekly")]}
 
 
 def credit_id(row):
