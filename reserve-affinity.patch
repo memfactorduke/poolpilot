@@ -1,0 +1,562 @@
+diff --git a/sdk/cliproxy/auth/selector.go b/sdk/cliproxy/auth/selector.go
+index dda3750..d8d5d96 100644
+--- a/sdk/cliproxy/auth/selector.go
++++ b/sdk/cliproxy/auth/selector.go
+@@ -1070,6 +1070,23 @@ func highestPriorityAuths(auths []*Auth) []*Auth {
+ 	return highest
+ }
+ 
++// hasNonNegativePriorityAuth reports whether any non-nil candidate has priority >= 0.
++func hasNonNegativePriorityAuth(auths []*Auth) bool {
++	for _, auth := range auths {
++		if auth != nil && authPriority(auth) >= 0 {
++			return true
++		}
++	}
++	return false
++}
++
++// shouldReleaseReserveAffinity reports whether a cached binding to a negative-priority
++// reserve credential should be released because a non-negative-priority credential is
++// available in fallbackAuths.
++func shouldReleaseReserveAffinity(cached *Auth, fallbackAuths []*Auth) bool {
++	return cached != nil && authPriority(cached) < 0 && hasNonNegativePriorityAuth(fallbackAuths)
++}
++
+ // Pick selects the next available auth for the provider in a round-robin manner.
+ func (s *RoundRobinSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
+ 	_ = opts
+@@ -1712,14 +1729,19 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 	}
+ 
+ 	if cachedAuthID, ok := s.cache.GetAndRefresh(cacheKey); ok {
++		reserveReleased := false
+ 		for _, auth := range available {
+ 			if auth.ID == cachedAuthID {
++				if shouldReleaseReserveAffinity(auth, fallbackAuths) {
++					reserveReleased = true
++					break
++				}
+ 				bind(auth.ID, true)
+ 				entry.Infof("session-affinity: cache hit | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
+ 				return s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
+ 			}
+ 		}
+-		if s.rebindOnNever {
++		if !reserveReleased && s.rebindOnNever {
+ 			bind(cachedAuthID, false)
+ 			errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, cachedAuthID, now)
+ 			entry.Infof("session-affinity: cache hit but bound auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, errBound.Code, provider, model)
+@@ -1736,13 +1758,17 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 		if auth == nil {
+ 			return nil, nil
+ 		}
+-		if s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, cachedAuthID, now) {
++		if !reserveReleased && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, cachedAuthID, now) {
+ 			bind(cachedAuthID, false)
+ 			entry.Infof("session-affinity: cache hit but auth transiently unavailable, failover without rebinding | session=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, auth.ID, provider, model)
+ 			return auth, nil
+ 		}
+ 		bind(auth.ID, true)
+-		entry.Infof("session-affinity: cache hit but auth unavailable, reselected | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
++		if reserveReleased {
++			entry.Infof("session-affinity: released reserve binding in favor of higher-priority auth | session=%s reserve_auth=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, auth.ID, provider, model)
++		} else {
++			entry.Infof("session-affinity: cache hit but auth unavailable, reselected | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
++		}
+ 		return auth, nil
+ 	}
+ 
+@@ -1761,6 +1787,9 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 		if parentAuthID := s.cache.latestSessionAuth(fallbackID, providers); parentAuthID != "" {
+ 			for _, auth := range available {
+ 				if auth.ID == parentAuthID {
++					if shouldReleaseReserveAffinity(auth, fallbackAuths) {
++						break
++					}
+ 					bind(auth.ID, true)
+ 					entry.Infof("session-affinity: guardian inherited parent binding | session=%s parent=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), auth.ID, provider, model)
+ 					return s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
+@@ -1771,8 +1800,13 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 
+ 	if fallbackKey != "" {
+ 		if cachedAuthID, ok := s.cache.Get(fallbackKey); ok {
++			reserveReleased := false
+ 			for _, auth := range available {
+ 				if auth.ID == cachedAuthID {
++					if shouldReleaseReserveAffinity(auth, fallbackAuths) {
++						reserveReleased = true
++						break
++					}
+ 					if !isSubagent || s.subagentAffinity {
+ 						bind(auth.ID, true)
+ 						if isFork {
+@@ -1784,13 +1818,13 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 					}
+ 				}
+ 			}
+-			if !isSubagent && !isFork && s.rebindOnNever {
++			if !reserveReleased && !isSubagent && !isFork && s.rebindOnNever {
+ 				bind(cachedAuthID, false)
+ 				errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, cachedAuthID, now)
+ 				entry.Infof("session-affinity: fallback cache hit but bound auth unavailable, refusing failover | session=%s fallback=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), cachedAuthID, errBound.Code, provider, model)
+ 				return nil, errBound
+ 			}
+-			if !isSubagent && !isFork && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, cachedAuthID, now) {
++			if !reserveReleased && !isSubagent && !isFork && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, cachedAuthID, now) {
+ 				auth, err := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
+ 				if err != nil {
+ 					return nil, err
+@@ -1856,13 +1890,20 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
+ 	if errAvailable != nil && !s.rebindOnNever {
+ 		return nil, true, errAvailable
+ 	}
++	fallbackAuths := highestPriorityAuths(available)
+ 
+ 	var preservedAuthID string
+ 	if match, ok := s.matcher.MatchFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength); ok {
++		reserveReleased := false
+ 		for _, auth := range available {
+ 			if auth == nil || auth.ID != match.AuthID {
+ 				continue
+ 			}
++			if shouldReleaseReserveAffinity(auth, fallbackAuths) {
++				reserveReleased = true
++				entry.Infof("session-affinity: LCP released reserve binding in favor of higher-priority auth | session=%s reserve_auth=%s provider=%s model=%s", truncateSessionID(match.SessionID), auth.ID, provider, model)
++				break
++			}
+ 			if match.SessionID != "" {
+ 				opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey] = match.SessionID
+ 				opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey] = match.SessionID
+@@ -1900,7 +1941,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
+ 			picked, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, reservation)
+ 			return picked, true, errPick
+ 		}
+-		if !match.IsFork && s.rebindOnNever {
++		if !reserveReleased && !match.IsFork && s.rebindOnNever {
+ 			if bindRes := s.matcher.BindFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, match.AuthID); bindRes.SessionID != "" {
+ 				opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey] = bindRes.SessionID
+ 				opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey] = bindRes.SessionID
+@@ -1928,7 +1969,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
+ 			entry.Infof("session-affinity: LCP cache hit but bound auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(match.SessionID), match.AuthID, errBound.Code, provider, model)
+ 			return nil, true, errBound
+ 		}
+-		if !match.IsFork && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, match.AuthID, now) {
++		if !reserveReleased && !match.IsFork && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, match.AuthID, now) {
+ 			preservedAuthID = match.AuthID
+ 		}
+ 	}
+@@ -1936,7 +1977,6 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
+ 	if errAvailable != nil {
+ 		return nil, true, errAvailable
+ 	}
+-	fallbackAuths := highestPriorityAuths(available)
+ 	auth, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
+ 	if errPick != nil {
+ 		return nil, true, errPick
+diff --git a/sdk/cliproxy/auth/session_affinity_reserve_test.go b/sdk/cliproxy/auth/session_affinity_reserve_test.go
+new file mode 100644
+index 0000000..fe1c70e
+--- /dev/null
++++ b/sdk/cliproxy/auth/session_affinity_reserve_test.go
+@@ -0,0 +1,400 @@
++package auth
++
++import (
++	"context"
++	"net/http"
++	"testing"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
++)
++
++func TestSessionAffinityReleasesReserveWhenNonNegativeRecovers(t *testing.T) {
++	t.Parallel()
++
++	for _, rebindMode := range []string{"", SessionAffinityRebindOnQuota, SessionAffinityRebindOnNever} {
++		modeName := rebindMode
++		if modeName == "" {
++			modeName = "always"
++		}
++		t.Run(modeName, func(t *testing.T) {
++			t.Parallel()
++
++			selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
++				Fallback: &RoundRobinSelector{},
++				TTL:      time.Hour,
++				RebindOn: rebindMode,
++			})
++			defer selector.Stop()
++
++			regular := &Auth{ID: "reg-0", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": "0"}}
++			reserveA := &Auth{ID: "reserve-a", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": "-100"}}
++			reserveB := &Auth{ID: "reserve-b", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": "-100"}}
++			auths := []*Auth{regular, reserveA, reserveB}
++
++			opts := cliproxyexecutor.Options{
++				Headers:  http.Header{"Session_id": []string{"codex-session-1"}},
++				Metadata: map[string]any{},
++			}
++
++			// Regular seat is transiently unavailable -> spills to a reserve seat.
++			regular.Unavailable = true
++			got1, err := selector.Pick(context.Background(), "codex", "gpt-6.2-sol", opts, auths)
++			if err != nil {
++				t.Fatalf("spill pick error = %v", err)
++			}
++			if got1 == nil || (got1.ID != reserveA.ID && got1.ID != reserveB.ID) {
++				t.Fatalf("spill pick = %v, want reserve seat", got1)
++			}
++
++			// While all non-negative seats remain unavailable, keep affinity to the bound reserve seat.
++			got2, err := selector.Pick(context.Background(), "codex", "gpt-6.2-sol", opts, auths)
++			if err != nil {
++				t.Fatalf("sticky reserve pick error = %v", err)
++			}
++			if got2 == nil || got2.ID != got1.ID {
++				t.Fatalf("sticky reserve pick = %v, want %q while regular is down", got2, got1.ID)
++			}
++
++			// As soon as a non-negative-priority seat recovers, release the reserve binding immediately.
++			regular.Unavailable = false
++			got3, err := selector.Pick(context.Background(), "codex", "gpt-6.2-sol", opts, auths)
++			if err != nil {
++				t.Fatalf("post-recovery pick error = %v", err)
++			}
++			if got3 == nil || got3.ID != regular.ID {
++				t.Fatalf("post-recovery pick = %v, want regular %q", got3, regular.ID)
++			}
++
++			// Subsequent turns remain bound to the recovered regular seat.
++			got4, err := selector.Pick(context.Background(), "codex", "gpt-6.2-sol", opts, auths)
++			if err != nil {
++				t.Fatalf("subsequent regular pick error = %v", err)
++			}
++			if got4 == nil || got4.ID != regular.ID {
++				t.Fatalf("subsequent regular pick = %v, want %q", got4, regular.ID)
++			}
++		})
++	}
++}
++
++func TestSessionAffinityGuardianAndFallbackReleaseReserve(t *testing.T) {
++	t.Parallel()
++
++	t.Run("guardian_and_fork_and_subagent", func(t *testing.T) {
++		t.Parallel()
++
++		enabled := true
++		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
++			Fallback:         &FillFirstSelector{},
++			TTL:              time.Hour,
++			SubagentAffinity: &enabled,
++		})
++		defer selector.Stop()
++
++		regular := &Auth{ID: "reg-0", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": "0"}}
++		reserveA := &Auth{ID: "reserve-a", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": "-100"}}
++		reserveB := &Auth{ID: "reserve-b", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": "-100"}}
++
++		// Bind parent explicitly to reserve-b while regular is unavailable.
++		parentOpts := cliproxyexecutor.Options{
++			Headers:  http.Header{"Session_id": []string{"parent-thread"}},
++			Metadata: map[string]any{},
++		}
++		gotParent, err := selector.Pick(context.Background(), "codex", "gpt-6.2-sol", parentOpts, []*Auth{reserveB})
++		if err != nil || gotParent == nil || gotParent.ID != reserveB.ID {
++			t.Fatalf("parent bind = %v (err=%v), want %q", gotParent, err, reserveB.ID)
++		}
++
++		// While regular is unavailable, guardian inherits parent's reserve-b even though FillFirst would pick reserve-a.
++		guardianWhileDown := cliproxyexecutor.Options{
++			Headers: http.Header{
++				"Session_id":               []string{"guardian-down"},
++				"X-Codex-Parent-Thread-Id": []string{"parent-thread"},
++				"X-Openai-Subagent":        []string{"guardian"},
++			},
++			Metadata: map[string]any{},
++		}
++		gotGuardianDown, err := selector.Pick(context.Background(), "codex", "codex-auto-review", guardianWhileDown, []*Auth{reserveA, reserveB})
++		if err != nil || gotGuardianDown == nil || gotGuardianDown.ID != reserveB.ID {
++			t.Fatalf("guardian while regular down = %v (err=%v), want %q", gotGuardianDown, err, reserveB.ID)
++		}
++
++		// While regular is unavailable, fork inherits parent's reserve-b via fallbackKey.
++		forkWhileDown := cliproxyexecutor.Options{
++			Headers: http.Header{
++				"Session_id":               []string{"fork-down"},
++				"X-Codex-Parent-Thread-Id": []string{"parent-thread"},
++			},
++			OriginalRequest: []byte(`{"forked_from_thread_id":"parent-thread"}`),
++			Metadata:        map[string]any{cliproxyexecutor.IsForkMetadataKey: true},
++		}
++		gotForkDown, err := selector.Pick(context.Background(), "codex", "gpt-6.2-sol", forkWhileDown, []*Auth{reserveA, reserveB})
++		if err != nil || gotForkDown == nil || gotForkDown.ID != reserveB.ID {
++			t.Fatalf("fork while regular down = %v (err=%v), want %q", gotForkDown, err, reserveB.ID)
++		}
++
++		// Once regular recovers, new guardian, fork, and subagent must NOT inherit reserve-b.
++		allAuths := []*Auth{regular, reserveA, reserveB}
++
++		guardianAfterRecovery := cliproxyexecutor.Options{
++			Headers: http.Header{
++				"Session_id":               []string{"guardian-up"},
++				"X-Codex-Parent-Thread-Id": []string{"parent-thread"},
++				"X-Openai-Subagent":        []string{"guardian"},
++			},
++			Metadata: map[string]any{},
++		}
++		gotGuardianUp, err := selector.Pick(context.Background(), "codex", "codex-auto-review", guardianAfterRecovery, allAuths)
++		if err != nil || gotGuardianUp == nil || gotGuardianUp.ID != regular.ID {
++			t.Fatalf("guardian after regular recovery = %v (err=%v), want %q", gotGuardianUp, err, regular.ID)
++		}
++
++		forkAfterRecovery := cliproxyexecutor.Options{
++			Headers: http.Header{
++				"Session_id":               []string{"fork-up"},
++				"X-Codex-Parent-Thread-Id": []string{"parent-thread"},
++			},
++			OriginalRequest: []byte(`{"forked_from_thread_id":"parent-thread"}`),
++			Metadata:        map[string]any{cliproxyexecutor.IsForkMetadataKey: true},
++		}
++		gotForkUp, err := selector.Pick(context.Background(), "codex", "gpt-6.2-sol", forkAfterRecovery, allAuths)
++		if err != nil || gotForkUp == nil || gotForkUp.ID != regular.ID {
++			t.Fatalf("fork after regular recovery = %v (err=%v), want %q", gotForkUp, err, regular.ID)
++		}
++
++		subagentAfterRecovery := cliproxyexecutor.Options{
++			Headers: http.Header{
++				"Session_id":               []string{"subagent-up"},
++				"X-Codex-Parent-Thread-Id": []string{"parent-thread"},
++				"X-Openai-Subagent":        []string{"collab_spawn"},
++			},
++			Metadata: map[string]any{},
++		}
++		gotSubUp, err := selector.Pick(context.Background(), "codex", "gpt-6.2-sol", subagentAfterRecovery, allAuths)
++		if err != nil || gotSubUp == nil || gotSubUp.ID != regular.ID {
++			t.Fatalf("subagent after regular recovery = %v (err=%v), want %q", gotSubUp, err, regular.ID)
++		}
++	})
++
++	for _, rebindMode := range []string{"", SessionAffinityRebindOnQuota, SessionAffinityRebindOnNever} {
++		modeName := rebindMode
++		if modeName == "" {
++			modeName = "always"
++		}
++		t.Run("derived_fallback_key_"+modeName, func(t *testing.T) {
++			t.Parallel()
++
++			selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
++				Fallback: &FillFirstSelector{},
++				TTL:      time.Hour,
++				RebindOn: rebindMode,
++			})
++			defer selector.Stop()
++
++			regular := &Auth{ID: "reg-0", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": "0"}}
++			reserve := &Auth{ID: "reserve-100", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": "-100"}}
++
++			// Bind derived session key to reserve while regular is unavailable.
++			seedOpts := cliproxyexecutor.Options{
++				Metadata: map[string]any{
++					cliproxyexecutor.DerivedSessionIDMetadataKey: "derived-fallback-id",
++				},
++			}
++			gotSeed, err := selector.Pick(context.Background(), "codex", "gpt-6.2-sol", seedOpts, []*Auth{reserve})
++			if err != nil || gotSeed == nil || gotSeed.ID != reserve.ID {
++				t.Fatalf("seed pick = %v (err=%v), want %q", gotSeed, err, reserve.ID)
++			}
++
++			// New explicit session ID carrying the same derived fallback ID must release reserve once regular is available.
++			nextOpts := cliproxyexecutor.Options{
++				Headers: http.Header{"Session_id": []string{"new-explicit-id"}},
++				Metadata: map[string]any{
++					cliproxyexecutor.DerivedSessionIDMetadataKey: "derived-fallback-id",
++				},
++			}
++			gotNext, err := selector.Pick(context.Background(), "codex", "gpt-6.2-sol", nextOpts, []*Auth{regular, reserve})
++			if err != nil || gotNext == nil || gotNext.ID != regular.ID {
++				t.Fatalf("fallbackKey pick after recovery = %v (err=%v), want %q", gotNext, err, regular.ID)
++			}
++		})
++	}
++}
++
++func TestSessionAffinityLCPReleasesReserveWhenNonNegativeRecovers(t *testing.T) {
++	for _, rebindMode := range []string{"", SessionAffinityRebindOnQuota, SessionAffinityRebindOnNever} {
++		modeName := rebindMode
++		if modeName == "" {
++			modeName = "always"
++		}
++		t.Run(modeName, func(t *testing.T) {
++			ctx := context.Background()
++			provider := "openai"
++			model := "gpt-6.2-sol-lcp-" + modeName
++			regularID := "openai-reg-" + modeName
++			reserveAID := "openai-reserve-a-" + modeName
++			reserveBID := "openai-reserve-b-" + modeName
++
++			manager := NewManager(nil, nil, nil)
++			affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
++				Fallback: &RoundRobinSelector{},
++				TTL:      time.Hour,
++				RebindOn: rebindMode,
++			})
++			defer affinity.Stop()
++			manager.SetSelector(affinity)
++			manager.RegisterExecutor(schedulerTestExecutor{provider: provider})
++
++			for _, auth := range []*Auth{
++				{ID: regularID, Provider: provider, Status: StatusActive, Attributes: map[string]string{"priority": "0"}},
++				{ID: reserveAID, Provider: provider, Status: StatusActive, Attributes: map[string]string{"priority": "-100"}},
++				{ID: reserveBID, Provider: provider, Status: StatusActive, Attributes: map[string]string{"priority": "-100"}},
++			} {
++				if _, errRegister := manager.Register(WithSkipPersist(ctx), auth); errRegister != nil {
++					t.Fatalf("Register(%s): %v", auth.ID, errRegister)
++				}
++				registry.GetGlobalRegistry().RegisterClient(auth.ID, provider, []*registry.ModelInfo{{ID: model}})
++				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
++			}
++
++			makeTurn := func(payload string) cliproxyexecutor.Options {
++				return cliproxyexecutor.Options{
++					SourceFormat:    sdktranslator.FormatOpenAI,
++					OriginalRequest: []byte(payload),
++					Metadata: map[string]any{
++						cliproxyexecutor.CallerScopeMetadataKey: "caller-lcp-reserve-" + modeName,
++					},
++				}
++			}
++
++			// Put regular seat on cooldown so Turn 1 spills to a reserve seat.
++			manager.MarkResult(ctx, Result{
++				AuthID:   regularID,
++				Provider: provider,
++				Model:    model,
++				Success:  false,
++				Error:    &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota"},
++			})
++
++			turn1 := makeTurn(`{"messages":[{"role":"user","content":"turn 1 hello"}]}`)
++			got1, _, errPick := manager.pickNext(ctx, provider, model, turn1, nil)
++			if errPick != nil || got1 == nil || (got1.ID != reserveAID && got1.ID != reserveBID) {
++				t.Fatalf("turn 1 pick = %v (err=%v), want reserve seat", got1, errPick)
++			}
++
++			// Turn 2 while regular is still cooling down stays sticky to the same reserve seat.
++			turn2 := makeTurn(`{"messages":[{"role":"user","content":"turn 1 hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"turn 2 follow-up"}]}`)
++			got2, _, errPick := manager.pickNext(ctx, provider, model, turn2, nil)
++			if errPick != nil || got2 == nil || got2.ID != got1.ID {
++				t.Fatalf("turn 2 pick while regular down = %v (err=%v), want sticky reserve %q", got2, errPick, got1.ID)
++			}
++
++			// Regular seat recovers: Turn 3 must release reserve and rebind LCP to regular.
++			expireSessionAffinityPriorityModelCooldown(t, manager, regularID, model)
++			turn3 := makeTurn(`{"messages":[{"role":"user","content":"turn 1 hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"turn 2 follow-up"},{"role":"assistant","content":"sure"},{"role":"user","content":"turn 3 after recovery"}]}`)
++			got3, _, errPick := manager.pickNext(ctx, provider, model, turn3, nil)
++			if errPick != nil || got3 == nil || got3.ID != regularID {
++				t.Fatalf("turn 3 pick after regular recovery = %v (err=%v), want regular %q", got3, errPick, regularID)
++			}
++
++			// Turn 4 remains sticky to regular.
++			turn4 := makeTurn(`{"messages":[{"role":"user","content":"turn 1 hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"turn 2 follow-up"},{"role":"assistant","content":"sure"},{"role":"user","content":"turn 3 after recovery"},{"role":"assistant","content":"ok"},{"role":"user","content":"turn 4 steady"}]}`)
++			got4, _, errPick := manager.pickNext(ctx, provider, model, turn4, nil)
++			if errPick != nil || got4 == nil || got4.ID != regularID {
++				t.Fatalf("turn 4 pick = %v (err=%v), want sticky regular %q", got4, errPick, regularID)
++			}
++		})
++	}
++}
++
++func TestSessionAffinityPreservesClaudeDrainAndRegularPriorityAffinity(t *testing.T) {
++	t.Parallel()
++
++	enabled := true
++	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
++		Fallback:         &FillFirstSelector{},
++		TTL:              time.Hour,
++		SubagentAffinity: &enabled,
++	})
++	defer selector.Stop()
++
++	// Claude drain priorities (100 vs 98) are all non-negative: established affinity MUST stay intact.
++	drain100 := &Auth{ID: "claude-100", Provider: "claude", Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
++	drain98 := &Auth{ID: "claude-98", Provider: "claude", Status: StatusActive, Attributes: map[string]string{"priority": "98"}}
++
++	drain100.Unavailable = true
++	claudeOpts := cliproxyexecutor.Options{
++		Headers:  http.Header{"X-Claude-Code-Session-Id": []string{"claude-drain-session"}},
++		Metadata: map[string]any{},
++	}
++	got1, err := selector.Pick(context.Background(), "claude", "claude-sonnet-4-6", claudeOpts, []*Auth{drain100, drain98})
++	if err != nil || got1 == nil || got1.ID != drain98.ID {
++		t.Fatalf("claude cold bind = %v (err=%v), want %q", got1, err, drain98.ID)
++	}
++
++	// Higher drain tier (100) recovers -> existing session MUST remain glued to 98.
++	drain100.Unavailable = false
++	got2, err := selector.Pick(context.Background(), "claude", "claude-sonnet-4-6", claudeOpts, []*Auth{drain100, drain98})
++	if err != nil || got2 == nil || got2.ID != drain98.ID {
++		t.Fatalf("claude drain affinity after 100 recovered = %v (err=%v), want sticky %q", got2, err, drain98.ID)
++	}
++
++	// Subagent of the Claude session must also inherit 98 (not switch to 100).
++	claudeSubOpts := cliproxyexecutor.Options{
++		Headers: http.Header{
++			"X-Claude-Code-Session-Id": []string{"claude-drain-session"},
++			"X-Claude-Code-Agent-Id":   []string{"sub-1"},
++		},
++		Metadata: map[string]any{},
++	}
++	gotSub, err := selector.Pick(context.Background(), "claude", "claude-sonnet-4-6", claudeSubOpts, []*Auth{drain100, drain98})
++	if err != nil || gotSub == nil || gotSub.ID != drain98.ID {
++		t.Fatalf("claude drain subagent affinity = %v (err=%v), want sticky %q", gotSub, err, drain98.ID)
++	}
++
++	// LCP Claude session bound to 98 must also stay sticky when 100 recovers.
++	lcpTurn1 := cliproxyexecutor.Options{
++		SourceFormat:    sdktranslator.FormatOpenAI,
++		OriginalRequest: []byte(`{"messages":[{"role":"user","content":"claude drain lcp turn 1"}]}`),
++		Metadata: map[string]any{
++			cliproxyexecutor.CallerScopeMetadataKey: "claude-drain-lcp",
++		},
++	}
++	drain100.Unavailable = true
++	gotLCP1, err := selector.Pick(context.Background(), "claude", "claude-sonnet-4-6", lcpTurn1, []*Auth{drain100, drain98})
++	if err != nil || gotLCP1 == nil || gotLCP1.ID != drain98.ID {
++		t.Fatalf("claude LCP turn 1 = %v (err=%v), want %q", gotLCP1, err, drain98.ID)
++	}
++	drain100.Unavailable = false
++	lcpTurn2 := cliproxyexecutor.Options{
++		SourceFormat:    sdktranslator.FormatOpenAI,
++		OriginalRequest: []byte(`{"messages":[{"role":"user","content":"claude drain lcp turn 1"},{"role":"assistant","content":"ack"},{"role":"user","content":"turn 2"}]}`),
++		Metadata: map[string]any{
++			cliproxyexecutor.CallerScopeMetadataKey: "claude-drain-lcp",
++		},
++	}
++	gotLCP2, err := selector.Pick(context.Background(), "claude", "claude-sonnet-4-6", lcpTurn2, []*Auth{drain100, drain98})
++	if err != nil || gotLCP2 == nil || gotLCP2.ID != drain98.ID {
++		t.Fatalf("claude LCP turn 2 after 100 recovered = %v (err=%v), want sticky %q", gotLCP2, err, drain98.ID)
++	}
++
++	// Regular Codex priority 0 vs 1: priority 0 is non-negative so established affinity MUST stay intact.
++	prio1 := &Auth{ID: "codex-1", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": "1"}}
++	prio0 := &Auth{ID: "codex-0", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": "0"}}
++	prio1.Unavailable = true
++	codexOpts := cliproxyexecutor.Options{
++		Headers:  http.Header{"Session_id": []string{"codex-regular-session"}},
++		Metadata: map[string]any{},
++	}
++	gotC1, err := selector.Pick(context.Background(), "codex", "gpt-6.2-sol", codexOpts, []*Auth{prio1, prio0})
++	if err != nil || gotC1 == nil || gotC1.ID != prio0.ID {
++		t.Fatalf("codex prio-0 bind = %v (err=%v), want %q", gotC1, err, prio0.ID)
++	}
++	prio1.Unavailable = false
++	gotC2, err := selector.Pick(context.Background(), "codex", "gpt-6.2-sol", codexOpts, []*Auth{prio1, prio0})
++	if err != nil || gotC2 == nil || gotC2.ID != prio0.ID {
++		t.Fatalf("codex prio-0 affinity after prio-1 recovered = %v (err=%v), want sticky %q", gotC2, err, prio0.ID)
++	}
++}
