@@ -60,13 +60,14 @@ static NSString *pathFromConfig(NSDictionary *request) {
     NSString *yaml = [[NSString alloc] initWithData:yamlData encoding:NSUTF8StringEncoding];
     NSString *path = nil;
     for (NSString *line in [yaml componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
-        if (![line hasPrefix:@"policy_path:"]) {
+        NSString *trimmed = string(line);
+        if (![trimmed hasPrefix:@"policy_path:"]) {
             continue;
         }
         if (path != nil) {
             return nil;
         }
-        path = string([line substringFromIndex:@"policy_path:".length]);
+        path = string([trimmed substringFromIndex:@"policy_path:".length]);
         if ([path hasPrefix:@"\""] && [path hasSuffix:@"\""] && path.length >= 2) {
             NSData *value = [[NSString stringWithFormat:@"[%@]", path] dataUsingEncoding:NSUTF8StringEncoding];
             NSArray *decoded = array([NSJSONSerialization JSONObjectWithData:value options:0 error:nil]);
@@ -242,14 +243,18 @@ static NSDictionary *guard(NSDictionary *request) {
     NSDictionary *metadata = dictionary(request[@"Metadata"] ?: request[@"metadata"]);
     NSDictionary *body = jsonDictionary(decodeBase64(request[@"Body"] ?: request[@"body"]));
     NSString *tier = normalizeTier(body[@"service_tier"]);
-    if (tier.length == 0) {
+    if (tier.length == 0 && body.count == 0) {
         tier = normalizeTier(metadata[@"service_tier"]);
     }
     if (!isPremium(tier)) {
         return @{};
     }
     NSDictionary *currentPolicy = policy();
-    NSArray<NSString *> *ids = allowedIDs(tier, currentPolicy, baseModel(body[@"model"]));
+    NSString *model = baseModel(body[@"model"]);
+    if (model.length == 0) {
+        model = baseModel(request[@"Model"] ?: request[@"model"]);
+    }
+    NSArray<NSString *> *ids = allowedIDs(tier, currentPolicy, model);
     if (ids == nil) {
         return @{};
     }
@@ -283,7 +288,7 @@ static NSDictionary *registration(void) {
         @"schema_version": @10,
         @"metadata": @{
             @"name": @"poolpilot-tier",
-            @"version": @"0.3.0",
+            @"version": @"0.3.1",
             @"Author": @"PoolPilot",
             @"GitHubRepository": @"https://github.com/router-for-me/CLIProxyAPI",
             @"ConfigFields": @[@{
