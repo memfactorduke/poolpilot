@@ -192,7 +192,7 @@ def is_fallback(row):
     return row.get("requested_tier") == "ultrafast" and row.get("effective_tier") != "ultrafast" and bool(row.get("account"))
 
 
-CODEX_CLIENT_VERSION = "0.166.0"
+CODEX_CLIENT_VERSION = "0.177.4"
 # Anthropic only offers Claude limit resets to Claude Code, which it recognizes by this User-Agent.
 CLAUDE_CLIENT_VERSION = "2.1.322"
 # ChatGPT plans whose subscription includes Ultrafast, matching the Codex app's own plan picker.
@@ -239,9 +239,12 @@ def account_plan(provider, seat, file, detected):
 def ultrafast_entitlement(seat, plan, native_tiers, account_models, configured_models):
     """Return the models an account may serve at Ultrafast and the evidence used.
 
-    Evidence, strongest first: an explicit operator setting in the account metadata, the
-    account's own upstream Codex catalog advertising an `ultrafast` service tier, then a plan
-    that includes Ultrafast. Plan evidence applies to the hub's configured Ultrafast models.
+    Evidence, strongest first: an explicit `ultrafast: false` operator setting, then the
+    account's own upstream Codex catalog once fetched (`native_tiers` non-empty, which
+    prevents stale `"ultrafast": true` or plan metadata from fabricating Ultrafast models
+    when the live catalog lists none). Only while `native_tiers` is empty (not yet fetched)
+    do `"ultrafast": true` or a plan that includes Ultrafast fall back to the hub's
+    configured Ultrafast models.
     """
     native = sorted(slug for slug, tiers in native_tiers.items()
                     if any(tier.get('id') == 'ultrafast' for tier in tiers))
@@ -249,10 +252,12 @@ def ultrafast_entitlement(seat, plan, native_tiers, account_models, configured_m
     override = seat.get('ultrafast')
     if override is False:
         return [], 'operator'
-    if override is True:
-        return native or planned, 'operator'
     if native:
-        return native, 'catalog'
+        return native, 'operator' if override is True else 'catalog'
+    if native_tiers:
+        return [], None
+    if override is True:
+        return planned, 'operator'
     if plan in ULTRAFAST_PLANS and planned:
         return planned, 'plan'
     return [], None
@@ -452,7 +457,7 @@ class Proxy:
             url = "https://chatgpt.com/backend-api/wham/usage"
             if account_id:
                 headers["ChatGPT-Account-ID"] = account_id
-            headers["User-Agent"] = "codex_cli_rs/0.166.0"
+            headers["User-Agent"] = f"codex_cli_rs/{CODEX_CLIENT_VERSION}"
         elif provider == "claude":
             url = CLAUDE_STATUS_URL
             headers.update({"Anthropic-Beta": "oauth-2025-04-20", "Content-Type": "application/json",
@@ -784,6 +789,7 @@ class Dashboard:
         for target in targets:
             for model in target["models"]:
                 counts[model] = counts.get(model, 0) + 1
+        rank = {slug: i for i, slug in enumerate(CAPABILITY_ORDER)}
         checked = []
         for target in targets:
             name = target["name"]
@@ -795,7 +801,7 @@ class Dashboard:
                 continue
             if checked:
                 sleep(speed_check.ATTEMPT_GAP)
-            model = max(sorted(current["models"]), key=lambda slug: counts.get(slug, 0))
+            model = min(current["models"], key=lambda slug: (-counts.get(slug, 0), rank.get(slug, len(rank)), slug))
             verdict, samples = speed_check.run(
                 lambda: speed_check.measure(self.proxy, current["auth_index"], current["account_id"], model,
                                             CODEX_CLIENT_VERSION), sleep)
@@ -2133,7 +2139,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(401, {"error": "Invalid client key."})
                 return
             try:
-                version = parse_qs(path.query).get("client_version", ["0.166.0"])[0]
+                version = parse_qs(path.query).get("client_version", [CODEX_CLIENT_VERSION])[0]
                 self.respond(200, self.app.codex_catalog(version))
             except ValueError:
                 self.respond(400, {"error": "Invalid client version."})

@@ -89,3 +89,78 @@ class TracesTest(unittest.TestCase):
         self.assertEqual(asked, [{"ids": f"['{tid}']"}])
         self.assertEqual((row["ingested_at"], row["turns"], row["ultrafast_fallbacks"]), (meta["ingested_at"], 1, 1))
         json.dumps(row)
+
+    def test_websocket_prewarm_frames_do_not_count_as_ultrafast_fallbacks(self):
+        head = (
+            b"=== REQUEST INFO ===\nPoolPilot Trace: atomic-v1\n"
+            b"URL: /v1/responses\nMethod: GET\nDownstream Transport: websocket\nUpstream Transport: http\n"
+            b"Timestamp: 2026-12-15T10:00:00.000Z\n"
+            b"=== HEADERS ===\nUser-Agent: t3-code\n"
+        )
+        ws_prewarm = (
+            b'Event: websocket.request\n'
+            b'{"type":"response.create","model":"gpt-6.3-astra","service_tier":"ultrafast","generate":false}\n'
+            b'Event: websocket.response\n'
+            b'{"type":"response.created","response":{"id":"resp_prewarm_1","model":"gpt-6.3-astra","service_tier":"default"}}\n'
+        )
+        standard_http = (
+            head
+            + b"=== API REQUEST 1 ===\nAuth: provider=codex, auth_id=seat-a, type=oauth\n"
+            + b'Headers:\n\nBody:\n{"model":"gpt-6.3-astra","input":[]}\n'
+            + b"=== WEBSOCKET TIMELINE ===\n"
+            + ws_prewarm
+            + b'Event: websocket.request\n{"type":"response.create","model":"gpt-6.3-astra","previous_response_id":"resp_prewarm_1"}\n'
+            + b'Event: websocket.response\n{"type":"response.completed","response":{"model":"gpt-6.3-astra","service_tier":"default"}}\n'
+        )
+        row = _row("v1-responses-ws-std.log", standard_http, 0)
+        self.assertEqual(
+            (row["requested_tier"], row["effective_tier"], row["turns"], row["ultrafast_turns"],
+             row["ultrafast_fallbacks"], row["changed_turns"]),
+            ("", "", 1, 0, 0, 0),
+        )
+
+        standard_ws_upstream = (
+            head.replace(b"Upstream Transport: http", b"Upstream Transport: websocket")
+            + b"=== API WEBSOCKET TIMELINE ===\nAuth: provider=codex, auth_id=seat-a, type=oauth\n"
+            + b'Event: api.websocket.request\n'
+            + b'{"type":"response.create","model":"gpt-6.3-astra","service_tier":"ultrafast","generate":false}\n'
+            + b'Event: api.websocket.request\n{"type":"response.create","model":"gpt-6.3-astra"}\n'
+            + b"=== WEBSOCKET TIMELINE ===\n"
+            + ws_prewarm
+            + b'Event: websocket.request\n{"type":"response.create","model":"gpt-6.3-astra","previous_response_id":"resp_prewarm_1"}\n'
+            + b'Event: websocket.response\n{"type":"response.completed","response":{"model":"gpt-6.3-astra","service_tier":"default"}}\n'
+        )
+        ws_row = _row("v1-responses-ws-up.log", standard_ws_upstream, 0)
+        self.assertEqual(
+            (ws_row["requested_tier"], ws_row["effective_tier"], ws_row["turns"],
+             ws_row["ultrafast_turns"], ws_row["ultrafast_fallbacks"]),
+            ("", "", 1, 0, 0),
+        )
+
+        real_ultrafast = (
+            head
+            + b"=== API REQUEST 1 ===\nAuth: provider=codex, auth_id=seat-u, type=oauth\n"
+            + b'Headers:\n\nBody:\n{"model":"gpt-6.3-astra","service_tier":"ultrafast"}\n'
+            + b"=== WEBSOCKET TIMELINE ===\n"
+            + ws_prewarm
+            + b'Event: websocket.request\n'
+            + b'{"type":"response.create","model":"gpt-6.3-astra","service_tier":"ultrafast","previous_response_id":"resp_prewarm_1"}\n'
+            + b'Event: websocket.response\n{"type":"response.completed","response":{"model":"gpt-6.3-astra","service_tier":"default"}}\n'
+        )
+        ultra_row = _row("v1-responses-ws-ultra.log", real_ultrafast, 0)
+        self.assertEqual(
+            (ultra_row["requested_tier"], ultra_row["effective_tier"], ultra_row["turns"],
+             ultra_row["ultrafast_turns"], ultra_row["ultrafast_fallbacks"]),
+            ("ultrafast", "ultrafast", 1, 1, 0),
+        )
+
+        downgraded = real_ultrafast.replace(
+            b'Body:\n{"model":"gpt-6.3-astra","service_tier":"ultrafast"}',
+            b'Body:\n{"model":"gpt-6.3-astra","service_tier":"priority"}',
+        )
+        down_row = _row("v1-responses-ws-down.log", downgraded, 0)
+        self.assertEqual(
+            (down_row["requested_tier"], down_row["effective_tier"], down_row["turns"],
+             down_row["ultrafast_turns"], down_row["ultrafast_fallbacks"]),
+            ("ultrafast", "priority", 1, 1, 1),
+        )

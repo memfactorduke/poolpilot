@@ -121,11 +121,11 @@ The menu shows **Out** when a session or weekly allowance is spent and **Cooling
 
 ## Speed fallback
 
-When FD_MF (the Ultrafast credential) is in a cooldown or unavailable, an Ultrafast request runs as Fast on another Codex account instead of failing. The scheduler plugin rewrites that request's `service_tier` to `priority`, or removes it if a restricted `fast_auth_ids` list doesn't include the chosen account. Ultrafast WebSocket turns pinned to an ordinary account are downgraded the same way.
+When an Ultrafast account is in a cooldown or unavailable, an Ultrafast request runs as Fast on another Codex account instead of failing. The scheduler plugin rewrites that request's `service_tier` to `priority`, or removes it if a restricted `fast_auth_ids` list doesn't include the chosen account. Ultrafast WebSocket turns pinned to an ordinary account are downgraded the same way.
 
-Fallbacks aren't silent. Each one is tagged in Traces, raised as a Pool issue, and published on the event feed. To make Ultrafast fail instead, set the Models page control "If FD_MF can't take it" to **Reject**. That writes `"ultrafast_fallback": false` to the plugin's policy file, and the plugin reads the file on every request. The dashboard needs `tier_policy_path` set to the policy path from the plugin configuration (the same setting that publishes detected Ultrafast accounts), and write access to that file. A missing or incomplete policy still rejects every Ultrafast request.
+Fallbacks aren't silent. Each one is tagged in Traces, raised as a Pool issue, and published on the event feed. To make Ultrafast fail instead, set the Models page control "When <account> can't take an Ultrafast request" to **Reject**. That writes `"ultrafast_fallback": false` to the plugin's policy file, and the plugin reads the file on every request. The dashboard needs `tier_policy_path` set to the policy path from the plugin configuration (the same setting that publishes detected Ultrafast accounts), and write access to that file. A missing or incomplete policy still rejects every Ultrafast request.
 
-Keep the proxy's transient-error cooldown short. After a 408, 5xx or "servers are currently overloaded" response, CLIProxyAPI rests the account for 60 seconds by default. FD_MF is the only Ultrafast account, so a single upstream overload would send every Ultrafast request to Fast for that full minute. The hub's proxy configuration sets this under `routing`:
+Keep the proxy's transient-error cooldown short. After a 408, 5xx or "servers are currently overloaded" response, CLIProxyAPI rests the account for 60 seconds by default. When there is only one Ultrafast account, a single upstream overload would send every Ultrafast request to Fast for that full minute. The hub's proxy configuration sets this under `routing`:
 
 ```yaml
 routing:
@@ -227,7 +227,7 @@ The MCP server logs one JSON line to stderr per request (`request`: HTTP status,
 
 ## Routing
 
-Session affinity binds a provider, session identity, and model to an account. The deployed hub uses a sliding one-hour TTL. Healthy bindings retain their account. The default `any` rebind policy can select another account after a credential-attributed failure. Actual upstream WebSocket continuations are also credential-pinned. A model change, expired binding, failed account, or client that omits a stable session ID can produce a different selection.
+Session affinity binds a provider, session identity, and model to an account. The deployed hub uses a sliding one-hour TTL. Healthy bindings retain their account, except reserve accounts don't hold onto ordinary session affinity once regular seats recover. The default `any` rebind policy can select another account after a credential-attributed failure. Actual upstream WebSocket continuations are also credential-pinned. A model change, expired binding, failed account, or client that omits a stable session ID can produce a different selection.
 
 ### Claude drain order
 
@@ -260,7 +260,7 @@ Full traces up to 32 MiB are ingested into ClickHouse. The dashboard reads a nar
 
 ## Ultrafast detection
 
-The hub detects Ultrafast per Codex account and offers it only while an enabled account can serve it. Every 30 minutes the dashboard reads each signed-in account's own upstream Codex catalog through the proxy. A model whose catalog lists an `ultrafast` service tier is entitled, and its native tier label and description are reused. When the catalog has no such tier, a plan that includes Ultrafast (currently `promax`) entitles the models listed in the hub configuration's `ultrafast_models`. An account's `ultrafast` metadata value overrides detection: `true` grants the configured models and `false` removes Ultrafast from that account. The account card shows which evidence applied.
+The hub detects Ultrafast per Codex account and offers it only while an enabled account can serve it. Every 30 minutes the dashboard reads each signed-in account's own upstream Codex catalog through the proxy. A model whose catalog lists an `ultrafast` service tier is entitled, and its native tier label and description are reused. Once an account's live upstream catalog has been fetched, it takes precedence over stale `"ultrafast": true` metadata or a stale plan; only while the catalog hasn't been fetched yet do `"ultrafast": true` or a plan that includes Ultrafast (currently `promax`) fall back to the hub configuration's `ultrafast_models`. Setting `"ultrafast": false` in account metadata always disables Ultrafast for that account. The account card shows which evidence applied.
 
 Set `tier_policy_path` in the dashboard configuration to the scheduler plugin's `policy_path`. The dashboard then writes `ultrafast_auth_ids` with every entitled credential, highest priority first, and preserves the other policy keys. The legacy `ultrafast_auth_id` key is kept for older plugin builds. Without `tier_policy_path`, maintain the policy file by hand.
 
