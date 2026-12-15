@@ -66,15 +66,22 @@ class RoutingTest(unittest.TestCase):
             ],
         })
 
-    def intercept(self, body_tier, selected, initial_tier="auto", to_format="codex", model=None):
-        body = {} if body_tier is None else {"service_tier": body_tier}
-        if model:
-            body["model"] = model
-        return self.call("request.intercept_after", {
+    def intercept(self, body_tier, selected, initial_tier="auto", to_format="codex", model=None,
+                  request_model=None, body_extra=None, omit_body=False):
+        request = {
             "ToFormat": to_format,
             "Metadata": {"service_tier": initial_tier, "selected_auth_id": selected},
-            "Body": base64.b64encode(json.dumps(body).encode()).decode(),
-        })
+        }
+        if request_model is not None:
+            request["Model"] = request_model
+        if not omit_body:
+            body = {} if body_tier is None else {"service_tier": body_tier}
+            if model is not None:
+                body["model"] = model
+            if body_extra:
+                body.update(body_extra)
+            request["Body"] = base64.b64encode(json.dumps(body).encode()).decode()
+        return self.call("request.intercept_after", request)
 
     def test_uses_native_strategy_for_standard_and_fast_without_policy(self):
         self.assertTrue(self.registration["capabilities"]["scheduler_across_priorities"])
@@ -121,6 +128,63 @@ class RoutingTest(unittest.TestCase):
         self.policy.unlink()
         self.assertTrue(self.select("ultrafast", [("reserve-special", "codex", -100)])["reject"])
         self.assertTrue(self.intercept("ultrafast", "reserve-special")["Terminate"])
+
+    def test_guard_falls_back_to_request_model_when_body_model_is_empty(self):
+        self.policy.write_text(json.dumps({
+            "ultrafast_auth_ids": ["pro"],
+            "ultrafast_models": {"pro": ["gpt-6.2-sol"]},
+        }))
+        # Duplex WS response.append frames can omit model from the JSON body.
+        self.assertEqual(
+            self.body(self.intercept("ultrafast", "pro", request_model="gpt-6.1-sol")),
+            {"service_tier": "priority"},
+        )
+        self.assertEqual(
+            self.body(self.intercept("ultrafast", "pro", model="", request_model="GPT-6.1-sol(high)")),
+            {"model": "", "service_tier": "priority"},
+        )
+        self.assertEqual(self.intercept("ultrafast", "pro", request_model="gpt-6.2-sol"), {})
+        self.policy.write_text(json.dumps({
+            "ultrafast_auth_ids": ["pro"],
+            "ultrafast_fallback": False,
+            "ultrafast_models": {"pro": ["gpt-6.2-sol"]},
+        }))
+        rejected = self.intercept("ultrafast", "pro", request_model="gpt-6.1-sol")
+        self.assertTrue(rejected["Terminate"])
+        self.assertEqual(rejected["StatusCode"], 409)
+
+    def test_guard_ignores_stale_metadata_tier_when_body_omits_service_tier(self):
+        # Standard turn in a duplex WS session whose Turn 1 fell back from Ultrafast.
+        self.assertEqual(
+            self.intercept(None, "ordinary", initial_tier="ultrafast",
+                           model="gpt-6.2-sol", body_extra={"input": "follow-up"}),
+            {},
+        )
+        self.policy.write_text(json.dumps({
+            "ultrafast_auth_id": "reserve-special",
+            "ultrafast_fallback": False,
+        }))
+        self.assertEqual(
+            self.intercept(None, "ordinary", initial_tier="ultrafast",
+                           model="gpt-6.2-sol", body_extra={"input": "follow-up"}),
+            {},
+        )
+        # Without a decoded JSON body, metadata.service_tier still acts as fallback.
+        empty_body = self.intercept(None, "ordinary", initial_tier="ultrafast",
+                                    request_model="gpt-6.2-sol", omit_body=True)
+        self.assertTrue(empty_body["Terminate"])
+        self.assertEqual(empty_body["StatusCode"], 409)
+
+    def test_register_accepts_indented_policy_path_yaml(self):
+        self.assertEqual(self.registration["metadata"]["version"], "0.3.1")
+        indented_policy = pathlib.Path(self.directory.name) / "indented.json"
+        indented_policy.write_text('{"ultrafast_auth_id":"indented-seat"}')
+        indented = base64.b64encode(f"  enabled: true\n  policy_path: {indented_policy}\n".encode()).decode()
+        self.call("plugin.register", {"config_yaml": indented})
+        self.assertEqual(
+            self.select("ultrafast", [("indented-seat", "codex", -100)]),
+            {"handled": True, "auth_id": "indented-seat"},
+        )
 
 
 if __name__ == "__main__":

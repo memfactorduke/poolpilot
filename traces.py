@@ -333,6 +333,8 @@ def _row(name, raw, modified_ns):
             events = _json_events(section.partition(b"\nBody:\n")[2]) if label.startswith(b"API REQUEST") \
                 else _ws_requests(section)
             for event in events:
+                if label == b"API WEBSOCKET TIMELINE" and event.get("generate") is False:
+                    continue
                 sent.append(event)
                 upstream_model, tier = _model_tier(event)
                 model = model or upstream_model
@@ -344,6 +346,8 @@ def _row(name, raw, modified_ns):
                     status = int(status_match.group(1))
             if label == b"WEBSOCKET TIMELINE":
                 for event in _ws_requests(section):
+                    if event.get("generate") is False:
+                        continue
                     asked.append(event)
                     ws_model, ws_tier = _model_tier(event)
                     model = ws_model or model

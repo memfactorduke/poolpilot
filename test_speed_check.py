@@ -22,11 +22,13 @@ class Proxy:
 class SpeedCheckTest(unittest.TestCase):
     def test_request_asks_for_ultrafast_and_never_carries_a_token(self):
         proxy = Proxy(reply(678))
-        res = speed_check.measure(proxy, "index-1", "upstream-1", "gpt-6.2-sol", "0.166.0")
+        res = speed_check.measure(proxy, "index-1", "upstream-1", "gpt-6.2-sol", "0.177.4")
         call, body = proxy.calls[0], json.loads(proxy.calls[0]["data"])
         self.assertEqual((res["status"], res["tokens"], call["auth_index"], call["method"], call["header"]["Authorization"],
-                          call["header"]["ChatGPT-Account-ID"], body["model"], body["service_tier"], body["store"]),
-                         (200, 678, "index-1", "POST", "Bearer $TOKEN$", "upstream-1", "gpt-6.2-sol", "ultrafast", False))
+                          call["header"]["ChatGPT-Account-ID"], call["header"]["X-Codex-Routing-Hint"],
+                          call["header"]["version"], body["model"], body["service_tier"], body["store"]),
+                         (200, 678, "index-1", "POST", "Bearer $TOKEN$", "upstream-1",
+                          "model=gpt-6.2-sol;tier=ultrafast", "0.177.4", "gpt-6.2-sol", "ultrafast", False))
 
     def test_every_due_account_is_checked_once_on_the_model_they_share(self):
         proxy, pauses = Proxy(reply(678), reply(673)), []

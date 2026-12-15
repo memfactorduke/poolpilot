@@ -6,7 +6,7 @@ from threading import Event
 from types import SimpleNamespace
 import unittest
 
-from dashboard import Dashboard
+from dashboard import Dashboard, ultrafast_entitlement
 import speed_check
 
 
@@ -238,3 +238,40 @@ class InventoryTest(unittest.TestCase):
             app.use_reset(rows['Team']['id'], *kind)
         self.assertRaises(ValueError, app.use_reset, rows['Team']['id'], 'bogus')
         self.assertEqual(spent, [True, False, False])
+
+    def test_ultrafast_entitlement_prefers_fetched_catalog_over_stale_metadata(self):
+        models = ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6-astra']
+        configured = ['gpt-6.3-astra', 'gpt-6.2-sol']
+        no_ultra_catalog = {'gpt-6.3-astra': [{'id': 'priority'}], 'gpt-6.2-sol': []}
+        partial_catalog = {'gpt-6.3-astra': [{'id': 'ultrafast'}], 'gpt-6.2-sol': [{'id': 'priority'}]}
+        # Once native_tiers is fetched with 0 ultrafast models, stale ultrafast: true or promax plan cannot fabricate models.
+        self.assertEqual(ultrafast_entitlement({'ultrafast': True}, 'prolite', no_ultra_catalog, models, configured), ([], None))
+        self.assertEqual(ultrafast_entitlement({}, 'promax', no_ultra_catalog, models, configured), ([], None))
+        # Before native_tiers is fetched ({}), operator override and promax plan still fall back to configured models.
+        self.assertEqual(ultrafast_entitlement({'ultrafast': True}, 'prolite', {}, models, configured), (['gpt-6.2-sol', 'gpt-6.3-astra'], 'operator'))
+        self.assertEqual(ultrafast_entitlement({}, 'promax', {}, models, configured), (['gpt-6.2-sol', 'gpt-6.3-astra'], 'plan'))
+        self.assertEqual(ultrafast_entitlement({}, 'pro', {}, models, configured), ([], None))
+        # Fetched native catalog wins per-model, and explicit ultrafast: false always disables.
+        self.assertEqual(ultrafast_entitlement({}, 'pro', partial_catalog, models, configured), (['gpt-6.3-astra'], 'catalog'))
+        self.assertEqual(ultrafast_entitlement({'ultrafast': True}, 'pro', partial_catalog, models, configured), (['gpt-6.3-astra'], 'operator'))
+        self.assertEqual(ultrafast_entitlement({'ultrafast': False}, 'promax', partial_catalog, models, configured), ([], 'operator'))
+
+    def test_check_ultrafast_breaks_ties_by_capability_order(self):
+        app, _ = collect_once([])
+        probed = []
+        app.ultrafast_targets = [
+            {'name': 'main.json', 'label': 'Main', 'auth_index': 'm', 'account_id': None,
+             'models': ['gpt-6-astra', 'gpt-6.2-sol', 'gpt-6.3-astra']},
+            {'name': 'other.json', 'label': 'Other', 'auth_index': 'o', 'account_id': None,
+             'models': ['gpt-6-astra', 'gpt-6.2-sol', 'gpt-6.3-astra']},
+        ]
+        orig = speed_check.measure
+        def fake_measure(proxy, auth_index, account_id, model, client_version):
+            probed.append((auth_index, model, client_version))
+            return {'status': 200, 'tokens': 680, 'seconds': 2.0}
+        speed_check.measure = fake_measure
+        try:
+            self.assertEqual(app.check_ultrafast(sleep=lambda _: None), ['main.json', 'other.json'])
+        finally:
+            speed_check.measure = orig
+        self.assertEqual([(idx, m) for idx, m, _ in probed], [('m', 'gpt-6.3-astra'), ('o', 'gpt-6.3-astra')])

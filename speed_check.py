@@ -37,7 +37,8 @@ def measure(proxy, auth_index, account_id, model, client_version, timeout=150):
             "tool_choice": "auto", "parallel_tool_calls": False, "reasoning": {"effort": "low"},
             "store": False, "include": [], "service_tier": "ultrafast"}
     headers = {"Authorization": "Bearer $TOKEN$", "Accept": "text/event-stream", "Content-Type": "application/json",
-               "User-Agent": f"codex_cli_rs/{client_version}", "originator": "codex_cli_rs"}
+               "User-Agent": f"codex_cli_rs/{client_version}", "originator": "codex_cli_rs",
+               "version": str(client_version), "X-Codex-Routing-Hint": f"model={model};tier=ultrafast"}
     if account_id:
         headers["ChatGPT-Account-ID"] = account_id
     started = time.monotonic()
