@@ -216,6 +216,26 @@ CLAUDE_WEIGHTS = {'pro': 1, 'max': 5, 'ultra': 10, 'team': 1.25, 'team_premium':
 CAPABILITY_ORDER = ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
 
 
+def codex_picker_model(model, version):
+    """Restore the Persistent option filtered out by CLIProxyAPI 8.0.67."""
+    if model.get("slug") != "gpt-6.3-astra" or tuple(map(int, version.split("."))) < (0, 177, 0):
+        return model
+    messages = model.get("model_messages")
+    levels = model.get("supported_reasoning_levels")
+    if not isinstance(messages, dict) or not isinstance(levels, list) or not levels:
+        return model
+    instructions = messages.get("persistent_instructions")
+    budget = messages.get("persistent_turn_budget")
+    seconds = budget.get("budget_seconds") if isinstance(budget, dict) else None
+    if not isinstance(instructions, str) or not instructions.strip() or type(seconds) is not int or seconds <= 0:
+        return model
+    if any(not isinstance(level, dict) or level.get("effort") == "persistent" for level in levels):
+        return model
+    # This is a Codex client mode. Codex itself sends the corresponding wire effort.
+    option = {"effort": "persistent", "description": "Keep working on long-running tasks"}
+    return {**model, "supported_reasoning_levels": [*levels, option]}
+
+
 def account_plan(provider, seat, file, detected):
     """An account's plan and weight, freshest evidence first, so a plan that changes upstream changes here too.
 
@@ -1409,9 +1429,11 @@ class Dashboard:
                 cached = self.catalogs.get(version) or next(iter(self.catalogs.values()), None)
             if cached is None:
                 raise OSError("Codex catalog is not available yet")
-            return cached
-        self.remember_catalog(version, catalog)
-        return catalog
+            catalog = cached
+        else:
+            self.remember_catalog(version, catalog)
+        # Apply after cache lookup, since startup can reuse another client's catalog.
+        return {**catalog, "models": [codex_picker_model(m, version) for m in catalog["models"]]}
 
     def remember_catalog(self, version, catalog):
         with self.catalog_lock:
