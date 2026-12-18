@@ -20,6 +20,7 @@ patch -p1 -d "$source_dir" < "$project/oauth-outcomes.patch"
 patch -p1 -d "$source_dir" < "$project/reserve-affinity.patch"
 patch -p1 -d "$source_dir" < "$project/proxy/deny-claude-subscription-inference.patch"
 patch -p1 -d "$source_dir" < "$project/proxy/deny-codex-oauth-inference.patch"
+patch -p1 -d "$source_dir" < "$project/proxy/allow-claude-cli-inference.patch"
 cd "$source_dir"
-go build -trimpath -ldflags '-s -w -X main.Version=8.0.67-poolpilot -X github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth.poolPilotClaudeOAuthPolicy=deny -X github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth.poolPilotCodexOAuthPolicy=deny' -o "$destination/cliproxyapi" ./cmd/server
+go build -trimpath -ldflags '-s -w -X main.Version=8.0.67-poolpilot -X github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth.poolPilotClaudeOAuthPolicy=cli-only -X github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth.poolPilotCodexOAuthPolicy=deny' -o "$destination/cliproxyapi" ./cmd/server
 printf 'Built %s\n' "$destination/cliproxyapi"
