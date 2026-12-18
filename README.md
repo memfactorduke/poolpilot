@@ -113,7 +113,7 @@ The dashboard account metadata accepts `label`, `plan`, and `weight` per canonic
 
 ## Claude inference credentials
 
-PoolPilot requires an Anthropic API key for Claude inference. This applies to Claude Code requests sent through PoolPilot, script calls, and OpenAI-compatible endpoints. Use direct Claude Code sign-in for subscription access, or configure an Anthropic Console key under `api-keys.claude` in the hub's private config for applications that need Claude. [Anthropic credential policy](https://code.claude.com/docs/en/legal-and-compliance)
+PoolPilot accepts Claude subscription credentials only for verified Claude Code or T3 request shapes. Raw scripts, SDK calls, and OpenAI-compatible callers that copy a Claude Code header are rejected at inference dispatch. Applications that need general Claude access must use an Anthropic Console key under `api-keys.claude`, or call Claude Code directly. [Anthropic credential policy](https://code.claude.com/docs/en/legal-and-compliance)
 
 ## Codex inference credentials
 
