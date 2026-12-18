@@ -1,0 +1,347 @@
+--- a/internal/runtime/executor/codex_executor_execute.go
++++ b/internal/runtime/executor/codex_executor_execute.go
+@@ -99,6 +99,9 @@
+ }
+ 
+ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
++	if errPolicy := poolPilotCodexOAuthErrorForOptions(ctx, auth, opts); errPolicy != nil {
++		return resp, errPolicy
++	}
+ 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+ 	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
+ 	if opts.Alt == "responses/compact" {
+--- a/internal/runtime/executor/codex_executor_request.go
++++ b/internal/runtime/executor/codex_executor_request.go
+@@ -98,6 +98,9 @@
+ 	if req == nil {
+ 		return nil
+ 	}
++	if errPolicy := poolPilotCodexOAuthError(req.Context(), auth, req.Header); errPolicy != nil {
++		return errPolicy
++	}
+ 	apiKey, _ := codexCredsForRequest(req.Context(), auth, req.Header)
+ 	if codexUseSIWCForRequest(req.Context(), auth, req.Header) && req.URL != nil && req.URL.Scheme == "https" &&
+ 		req.URL.Host == "chatgpt.com" && req.URL.Path == "/backend-api/codex/alpha/search" {
+--- a/internal/runtime/executor/codex_executor_stream.go
++++ b/internal/runtime/executor/codex_executor_stream.go
+@@ -20,6 +20,9 @@
+ )
+ 
+ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
++	if errPolicy := poolPilotCodexOAuthErrorForOptions(ctx, auth, opts); errPolicy != nil {
++		return nil, errPolicy
++	}
+ 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+ 	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
+ 	if opts.Alt == "responses/compact" {
+--- a/internal/runtime/executor/codex_executor_tokens.go
++++ b/internal/runtime/executor/codex_executor_tokens.go
+@@ -17,6 +17,9 @@
+ )
+ 
+ func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
++	if errPolicy := poolPilotCodexOAuthErrorForOptions(ctx, auth, opts); errPolicy != nil {
++		return cliproxyexecutor.Response{}, errPolicy
++	}
+ 	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
+ 	baseModel := thinking.ParseSuffix(req.Model).ModelName
+ 	if _, errExpand := e.expandCodexResponsesCompaction(auth, &req, &opts, baseModel); errExpand != nil {
+--- a/internal/runtime/executor/codex_websockets_execute.go
++++ b/internal/runtime/executor/codex_websockets_execute.go
+@@ -18,6 +18,9 @@
+ )
+ 
+ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
++	if errPolicy := poolPilotCodexOAuthErrorForOptions(ctx, auth, opts); errPolicy != nil {
++		return resp, errPolicy
++	}
+ 	if ctx == nil {
+ 		ctx = context.Background()
+ 	}
+--- a/internal/runtime/executor/codex_websockets_stream.go
++++ b/internal/runtime/executor/codex_websockets_stream.go
+@@ -20,6 +20,9 @@
+ )
+ 
+ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
++	if errPolicy := poolPilotCodexOAuthErrorForOptions(ctx, auth, opts); errPolicy != nil {
++		return nil, errPolicy
++	}
+ 	log.Debugf("Executing Codex Websockets stream request with auth ID: %s, model: %s", auth.ID, req.Model)
+ 	if ctx == nil {
+ 		ctx = context.Background()
+--- a/internal/runtime/executor/poolpilot_codex_policy.go
++++ b/internal/runtime/executor/poolpilot_codex_policy.go
+@@ -0,0 +1,20 @@
++package executor
++
++import (
++	"context"
++	"net/http"
++
++	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++func poolPilotCodexOAuthError(ctx context.Context, auth *cliproxyauth.Auth, headers http.Header) error {
++	if !cliproxyauth.PoolPilotCodexOAuthRequestBlocked(ctx, auth, headers) {
++		return nil
++	}
++	return statusErr{code: http.StatusForbidden, msg: "PoolPilot requires Codex CLI, T3 Code, or Claude Code for OAuth inference."}
++}
++
++func poolPilotCodexOAuthErrorForOptions(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options) error {
++	return poolPilotCodexOAuthError(ctx, auth, opts.Headers)
++}
+--- a/internal/runtime/executor/poolpilot_codex_policy_test.go
++++ b/internal/runtime/executor/poolpilot_codex_policy_test.go
+@@ -0,0 +1,65 @@
++package executor
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++
++	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++func TestPoolPilotCodexOAuthDeniedBeforeUpstream(t *testing.T) {
++	if !cliproxyauth.PoolPilotCodexOAuthOnlyForCLI() {
++		t.Skip("run with the PoolPilot build policy enabled")
++	}
++	var calls atomic.Int32
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		w.WriteHeader(http.StatusNoContent)
++	}))
++	defer server.Close()
++
++	auth := &cliproxyauth.Auth{Provider: "codex", Attributes: map[string]string{"base_url": server.URL}, Metadata: map[string]any{"access_token": "oauth-test-token"}}
++	rawHeaders := http.Header{"User-Agent": []string{"Python-urllib/3.12"}}
++	request := httptest.NewRequest(http.MethodPost, server.URL+"/responses", nil)
++	request.Header = rawHeaders.Clone()
++	ex := NewCodexExecutor(nil)
++	if err := ex.PrepareRequest(request, auth); !hasStatus(err, http.StatusForbidden) {
++		t.Fatalf("PrepareRequest error = %v, want local HTTP 403", err)
++	}
++	req := cliproxyexecutor.Request{Model: "gpt-6.3-astra", Payload: []byte(`{"input":[]}`)}
++	opts := cliproxyexecutor.Options{Headers: rawHeaders}
++	if _, err := ex.Execute(context.Background(), auth, req, opts); !hasStatus(err, http.StatusForbidden) {
++		t.Fatalf("Execute error = %v, want local HTTP 403", err)
++	}
++	if _, err := ex.ExecuteStream(context.Background(), auth, req, opts); !hasStatus(err, http.StatusForbidden) {
++		t.Fatalf("ExecuteStream error = %v, want local HTTP 403", err)
++	}
++	if _, err := ex.CountTokens(context.Background(), auth, req, opts); !hasStatus(err, http.StatusForbidden) {
++		t.Fatalf("CountTokens error = %v, want local HTTP 403", err)
++	}
++	if _, err := ex.HttpRequest(context.Background(), auth, request); !hasStatus(err, http.StatusForbidden) {
++		t.Fatalf("HttpRequest error = %v, want local HTTP 403", err)
++	}
++	if got := calls.Load(); got != 0 {
++		t.Fatalf("blocked credential reached upstream %d times", got)
++	}
++
++	trusted := httptest.NewRequest(http.MethodPost, server.URL+"/responses", nil)
++	trusted.Header.Set("User-Agent", "T3 Code/0.178.0")
++	if err := ex.PrepareRequest(trusted, auth); err != nil {
++		t.Fatal(err)
++	}
++	if got := trusted.Header.Get("Authorization"); got != "Bearer oauth-test-token" {
++		t.Fatalf("trusted request authorization = %q", got)
++	}
++}
++
++func hasStatus(err error, want int) bool {
++	var status interface{ StatusCode() int }
++	return errors.As(err, &status) && status.StatusCode() == want
++}
+--- a/sdk/cliproxy/auth/conductor_home.go
++++ b/sdk/cliproxy/auth/conductor_home.go
+@@ -1029,6 +1029,10 @@
+ 		return nil, errRetained
+ 	}
+ 	if retainedOK {
++		if retainedAuth := retained.CloneAuth(); PoolPilotCodexOAuthRequestBlocked(ctx, retainedAuth, opts.Headers) {
++			_ = m.endHomeSelectionBeforeRedispatch(ctx, retained, "codex_oauth_policy")
++			return nil, &Error{Code: "codex_cli_required", Message: "PoolPilot requires Codex CLI, T3 Code, or Claude Code for OAuth inference.", HTTPStatus: http.StatusForbidden}
++		}
+ 		return retained, nil
+ 	}
+ 	if errLoss := cliproxyexecutor.WebsocketInputLossError(ctx); errLoss != nil {
+@@ -1246,6 +1250,10 @@
+ 		endScope()
+ 		return nil, &Error{Code: "invalid_auth", Message: "home returned auth without provider", HTTPStatus: http.StatusBadGateway}
+ 	}
++	if PoolPilotCodexOAuthRequestBlocked(ctx, &auth, opts.Headers) {
++		endScope()
++		return nil, &Error{Code: "codex_cli_required", Message: "PoolPilot requires Codex CLI, T3 Code, or Claude Code for OAuth inference.", HTTPStatus: http.StatusForbidden}
++	}
+ 
+ 	homeAuthIndex := strings.TrimSpace(dispatch.AuthIndex)
+ 	if homeAuthIndex != "" {
+--- a/sdk/cliproxy/auth/conductor_selection.go
++++ b/sdk/cliproxy/auth/conductor_selection.go
+@@ -84,9 +84,10 @@
+ type credentialPolicyContextKey struct{}
+ 
+ type authSelectionEligibility struct {
+-	requiredKind     string
+-	credentialPolicy string
+-	disallowFreeAuth bool
++	requiredKind      string
++	credentialPolicy  string
++	disallowFreeAuth  bool
++	codexOAuthAllowed bool
+ }
+ 
+ func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
+@@ -106,7 +107,10 @@
+ }
+ 
+ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
+-	eligibility := authSelectionEligibility{disallowFreeAuth: disallowFreeAuthFromMetadata(opts.Metadata)}
++	eligibility := authSelectionEligibility{
++		disallowFreeAuth:  disallowFreeAuthFromMetadata(opts.Metadata),
++		codexOAuthAllowed: !PoolPilotCodexOAuthOnlyForCLI() || !PoolPilotCodexOAuthRequestBlocked(ctx, &Auth{Provider: "codex", Attributes: map[string]string{AttributeAuthKind: AuthKindOAuth}}, opts.Headers),
++	}
+ 	if ctx != nil {
+ 		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
+ 		eligibility.credentialPolicy, _ = ctx.Value(credentialPolicyContextKey{}).(string)
+@@ -118,6 +122,9 @@
+ 	if auth == nil || PoolPilotBlocksClaudeCredential(auth) {
+ 		return false
+ 	}
++	if !e.codexOAuthAllowed && PoolPilotBlocksCodexOAuthCredential(auth) {
++		return false
++	}
+ 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
+ 		return false
+ 	}
+--- a/sdk/cliproxy/auth/poolpilot_codex_policy.go
++++ b/sdk/cliproxy/auth/poolpilot_codex_policy.go
+@@ -0,0 +1,80 @@
++package auth
++
++import (
++	"context"
++	"net/http"
++	"strings"
++
++	"github.com/gin-gonic/gin"
++)
++
++// The PoolPilot build sets this at link time. A configuration reload cannot
++// turn subscription-backed Codex inference back on.
++var poolPilotCodexOAuthPolicy string
++
++func PoolPilotCodexOAuthOnlyForCLI() bool {
++	return poolPilotCodexOAuthPolicy == "deny"
++}
++
++// PoolPilotBlocksCodexOAuthCredential identifies Codex subscription credentials
++// that must never be used for inference from an untrusted client. API-key
++// credentials remain available for scripts and OpenAI-compatible integrations.
++func PoolPilotBlocksCodexOAuthCredential(a *Auth) bool {
++	if !PoolPilotCodexOAuthOnlyForCLI() || a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "codex") {
++		return false
++	}
++	if IsCodexUseSIWC(a) || a.AuthKind() != AuthKindAPIKey {
++		return true
++	}
++	if strings.TrimSpace(authAttribute(a, AttributeAPIKey)) == "" {
++		return true
++	}
++	for _, key := range []string{"access_token", "refresh_token", "id_token"} {
++		if authMetadataString(a, key) != "" {
++			return true
++		}
++	}
++	return false
++}
++
++// PoolPilotCodexOAuthClientAllowed accepts only the client identities that can
++// legitimately use a shared Codex OAuth pool. The prefixes are deliberately
++// product-specific so curl, Python and generic OpenAI SDK callers fail closed.
++func PoolPilotCodexOAuthClientAllowed(userAgent string) bool {
++	ua := strings.ToLower(strings.TrimSpace(userAgent))
++	if ua == "" {
++		return false
++	}
++	return IsCodexClientUserAgent(ua) ||
++		strings.HasPrefix(ua, "t3 code/") || strings.HasPrefix(ua, "t3-code/") ||
++		strings.HasPrefix(ua, "claude-cli/")
++}
++
++func poolPilotHeaderValue(headers http.Header, name string) string {
++	if headers == nil {
++		return ""
++	}
++	return strings.TrimSpace(headers.Get(name))
++}
++
++// PoolPilotCodexOAuthRequestBlocked reports whether a selected OAuth credential
++// is being used by an unrecognized downstream client. It is request-scoped so
++// one shared credential can still serve Codex, T3 Code and Claude Code.
++func PoolPilotCodexOAuthRequestBlocked(ctx context.Context, a *Auth, clientHeaders ...http.Header) bool {
++	if !PoolPilotBlocksCodexOAuthCredential(a) {
++		return false
++	}
++	for _, headers := range clientHeaders {
++		if PoolPilotCodexOAuthClientAllowed(poolPilotHeaderValue(headers, "User-Agent")) {
++			return false
++		}
++	}
++	if ctx != nil {
++		if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
++			if PoolPilotCodexOAuthClientAllowed(poolPilotHeaderValue(ginCtx.Request.Header, "User-Agent")) {
++				return false
++			}
++		}
++	}
++	return true
++}
+--- a/sdk/cliproxy/auth/poolpilot_codex_policy_test.go
++++ b/sdk/cliproxy/auth/poolpilot_codex_policy_test.go
+@@ -0,0 +1,36 @@
++package auth
++
++import (
++	"net/http"
++	"testing"
++)
++
++func TestPoolPilotCodexOAuthClientPolicy(t *testing.T) {
++	if !PoolPilotCodexOAuthOnlyForCLI() {
++		t.Skip("run with the PoolPilot build policy enabled")
++	}
++	oauth := &Auth{Provider: "codex", Metadata: map[string]any{"access_token": "oauth-test-token"}}
++	for _, test := range []struct {
++		name string
++		ua   string
++		want bool
++	}{
++		{name: "codex cli", ua: "codex-tui/0.154.0 (Mac OS; arm64)", want: false},
++		{name: "codex desktop", ua: "Codex desktop/1.2", want: false},
++		{name: "t3 code", ua: "T3 Code/0.178.0-alpha.5 (Mac OS; arm64)", want: false},
++		{name: "claude code", ua: "claude-cli/2.1.346 (external, cli)", want: false},
++		{name: "python", ua: "Python-urllib/3.12", want: true},
++		{name: "missing", ua: "", want: true},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			got := PoolPilotCodexOAuthRequestBlocked(nil, oauth, http.Header{"User-Agent": []string{test.ua}})
++			if got != test.want {
++				t.Fatalf("blocked = %v, want %v", got, test.want)
++			}
++		})
++	}
++	apiKey := &Auth{Provider: "codex", Attributes: map[string]string{AttributeAPIKey: "api-key-test"}}
++	if PoolPilotCodexOAuthRequestBlocked(nil, apiKey, http.Header{"User-Agent": []string{"Python-urllib/3.12"}}) {
++		t.Fatal("an API-key Codex credential was blocked for a script")
++	}
++}
