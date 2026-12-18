@@ -1,0 +1,92 @@
+diff --git a/internal/runtime/executor/helps/claude_client_detection.go b/internal/runtime/executor/helps/claude_client_detection.go
+index 52506d5..e7304ca 100644
+--- a/internal/runtime/executor/helps/claude_client_detection.go
++++ b/internal/runtime/executor/helps/claude_client_detection.go
+@@ -311,8 +311,7 @@ func measuredClaudeCodeHaiku55HelperHeadersMatch(headers http.Header, cfg *confi
+ 	betaHeader := normalizedClaudeBetaHeader(headers)
+ 	return strings.Contains(betaHeader, "interleaved-thinking-2025-05-14") &&
+ 		strings.Contains(betaHeader, "thinking-token-count-2026-05-13") &&
+-		strings.Contains(betaHeader, "context-management-2025-06-27") &&
+-		strings.Contains(betaHeader, "prompt-caching-scope-2026-01-05")
++		strings.Contains(betaHeader, "context-management-2025-06-27")
+ }
+ 
+ func measuredClaudeCodeHaiku55HelperSessionMatches(headers http.Header, payload []byte) bool {
+@@ -330,7 +329,7 @@ func measuredClaudeCodeHaiku55HelperSessionMatches(headers http.Header, payload
+ 	}
+ 	for key := range identityMap {
+ 		switch key {
+-		case "device_id", "account_uuid", "session_id", "parent_session_id":
++		case "device_id", "account_uuid", "session_id", "parent_session_id", "cc_entrypoint":
+ 		default:
+ 			return false
+ 		}
+diff --git a/internal/runtime/executor/poolpilot_claude_policy.go b/internal/runtime/executor/poolpilot_claude_policy.go
+index 3e7b65e..499d19b 100644
+--- a/internal/runtime/executor/poolpilot_claude_policy.go
++++ b/internal/runtime/executor/poolpilot_claude_policy.go
+@@ -47,7 +47,7 @@ func poolPilotClaudeInferenceError(auth *cliproxyauth.Auth, headers http.Header,
+ }
+ 
+ func poolPilotClaudeAPIKeyRequired() error {
+-	return statusErr{code: http.StatusForbidden, msg: "PoolPilot requires a verified Claude Code client or an Anthropic API key for Claude inference."}
++	return cliproxyauth.NewRequestScopedError("PoolPilot requires a verified Claude Code client or an Anthropic API key for Claude inference.", http.StatusForbidden)
+ }
+ 
+ func poolPilotClaudeHeaderError(req *http.Request) error {
+diff --git a/internal/runtime/executor/poolpilot_claude_policy_test.go b/internal/runtime/executor/poolpilot_claude_policy_test.go
+index e0f97be..5196d9f 100644
+--- a/internal/runtime/executor/poolpilot_claude_policy_test.go
++++ b/internal/runtime/executor/poolpilot_claude_policy_test.go
+@@ -23,4 +23,38 @@ func TestPoolPilotClaudeRejectsUnverifiedOAuthRequest(t *testing.T) {
+ 	if !errors.As(err, &status) || status.StatusCode() != http.StatusForbidden {
+ 		t.Fatalf("error = %v, want local HTTP 403", err)
+ 	}
++	var scoped cliproxyexecutor.RequestScopedError
++	if !errors.As(err, &scoped) || !scoped.IsRequestScoped() {
++		t.Fatalf("error = %v, want request-scoped policy rejection so credentials do not cool down", err)
++	}
++}
++
++func TestPoolPilotClaudeAllowsHaiku55TitleHelper(t *testing.T) {
++	if !cliproxyauth.PoolPilotClaudeCLIOnly() {
++		t.Skip("run with the PoolPilot CLI-only build policy enabled")
++	}
++	auth := &cliproxyauth.Auth{Provider: "claude", Metadata: map[string]any{"access_token": "sk-ant-oat-test"}}
++	headers := http.Header{
++		"Accept":                                    {"application/json"},
++		"Accept-Encoding":                           {"gzip, deflate, br, zstd"},
++		"Content-Type":                              {"application/json"},
++		"Anthropic-Version":                         {"2023-06-01"},
++		"Anthropic-Dangerous-Direct-Browser-Access": {"true"},
++		"Anthropic-Beta":                            {"interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,structured-outputs-2025-12-15"},
++		"User-Agent":                                {"claude-cli/2.1.346 (external, sdk-cli, agent-sdk/0.3.321)"},
++		"X-App":                                     {"cli"},
++		"X-Claude-Code-Session-Id":                  {"c2469131-e921-42ce-b159-0b9db09ce052"},
++		"X-Stainless-Lang":                          {"js"},
++		"X-Stainless-Runtime":                       {"node"},
++		"X-Stainless-Runtime-Version":               {"v26.12.1"},
++		"X-Stainless-Package-Version":               {"0.128.0"},
++		"X-Stainless-Os":                            {"MacOS"},
++		"X-Stainless-Arch":                          {"arm64"},
++		"X-Stainless-Retry-Count":                   {"0"},
++		"X-Stainless-Timeout":                       {"600"},
++	}
++	payload := []byte(`{"model":"claude-haiku-5-5","max_tokens":128000,"stream":true,"tools":[],"output_config":{"effort":"medium","format":{"type":"json_schema","schema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}}},"metadata":{"user_id":"{\"device_id\":\"221e95997bd6f9096563ba6e71dcf107f6b2a3de8c62eb9df5bb8be53d21d247\",\"account_uuid\":\"\",\"session_id\":\"c2469131-e921-42ce-b159-0b9db09ce052\",\"cc_entrypoint\":\"sdk-cli\"}"},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.346.7ea; cc_entrypoint=sdk-cli;"},{"type":"text","text":"You are a Claude agent, built on Anthropic\u0027s Claude Agent SDK."}],"messages":[{"role":"user","content":"Name this session"}]}`)
++	if err := poolPilotClaudeInferenceError(auth, headers, payload, false, nil); err != nil {
++		t.Fatalf("Claude Code 2.1.346 Haiku 5.5 title helper rejected: %v", err)
++	}
+ }
+diff --git a/internal/runtime/executor/poolpilot_codex_policy.go b/internal/runtime/executor/poolpilot_codex_policy.go
+index 601f2bb..4006eef 100644
+--- a/internal/runtime/executor/poolpilot_codex_policy.go
++++ b/internal/runtime/executor/poolpilot_codex_policy.go
+@@ -12,7 +12,7 @@ func poolPilotCodexOAuthError(ctx context.Context, auth *cliproxyauth.Auth, head
+ 	if !cliproxyauth.PoolPilotCodexOAuthRequestBlocked(ctx, auth, headers) {
+ 		return nil
+ 	}
+-	return statusErr{code: http.StatusForbidden, msg: "PoolPilot requires Codex CLI, T3 Code, or Claude Code for OAuth inference."}
++	return cliproxyauth.NewRequestScopedError("PoolPilot requires Codex CLI, T3 Code, or Claude Code for OAuth inference.", http.StatusForbidden)
+ }
+ 
+ func poolPilotCodexOAuthErrorForOptions(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options) error {
