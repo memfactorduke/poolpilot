@@ -18,6 +18,7 @@ patch -p1 -d "$source_dir" < "$project/lossless-request-log.patch"
 patch -p1 -d "$source_dir" < "$project/claude-catalog.patch"
 patch -p1 -d "$source_dir" < "$project/oauth-outcomes.patch"
 patch -p1 -d "$source_dir" < "$project/reserve-affinity.patch"
+patch -p1 -d "$source_dir" < "$project/proxy/deny-claude-subscription-inference.patch"
 cd "$source_dir"
-go build -trimpath -ldflags '-s -w -X main.Version=8.0.67-poolpilot' -o "$destination/cliproxyapi" ./cmd/server
+go build -trimpath -ldflags '-s -w -X main.Version=8.0.67-poolpilot -X github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth.poolPilotClaudeOAuthPolicy=deny' -o "$destination/cliproxyapi" ./cmd/server
 printf 'Built %s\n' "$destination/cliproxyapi"
