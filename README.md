@@ -115,6 +115,22 @@ The dashboard account metadata accepts `label`, `plan`, and `weight` per canonic
 
 PoolPilot requires an Anthropic API key for Claude inference. This applies to Claude Code requests sent through PoolPilot, script calls, and OpenAI-compatible endpoints. Use direct Claude Code sign-in for subscription access, or configure an Anthropic Console key under `api-keys.claude` in the hub's private config for applications that need Claude. [Anthropic credential policy](https://code.claude.com/docs/en/legal-and-compliance)
 
+## Codex inference credentials
+
+PoolPilot's pinned proxy build permits a Codex OAuth credential to answer only requests identified as Codex CLI or desktop, T3 Code, or Claude Code. Python, curl, generic OpenAI SDKs, and requests without a product User-Agent receive a local HTTP 403 before the provider is contacted. A Codex API-key credential remains available to scripts. This is enforced during credential selection and again in HTTP, streaming, WebSocket, image, compact, token-count, Home, and raw request paths. Reloading credentials cannot turn the rule off because the build sets it at link time.
+
+## Rotate the shared client key
+
+The inference key is held by the proxy, the dashboard, and every legitimate client. Rotate it with a short overlap so a client cannot be stranded:
+
+1. On the Mini, create a new random key in the private deployment directory and set its mode to `0600`. Never put it in this checkout or a command log.
+2. Add the new key to the proxy's private `api-keys` list while the old key remains, then restart inference. Keep the dashboard on the old key during this overlap.
+3. Copy the new key to each legitimate client only. The current live inventory is OpenClaw's Mac mini, Mem's Mac Studio, and Contabo for T3 Code or Claude Code. On a Mac, use `install-client.py --hub https://openclaws-mac-mini.tailc90c8f.ts.net:8319 --key-file <private-key> --chatgpt-login use` when it keeps its ChatGPT sign-in, or `skip` where the desktop-standard tradeoff is intentional. The installer backs up and atomically rewrites the Codex and Claude Code settings. In T3 Code, replace the CLI Proxy provider key in Settings and restart its provider. Update a standalone Claude Code environment with the same new key through its normal local settings path.
+4. Confirm `/v1/models` with the new key, then confirm the dashboard's catalog and a normal request from each client. Do not send a probe through an OAuth account or use a raw script as the request.
+5. Change the dashboard's private `client_key_file` to the new key and restart the dashboard. Remove the old key from the proxy only after the live routing page shows no client still using it, then retire every old client copy.
+
+Keep the-satellite, mems-macbook-air, and the-satellite-2 out of this rotation. They are excluded from the live inventory even if they return to the tailnet later.
+
 The proxy build excludes subscription OAuth credentials and setup tokens from model routing and rejects them at dispatch. It limits management forwarding for subscription credentials to Anthropic's profile, usage, and reset endpoints. Resuming a subscription credential or reloading the config cannot enable inference.
 
 During the December 17 incident, the live hub received standard Python API calls and presented them upstream as Claude Code while authenticating with subscription credentials. For an immediate cutoff on an older build, pause all Claude subscription credentials and verify the persisted state. After installing the current build, check that Claude requests fail locally even with a test subscription credential enabled. Check Messages, Responses, streaming and a successful request to a supported provider. Use fake credentials and a local upstream for regression tests.
