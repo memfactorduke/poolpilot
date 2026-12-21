@@ -113,11 +113,35 @@ Codex treats a provider bearer token as API-key authentication. For API-key prov
 
 ## Hub deployment and upstream
 
-`proxy/upstream.json` pins the exact upstream commit and archive checksum. `proxy/build.sh` downloads it, verifies the archive, applies our three patches, and builds the proxy with Go 1.26 or newer. `scheduler/build.sh` builds the separate macOS tier scheduler plugin. The scheduler sends Ultrafast only to the entitlement-verified credential. When that credential can't take a request, it runs the request as Fast on another account by default; see [Speed fallback](#speed-fallback).
+`proxy/upstream.json` pins the exact upstream commit and archive checksum. `proxy/build.sh` downloads it, verifies the archive, applies the PoolPilot patches, and builds the proxy with Go 1.26 or newer. `scheduler/build.sh` builds the separate macOS tier scheduler plugin. The scheduler sends Ultrafast only to the entitlement-verified credential. When that credential can't take a request, it runs the request as Fast on another account by default; see [Speed fallback](#speed-fallback).
 
 The dashboard runs `python3 dashboard.py /absolute/private/path/dashboard.json` on loopback. Start from `config.example.json`, fill in private file paths and authorized Tailscale users, and keep the real configuration outside this checkout. Publish only the private dashboard and inference ports through Tailscale Serve. ClickHouse and the management API stay local. Dashboard-only updates can replace application files and restart the dashboard. This version also requires the rebuilt proxy for new Claude account sign-in outcome reporting. Restart inference after replacing that binary.
 
 The dashboard account metadata accepts `label`, `plan`, and `weight` per canonical credential filename. The native menu reads those values from the hub, so every client uses the same account roster and quota weights. Plans are read from the provider and kept current, because they change: each Codex account's plan comes from its usage reply, read every five minutes, and then from its sign-in token, and the hub reads each Claude account's plan every six hours from the same profile Claude Code uses. A `plan` in the account metadata applies only when the provider names no plan the hub knows the weight of, so a plan set by hand can't go stale. A change is logged as `Codex plan: <account> reads <plan>, was <plan>`. Weights follow each plan's weekly allowance, because the headline is weekly: Claude Pro 1×, Max 5× and Ultra 10× (Ultra was Max 20x, a name that described its five-hour window), Team Standard 1.25× and Team Premium 6.25× (Anthropic publishes only the per-session multiple for Team seats); Codex Plus and standard Business 1×, Pro $100 and premium Business 10×, Pro $200 20× and Pro $500 50×. On October 29, 2026 OpenAI doubled Pro $100, Pro $500 and premium Business and cancelled its planned cut of Pro $200 to 10×. OpenAI does not publish its multiples, so the Codex values follow public reports. A `weight` in the account metadata overrides the plan's value. The menu gives an account of still-unknown size the typical size of the others, so the pool percentage always shows.
+
+## Claude inference credentials
+
+PoolPilot accepts Claude subscription credentials only for verified Claude Code or T3 request shapes. Raw scripts, SDK calls, and OpenAI-compatible callers that copy a Claude Code header are rejected at inference dispatch. Applications that need general Claude access must use an Anthropic Console key under `api-keys.claude`, or call Claude Code directly. [Anthropic credential policy](https://code.claude.com/docs/en/legal-and-compliance)
+
+## Codex inference credentials
+
+PoolPilot's pinned proxy build permits a Codex OAuth credential to answer only requests identified as Codex CLI or desktop, T3 Code, or Claude Code. Python, curl, generic OpenAI SDKs, and requests without a product User-Agent receive a local HTTP 403 before the provider is contacted. A Codex API-key credential remains available to scripts. This is enforced during credential selection and again in HTTP, streaming, WebSocket, image, compact, token-count, Home, and raw request paths. Reloading credentials cannot turn the rule off because the build sets it at link time.
+
+## Rotate the shared client key
+
+The inference key is held by the proxy, the dashboard, and every legitimate client. Rotate it with a short overlap so a client cannot be stranded:
+
+1. On the Mini, create a new random key in the private deployment directory and set its mode to `0600`. Never put it in this checkout or a command log.
+2. Add the new key to the proxy's private `api-keys` list while the old key remains, then restart inference. Keep the dashboard on the old key during this overlap.
+3. Copy the new key to each legitimate client only. The current live inventory is OpenClaw's Mac mini, Mem's Mac Studio, and Contabo for T3 Code or Claude Code. On a Mac, use `install-client.py --hub https://openclaws-mac-mini.tailc90c8f.ts.net:8319 --key-file <private-key> --chatgpt-login use` when it keeps its ChatGPT sign-in, or `skip` where the desktop-standard tradeoff is intentional. The installer backs up and atomically rewrites the Codex and Claude Code settings. In T3 Code, replace the CLI Proxy provider key in Settings and restart its provider. Update a standalone Claude Code environment with the same new key through its normal local settings path.
+4. Confirm `/v1/models` with the new key, then confirm the dashboard's catalog and a normal request from each client. Do not send a probe through an OAuth account or use a raw script as the request.
+5. Change the dashboard's private `client_key_file` to the new key and restart the dashboard. Remove the old key from the proxy only after the live routing page shows no client still using it, then retire every old client copy.
+
+Keep the-satellite, mems-macbook-air, and the-satellite-2 out of this rotation. They are excluded from the live inventory even if they return to the tailnet later.
+
+The proxy build excludes subscription OAuth credentials and setup tokens from model routing and rejects them at dispatch. It limits management forwarding for subscription credentials to Anthropic's profile, usage, and reset endpoints. Resuming a subscription credential or reloading the config cannot enable inference.
+
+During the December 17 incident, the live hub received standard Python API calls and presented them upstream as Claude Code while authenticating with subscription credentials. For an immediate cutoff on an older build, pause all Claude subscription credentials and verify the persisted state. After installing the current build, check that Claude requests fail locally even with a test subscription credential enabled. Check Messages, Responses, streaming and a successful request to a supported provider. Use fake credentials and a local upstream for regression tests.
 
 ## Pause an account
 
