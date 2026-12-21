@@ -8,6 +8,19 @@ spec.loader.exec_module(overlay)
 
 
 class CatalogOverlayTest(unittest.TestCase):
+    def test_claude_release_only_fills_missing_routes(self):
+        entries = [{'id': 'claude-sonnet-5-5', 'thinking': {'zero_allowed': True}}]
+        overlay.add_claude_56(entries)
+        self.assertEqual([m['id'] for m in entries], ['claude-sonnet-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6'])
+        for model in entries[1:]:
+            self.assertEqual(model['type'], 'claude')
+            self.assertFalse(model['thinking']['zero_allowed'])
+        # Upstream may ship one model first. Its definition must win on the next build.
+        upstream = {'id': 'claude-opus-5-6', 'description': 'Official'}
+        partial = [dict(upstream)]
+        overlay.add_claude_56(partial)
+        self.assertEqual(partial, [upstream, entries[2]])
+
     def test_adds_missing_listed_models_to_paid_sections_from_their_family(self):
         mk = lambda i, c: {'id': i, 'display_name': i, 'created': c, 'context_length': 1, 'thinking': {'levels': ['low', 'max']}}  # noqa: E731
         paid = [mk('gpt-6-astra', 1), mk('gpt-6.1-sol', 3), mk('gpt-6-sol', 2)]

@@ -1,8 +1,8 @@
-"""Build the proxy's model catalogs from its upstream catalogs plus OpenAI's live Codex catalog.
+"""Build the proxy's model catalogs with the missing Claude and live Codex models.
 
 CLIProxyAPI routes and lists only models its catalogs define. Those catalogs come from
-router-for-me/models and can trail an OpenAI release by days. This script writes both files the
-proxy reads, with every model the live catalog lists added or refreshed:
+router-for-me/models and can trail a provider release by days. This script writes both files the
+proxy reads, filling gaps in the Claude definitions and merging the live Codex catalog:
 
     python3 proxy/catalog_overlay.py --live live.json --out DIR
 
@@ -46,6 +46,29 @@ def merge_client_models(upstream, live):
     return {'models': fresh + [model for model in upstream['models'] if model['slug'] not in known]}
 
 
+def add_claude_56(entries):
+    """Fill gaps until router-for-me/models ships the December 21 Claude release."""
+    present = {entry['id'] for entry in entries}
+    added = []
+    for name in ('Opus', 'Sonnet'):
+        identifier = f'claude-{name.lower()}-5-6'
+        if identifier in present:
+            continue
+        # Claude Code 2.1.354's catalog gives both models the same limits and effort levels.
+        # Unlike Sonnet 5.5, neither accepts a request to turn thinking off.
+        entries.append({
+            'id': identifier, 'display_name': f'Claude {name} 5.6', 'created': 1797811200,
+            'object': 'model', 'type': 'claude', 'owned_by': 'anthropic',
+            'context_length': 1000000, 'max_completion_tokens': 128000,
+            'thinking': {'zero_allowed': False, 'dynamic_allowed': True,
+                         'levels': ['low', 'medium', 'high', 'xhigh', 'max']},
+            'native_capabilities': {'web_search': True},
+            'supportedInputModalities': ['text', 'image'], 'supportedOutputModalities': ['text'],
+        })
+        added.append(('claude', identifier))
+    return added
+
+
 def merge_models(upstream, live, now=None):
     """Add each listed live chat model missing from a paid section, cloned from its family's newest entry."""
     merged = copy.deepcopy(upstream)
@@ -84,6 +107,7 @@ def main():
     args = parser.parse_args()
     live = json.loads(args.live.read_text())
     models, added = merge_models(fetch('models.json'), live)
+    added.extend(add_claude_56(models['claude']))
     client = merge_client_models(fetch('codex_client_models.json'), live)
     args.out.mkdir(parents=True, exist_ok=True)
     for name, data in [('models.json', models), ('codex_client_models.json', client)]:
