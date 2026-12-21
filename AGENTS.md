@@ -12,4 +12,5 @@ See [Claude inference credentials](README.md#claude-inference-credentials) for t
 
 ## Project notes
 
+- [Diagnosing missing Claude models in T3 Code and refreshing the hub](README.md#claude-model-routing-in-t3-code)
 - [Persistent mode in T3 Code and how to verify it](README.md#persistent-mode-in-t3-code)

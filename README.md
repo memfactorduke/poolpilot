@@ -78,7 +78,7 @@ Choose **Add account** in the account pool, select Codex or Claude, and enter a 
 
 The **Models** page shows the full discovered inventory, including disabled entries. Each switch changes the proxy's persisted OAuth exclusions. Connected devices share this catalog through the inference API and the Codex desktop catalog endpoint. Running Codex app-servers refetch the catalog about every five minutes; restart the client to apply a change immediately. Existing conversations retain their selected model until a new request applies the hub's current routing configuration.
 
-The proxy lists and routes only the models in its own catalogs, which come from router-for-me/models and can trail an OpenAI release by days. GPT 6.2 Astra and Sol were missing from them on 2026-11-17 although every account's live catalog offered them. `proxy/catalog_overlay.py` builds both catalog files from the upstream ones plus one account's live `backend-api/codex/models` response, and the hub's proxy configuration points at them:
+The proxy lists and routes only the models in its own catalogs, which come from router-for-me/models and can trail a provider release by days. GPT 6.2 Astra and Sol were missing from them on 2026-11-17 although every account's live catalog offered them. `proxy/catalog_overlay.py` fills missing Claude 5.6 definitions and merges one account's live `backend-api/codex/models` response into the upstream catalogs. The hub's proxy configuration points at the resulting files:
 
 ```yaml
 models:
@@ -86,7 +86,13 @@ models:
     codex-catalog: /absolute/path/to/catalog/codex_client_models.json
 ```
 
-The proxy rereads those files every three hours and on a configuration reload. While they are set, upstream catalog updates don't arrive, so rebuild them after an OpenAI release, or remove the two settings once upstream lists the new models.
+The proxy rereads those files every three hours and on a configuration reload. The dashboard also requests a refresh every two minutes by default. Both read the same pinned files, so refreshing alone cannot pick up new upstream models. Rebuild the files after a provider release and check the resulting model list before deploying it.
+
+### Claude model routing in T3 Code
+
+T3 can offer a new model before PoolPilot can route it. On December 21, 2026, [Opus 5.6 and Sonnet 5.6](https://www.anthropic.com/claude-opus-5-6-and-sonnet-5-6) appeared in T3 and Claude Code while both the pinned and upstream proxy catalogs still ended at 5.5. The overlay supplies each missing ID until the upstream catalog includes it. Both models require thinking. Keep the existing 5.5 routes separate.
+
+For a 400 `unknown provider for model` with no provider or account in the trace, check the exact ID against the hub's `models.json`, the Models page and the account's enabled models. After replacing the catalog, call `POST /v8/management/routing/model-definitions/refresh` locally on the hub. This reloads model definitions without restarting inference. Verify a normal Claude Code turn with the full ID and check the returned model in the trace.
 
 ### Persistent mode in T3 Code
 
