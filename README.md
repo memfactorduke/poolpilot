@@ -88,6 +88,14 @@ models:
 
 The proxy rereads those files every three hours and on a configuration reload. While they are set, upstream catalog updates don't arrive, so rebuild them after an OpenAI release, or remove the two settings once upstream lists the new models.
 
+### Persistent mode in T3 Code
+
+Select GPT-6.3 Astra and choose Persistent in the reasoning picker. CLIProxyAPI 8.0.67 filters this option out of the client catalog even when the source catalog lists it. PoolPilot restores it on `/codex/models` for Codex 0.177.0 or newer when Astra has Persistent instructions and a positive turn budget. The default effort and speed stay unchanged.
+
+To verify the picker, run `codex debug models` against the configured provider and check Astra’s `supported_reasoning_levels`. For inference, [Codex translates Persistent](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/openai_models/reasoning_effort.rs) to `reasoning.effort="disabled"` and supplies the instructions. Sending the literal string `persistent` to the Responses endpoint fails. After upgrading the [proxy’s mode support](https://github.com/router-for-me/CLIProxyAPI/pull/9023), check both the proxy’s own catalog and a native Codex turn before retiring the dashboard workaround.
+
+### Catalog availability
+
 Codex clients that use `model_catalog_url` have no bundled fallback catalog. An error or an empty response leaves the model picker empty until the next successful refresh. The hub therefore keeps the last catalog it built from a loaded inventory in `codex-catalog.json` inside the dashboard state directory. It serves that copy while the dashboard starts or the proxy is briefly unavailable.
 
 New installations enable the chat models in capability order: GPT 6.3 Astra, GPT 6.2 Astra and Sol, then GPT 6 Astra, GPT 6.1 Sol, Terra and Luna. They disable GPT 6 Sol, the three GPT 5.6 chat models, and Claude Fable 5/5.1. Image generation and the internal review model retain their existing availability. Newly discovered entries follow the current exclusion rules, including the GPT 5.6 and Claude Fable family rules. Later restarts preserve operator changes. Concurrent configuration edits use the proxy's ETag and reject stale changes.

@@ -9,3 +9,7 @@ Before merging, check that the branch merges cleanly with the current `main` and
 ## Operations
 
 See [Claude inference credentials](README.md#claude-inference-credentials) for the subscription incident and the gateway verification procedure.
+
+## Project notes
+
+- [Persistent mode in T3 Code and how to verify it](README.md#persistent-mode-in-t3-code)
