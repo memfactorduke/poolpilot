@@ -154,16 +154,35 @@ class McpHttpTest(unittest.TestCase):
         self.assertEqual((resp.status, body["error"]["code"]), (400, -32600))
 
         # When admission slots are full, new connections receive 503 instead of spawning unbounded threads.
+        total_slots = server.max_workers + server.max_queued
         acquired = 0
         try:
-            while server._slots.acquire(blocking=False):
+            for _ in range(total_slots):
+                self.assertTrue(server._slots.acquire(timeout=2.0))
                 acquired += 1
-            busy_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            self.addCleanup(busy_conn.close)
-            busy_conn.request("POST", f"/mcp/{token}", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
-                              {"Content-Type": "application/json"})
-            busy_resp = busy_conn.getresponse()
-            self.assertEqual((busy_resp.status, json.loads(busy_resp.read())), (503, {"error": "Server busy."}))
+            payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+            raw_req = (
+                f"POST /mcp/{token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode() + payload
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as busy_sock:
+                try:
+                    busy_sock.sendall(raw_req)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # overloaded server rejects and closes immediately on accept
+                chunks = []
+                while True:
+                    try:
+                        chunk = busy_sock.recv(4096)
+                    except ConnectionResetError:
+                        break
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            head, _, resp_body = b"".join(chunks).partition(b"\r\n\r\n")
+            self.assertTrue(head.startswith(b"HTTP/1.1 503 "), head)
+            self.assertEqual(json.loads(resp_body), {"error": "Server busy."})
         finally:
             for _ in range(acquired):
                 server._slots.release()
