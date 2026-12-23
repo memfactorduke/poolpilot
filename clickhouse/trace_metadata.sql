@@ -2,6 +2,7 @@
 -- so they never open the multi-gigabyte `traces` parts and stay inside ClickHouse's memory cap.
 -- Run once as a ClickHouse admin (the dashboard's user can't create views), then backfill existing rows:
 --   INSERT INTO poolpilot.trace_metadata SELECT <same columns> FROM poolpilot.traces
+--   WHERE started_at >= now() - INTERVAL 14 DAY
 -- in batches of partitions or parts if the server has little memory.
 
 CREATE TABLE IF NOT EXISTS poolpilot.trace_metadata
@@ -12,19 +13,19 @@ CREATE TABLE IF NOT EXISTS poolpilot.trace_metadata
     `request_id` String,
     `source_file` String,
     `method` LowCardinality(String),
-    `path` String,
+    `path` LowCardinality(String),
     `status` UInt16,
-    `model` String,
+    `model` LowCardinality(String),
     `provider` LowCardinality(String),
-    `account` String,
+    `account` LowCardinality(String),
     `requested_tier` LowCardinality(String),
     `effective_tier` LowCardinality(String),
     `response_tier` LowCardinality(String),
     `downstream_transport` LowCardinality(String),
     `upstream_transport` LowCardinality(String),
     `size_bytes` UInt64,
-    `client_ip` String,
-    `user_agent` String,
+    `client_ip` LowCardinality(String),
+    `user_agent` LowCardinality(String),
     `turns` UInt32 DEFAULT 0,
     `ultrafast_turns` UInt32 DEFAULT 0,
     `changed_turns` UInt32 DEFAULT 0,
@@ -34,14 +35,42 @@ CREATE TABLE IF NOT EXISTS poolpilot.trace_metadata
     `ultrafast_fallbacks` UInt32 DEFAULT 0
 )
 ENGINE = ReplacingMergeTree(ingested_at)
-PARTITION BY toYYYYMM(started_at)
-ORDER BY (started_at, trace_id);
+PARTITION BY toYYYYMMDD(started_at)
+ORDER BY (started_at, trace_id)
+TTL started_at + INTERVAL 14 DAY DELETE
+SETTINGS ttl_only_drop_parts = 1, index_granularity = 16384, primary_key_lazy_load = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS poolpilot.trace_metadata_mv TO poolpilot.trace_metadata AS
 SELECT trace_id, started_at, ingested_at, request_id, source_file, method, path, status, model, provider, account,
        requested_tier, effective_tier, response_tier, downstream_transport, upstream_transport, size_bytes,
        client_ip, user_agent, turns, ultrafast_turns, changed_turns, speed_changed, model_changed, effort_changed, ultrafast_fallbacks
 FROM poolpilot.traces;
+
+-- Idempotent in-place migration for live hubs with an existing `trace_metadata` table:
+-- converts categorical columns to LowCardinality(String) for 5x-15x lower GROUP BY RAM,
+-- enables lazy primary key loading, and expires old metadata by dropping whole parts after 14 days.
+ALTER TABLE poolpilot.trace_metadata
+    MODIFY COLUMN path LowCardinality(String),
+    MODIFY COLUMN model LowCardinality(String),
+    MODIFY COLUMN account LowCardinality(String),
+    MODIFY COLUMN client_ip LowCardinality(String),
+    MODIFY COLUMN user_agent LowCardinality(String);
+ALTER TABLE poolpilot.trace_metadata MODIFY SETTING ttl_only_drop_parts = 1, primary_key_lazy_load = 1;
+ALTER TABLE poolpilot.trace_metadata MODIFY TTL started_at + INTERVAL 14 DAY DELETE;
+
+-- Note: ClickHouse does not allow changing PARTITION BY (`toYYYYMM` -> `toYYYYMMDD`) or `index_granularity`
+-- (`8192` -> `16384`) on an existing table in place. To adopt daily partitions and coarser granularity on a
+-- live hub (so `ttl_only_drop_parts = 1` drops 1-day parts cleanly and primary.idx stays tiny), stop the
+-- dashboard briefly, recreate the table and view, and backfill the last 14 days:
+--   DROP VIEW IF EXISTS poolpilot.trace_metadata_mv;
+--   DROP TABLE IF EXISTS poolpilot.trace_metadata;
+--   -- Re-run the CREATE TABLE and CREATE MATERIALIZED VIEW statements above, then:
+--   INSERT INTO poolpilot.trace_metadata
+--   SELECT trace_id, started_at, ingested_at, request_id, source_file, method, path, status, model, provider, account,
+--          requested_tier, effective_tier, response_tier, downstream_transport, upstream_transport, size_bytes,
+--          client_ip, user_agent, turns, ultrafast_turns, changed_turns, speed_changed, model_changed, effort_changed, ultrafast_fallbacks
+--   FROM poolpilot.traces
+--   WHERE started_at >= now() - INTERVAL 14 DAY;
 
 -- Upgrading a hub created before the turn counts: stop the dashboard so no trace is ingested between the view
 -- statements, run these, recreate the view with the CREATE above, start the dashboard, then backfill older traces
@@ -53,7 +82,8 @@ FROM poolpilot.traces;
 -- Large trace bodies make merges expensive. Merge few parts at a time in small blocks, and leave parts that would
 -- grow past 2 GiB alone, so background merges fit inside a small server's memory cap.
 ALTER TABLE poolpilot.traces MODIFY SETTING
-    max_parts_to_merge_at_once = 4, merge_max_block_size = 128, max_bytes_to_merge_at_max_space_in_pool = 2147483648;
+    max_parts_to_merge_at_once = 4, merge_max_block_size = 128,
+    max_bytes_to_merge_at_max_space_in_pool = 2147483648, primary_key_lazy_load = 1;
 
 -- Trace bodies compress about 4x with ZSTD against 1.3x with the default LZ4. Existing parts recompress as they merge.
 ALTER TABLE poolpilot.traces MODIFY COLUMN trace String CODEC(ZSTD(3));

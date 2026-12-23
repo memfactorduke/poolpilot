@@ -42,6 +42,15 @@ let historyPaged = false;
 let historyTokens = false;
 let timelineEvents = null;
 let timelineLoadedAt = 0;
+let timelineRevision = 0;
+const MAX_NOTICES = 10;
+const ACTIVITY_CACHE_MAX = 20;
+const MAX_TABLE_ROWS = 100;
+const MAX_HISTORY_IDS = 200;
+const DETAIL_SECTION_MAX = 2 * 1024 * 1024;
+const detailSections = new Map();
+const detailCopyTimers = new Set();
+const otherWindow = (window) => (window === "1h" ? "24h" : "1h");
 const MODEL_PREFERENCES_KEY = "poolpilot.models.preferences";
 
 function loadModelPreferences() {
@@ -140,15 +149,23 @@ function notice(message, tone = "info") {
   if (message instanceof Error) { tone = "error"; message = message.message; }
   if (!message || notices.has(message)) return;
   const box = element("notice");
+  while (notices.size >= MAX_NOTICES) {
+    const oldestKey = notices.keys().next().value;
+    const oldestItem = notices.get(oldestKey);
+    if (oldestItem?._dismiss) oldestItem._dismiss();
+    else { notices.delete(oldestKey); oldestItem?.remove?.(); }
+  }
   let timer;
   let hovered = false;
   const dismiss = () => {
     clearTimeout(timer);
     notices.delete(message);
     item.remove();
+    if (!notices.size) box.hidden = true;
   };
   const item = h("div", {class: `toast ${tone}`, role: tone === "error" ? "alert" : "status", "aria-atomic": "true"},
     h("span", {text: message}), h("button", {class: "toast-close", type: "button", "aria-label": "Dismiss notification", onclick: dismiss}, icon("x")));
+  item._dismiss = dismiss;
   const expire = () => {
     clearTimeout(timer);
     if (tone !== "error" && !hovered && !item.contains(document.activeElement)) timer = setTimeout(dismiss, tone === "success" ? 4500 : 10000);
@@ -965,9 +982,30 @@ function renderRoutingChrome() {
 
 // Wires: each account runs into its provider's row on the hub; each client leaves from the rows of the providers it used.
 let wireFrame = 0;
-function scheduleWires() {
-  cancelAnimationFrame(wireFrame);
-  wireFrame = requestAnimationFrame(drawWires);
+let wireScrollOnly = false;
+let lastHubRel = null;
+function scheduleWires(scrollOnly = false) {
+  if (!scrollOnly) wireScrollOnly = false;
+  if (wireFrame) return;
+  wireScrollOnly = scrollOnly;
+  wireFrame = requestAnimationFrame(() => {
+    const onlyScroll = wireScrollOnly;
+    wireFrame = 0;
+    wireScrollOnly = false;
+    if (onlyScroll && lastHubRel) {
+      const canvas = element("canvas");
+      const hubEl = element("hub");
+      if (canvas && hubEl) {
+        const box = canvas.getBoundingClientRect();
+        const rect = hubEl.getBoundingClientRect();
+        if (Math.abs((rect.top - box.top) - lastHubRel.t) < 0.5 && Math.abs((rect.left - box.left) - lastHubRel.l) < 0.5
+          && Math.abs(box.width - lastHubRel.w) < 0.5 && Math.abs(box.height - lastHubRel.h) < 0.5) {
+          return;
+        }
+      }
+    }
+    drawWires();
+  });
 }
 
 function bezier(x1, y1, x2, y2) {
@@ -1014,6 +1052,7 @@ function drawWires() {
   };
   wires.setAttribute("viewBox", `0 0 ${box.width} ${box.height}`);
   const hub = rel(element("hub"));
+  lastHubRel = {l: hub.l, t: hub.t, w: box.width, h: box.height};
   const known = Boolean(currentTraffic());
   const paths = [];
   const ports = [];
@@ -1344,8 +1383,25 @@ function renderInspector() {
   if (canSignIn) loadActivity(account.id);
 }
 
-function activityList(id) {
+function getActivityCache(id) {
   const cached = activityCache.get(id);
+  if (!cached) return undefined;
+  activityCache.delete(id);
+  activityCache.set(id, cached);
+  return cached;
+}
+
+function setActivityCache(id, entry) {
+  activityCache.delete(id);
+  activityCache.set(id, entry);
+  while (activityCache.size > ACTIVITY_CACHE_MAX) {
+    const oldest = activityCache.keys().next().value;
+    activityCache.delete(oldest);
+  }
+}
+
+function activityList(id) {
+  const cached = getActivityCache(id);
   if (!cached) return h("p", {class: "note-p", role: "status", text: "Loading sign-in activity…"});
   if (cached.error) return h("div", {},
     h("p", {class: "note-p", role: "status", text: "Could not load sign-in activity."}),
@@ -1361,7 +1417,7 @@ function activityList(id) {
 
 const poolActivityLoads = new Set();
 async function loadActivity(id, retry = false) {
-  const cached = activityCache.get(id);
+  const cached = getActivityCache(id);
   if (poolActivityLoads.has(id) || (cached && !retry && Date.now() - cached.at < 60000)) return;
   poolActivityLoads.add(id);
   if (!cached || cached.error) {
@@ -1374,9 +1430,9 @@ async function loadActivity(id, retry = false) {
   }
   try {
     const events = await request(`/api/auth/history?${new URLSearchParams({account: id, before: 0})}`);
-    activityCache.set(id, {at: Date.now(), events});
+    setActivityCache(id, {at: Date.now(), events});
   } catch {
-    activityCache.set(id, {at: Date.now(), error: true});
+    setActivityCache(id, {at: Date.now(), error: true});
   } finally { poolActivityLoads.delete(id); }
   if (selectedAccount === id) element("inspector-activity")?.replaceChildren(activityList(id));
 }
@@ -1880,7 +1936,9 @@ function renderSignins() {
   const renewals = renewedEvents ? renewedEvents.length : null;
   const renewedAccounts = renewedEvents ? new Set(renewedEvents.map((event) => event.account_id)).size : 0;
   const lastRenewal = renewedEvents?.[0] ? toDate(renewedEvents[0].occurred_at) : null;
-  const tilesKey = JSON.stringify([needing.map((account) => [account.id, account.label]), completed, attempt, renewals, Boolean(timelineEvents), new Date().toDateString()]);
+  const tilesKey = JSON.stringify([needing.map((account) => [account.id, account.label]), completed,
+    attempt ? [attempt.id, attempt.event, attempt.occurred_at, attempt.action, attempt.label] : null,
+    renewals, Boolean(timelineEvents), new Date().toDateString()]);
   if (tilesKey !== historyView.tilesKey) {
     historyView.tilesKey = tilesKey;
     element("signin-tiles").replaceChildren(
@@ -1966,6 +2024,7 @@ function loadTimeline(force) {
         before = batch.at(-1).id;
       }
       timelineEvents = events;
+      timelineRevision += 1;
       timelineLoadedAt = Date.now();
     } catch (error) { notice(`Could not refresh the sign-in timeline. ${error.message}`, "error"); }
     finally {
@@ -1981,7 +2040,8 @@ function renderTimeline() {
   const box = element("timeline");
   if (!snapshot) return;
   const key = JSON.stringify([Math.floor(Date.now() / 60000), box.clientWidth, snapshot.auth_tracking_started_at,
-    authAccounts().map((account) => [account.id, account.label, accountState(account), signInSince(account)?.getTime()]), timelineEvents]);
+    authAccounts().map((account) => [account.id, account.label, accountState(account), signInSince(account)?.getTime()]),
+    timelineRevision, timelineEvents ? timelineEvents.length : -1, timelineEvents?.[0]?.id ?? 0]);
   if (key === historyView.timelineKey) return;
   historyView.timelineKey = key;
   const end = Date.now() / 1000;
@@ -2091,6 +2151,16 @@ function renderHistoryChips() {
       icon(historyTokens ? "check" : "plus", "i xs"), "Include token updates"));
 }
 
+function trimRows(target, max = MAX_TABLE_ROWS) {
+  while (target.children.length > max) target.children[0].remove();
+}
+
+function boundSet(set, max = MAX_HISTORY_IDS) {
+  if (set.size <= max) return;
+  const iter = set.values();
+  while (set.size > max) set.delete(iter.next().value);
+}
+
 function loadHistory(append) {
   const query = JSON.stringify([historyQuery, historyTokens]);
   if (query !== historyView.loadedQuery) append = false;
@@ -2115,7 +2185,8 @@ function loadHistory(append) {
       const latestRequired = new Map();
       for (const event of events) if (event.event === "sign_in_required" && !latestRequired.has(event.account_id)) latestRequired.set(event.account_id, event.id);
       const shown = events.filter((event) => historyTokens || !isTokenUpdate(event));
-      const key = JSON.stringify([query, shown, Boolean(events.length), new Date().toDateString(),
+      const key = JSON.stringify([query, shown.map((event) => [event.id, event.event, event.occurred_at, event.expires_at ?? 0]),
+        Boolean(events.length), new Date().toDateString(),
         authAccounts().map((account) => [account.id, account.label, account.requires_sign_in])]);
       // Events arrive newest first: once an attempt has ended, its "window closes" note is noise.
       const settled = new Set();
@@ -2159,6 +2230,7 @@ function loadHistory(append) {
       const capped = rows.length >= cap && lastShown !== null;
       historyCursor = capped ? lastShown : events.length ? events.at(-1).id : before;
       historyPaged = Boolean(append);
+      boundSet(ids, MAX_HISTORY_IDS);
       historyView.ids = ids;
       historyView.loadedQuery = query;
       if (!append && !shown.length) {
@@ -2168,7 +2240,10 @@ function loadHistory(append) {
       if (append) {
         if (rows.length) target.querySelector("[data-empty]")?.remove();
         target.append(...rows);
-      } else if (key !== historyView.rowsKey) target.replaceChildren(...rows);
+        trimRows(target, MAX_TABLE_ROWS);
+      } else if (key !== historyView.rowsKey) {
+        target.replaceChildren(...rows.slice(0, MAX_TABLE_ROWS));
+      }
       historyView.rowsKey = append ? "" : key;
       button.hidden = !capped && events.length < 50;
       element("history-status").textContent = `${plural(target.querySelectorAll("tr[data-event]").length, "event")} shown${button.hidden ? "." : ". Earlier activity is available."}`;
@@ -2454,6 +2529,7 @@ async function loadTraces(append, quiet) {
     if (generation !== traceGeneration) return;
     if (!append) target.replaceChildren();
     target.append(...rows.map(traceRow));
+    trimRows(target, MAX_TABLE_ROWS);
     tracePages += 1;
     if (rows.length) traceCursor = rows.at(-1).trace_id;
     if (!append && !rows.length) target.append(h("tr", {}, h("td", {class: "empty", colspan: 7, text: traceEmptyMessage()})));
@@ -2496,28 +2572,53 @@ function sectionRank(title) {
 
 const SECTION_LIMIT = 200000;
 
-function sectionBlock(title, content, folded) {
-  const pre = h("pre", {tabindex: "0", text: content.length > SECTION_LIMIT ? `${content.slice(0, SECTION_LIMIT)}\n…` : content});
+function clearDetailBody() {
+  detailSections.clear();
+  for (const timer of detailCopyTimers) clearTimeout(timer);
+  detailCopyTimers.clear();
+  element("trace-body")?.replaceChildren();
+  element("detail-facts")?.replaceChildren();
+  element("detail-meta")?.replaceChildren();
+}
+
+function sectionBlock(index, title, content, folded) {
+  const totalLength = content.length;
+  const bounded = totalLength > DETAIL_SECTION_MAX ? `${content.slice(0, DETAIL_SECTION_MAX)}\n… (truncated at 2 MB)` : content;
+  const truncated = bounded.length > SECTION_LIMIT;
+  const pre = h("pre", {tabindex: "0", text: truncated ? `${bounded.slice(0, SECTION_LIMIT)}\n…` : bounded});
+  if (truncated) detailSections.set(index, bounded);
   const copy = h("button", {class: "btn ghost icon sm copy-sec", type: "button", "aria-label": `Copy ${title.toLowerCase()}`, title: "Copy"}, icon("copy", "i xs"));
   let copyTimer;
   copy.addEventListener("click", async (event) => {
     event.preventDefault();
     try {
-      await navigator.clipboard.writeText(content);
-      clearTimeout(copyTimer);
+      const fullText = detailSections.get(index) ?? pre.textContent;
+      await navigator.clipboard.writeText(fullText);
+      if (copyTimer) { clearTimeout(copyTimer); detailCopyTimers.delete(copyTimer); }
       copy.replaceChildren(icon("check", "i xs"));
       copy.setAttribute("aria-label", "Copied");
       copy.title = "Copied";
       copyTimer = setTimeout(() => {
+        detailCopyTimers.delete(copyTimer);
+        copyTimer = null;
         copy.replaceChildren(icon("copy", "i xs"));
         copy.setAttribute("aria-label", `Copy ${title.toLowerCase()}`);
         copy.title = "Copy";
       }, 1600);
+      detailCopyTimers.add(copyTimer);
     } catch { notice("Copying isn't available in this browser."); }
   });
-  const expand = content.length > SECTION_LIMIT ? h("button", {class: "btn sm", type: "button", onclick: (event) => { event.preventDefault(); pre.textContent = content; expand.remove(); }}, "Show all") : null;
+  const expand = truncated ? h("button", {class: "btn sm", type: "button", onclick: (event) => {
+    event.preventDefault();
+    const fullText = detailSections.get(index);
+    if (fullText !== undefined) {
+      pre.textContent = fullText;
+      detailSections.delete(index);
+    }
+    expand.remove();
+  }}, "Show all") : null;
   const name = title.toLowerCase().replace(/^api /, "upstream ").replace(/^\w/, (letter) => letter.toUpperCase());
-  const size = content.length >= 1048576 ? `${(content.length / 1048576).toFixed(1)} MB` : `${(content.length / 1024).toFixed(content.length > 10240 ? 0 : 1)} KB`;
+  const size = totalLength >= 1048576 ? `${(totalLength / 1048576).toFixed(1)} MB` : `${(totalLength / 1024).toFixed(totalLength > 10240 ? 0 : 1)} KB`;
   const header = [h("span", {class: "pl-name", text: name}), h("span", {class: "muted", text: size}), expand, copy];
   return folded
     ? h("details", {class: "pl"}, h("summary", {}, icon("chev", "i xs"), ...header), pre)
@@ -2526,6 +2627,7 @@ function sectionBlock(title, content, folded) {
 
 async function showDetail(row, trigger = document.activeElement) {
   const generation = ++detailGeneration;
+  clearDetailBody();
   detailReturnFocus = trigger && typeof trigger.focus === "function" && trigger !== element("detail") ? trigger : null;
   selectedTrace = row.trace_id;
   for (const item of element("trace-rows").querySelectorAll("tr")) item.classList.toggle("sel", item.dataset.trace === row.trace_id);
@@ -2560,9 +2662,13 @@ async function showDetail(row, trigger = document.activeElement) {
   try {
     const trace = await request(`/api/traces/${encodeURIComponent(row.trace_id)}`);
     if (generation !== detailGeneration || !element("detail").classList.contains("open")) return;
-    const sections = traceSections(String(trace.trace ?? "")).map((section, index) => [...section, index])
+    const raw = String(trace.trace ?? "");
+    trace.trace = "";
+    const sections = traceSections(raw).map((section, index) => [...section, index])
       .sort((a, b) => sectionRank(a[0]) - sectionRank(b[0]) || a[2] - b[2]);
-    body.replaceChildren(...[note, ...sections.map(([title, content]) => sectionBlock(title, content, sectionRank(title) >= 3))].filter(Boolean));
+    const blocks = sections.map(([title, content], index) => sectionBlock(index, title, content, sectionRank(title) >= 3));
+    sections.length = 0;
+    body.replaceChildren(...[note, ...blocks].filter(Boolean));
     element("detail").removeAttribute("aria-busy");
   } catch (error) {
     if (generation === detailGeneration) {
@@ -2575,6 +2681,7 @@ async function showDetail(row, trigger = document.activeElement) {
 function closeDetail() {
   if (!element("detail").classList.contains("open")) return;
   ++detailGeneration;
+  clearDetailBody();
   element("detail").classList.remove("open");
   element("scrim").classList.remove("on");
   element("detail").removeAttribute("aria-busy");
@@ -2676,30 +2783,30 @@ function selectPage(name) {
   }
   if (changed && page === "traces") loadTraces(false);
   if (changed && page === "signins") { loadHistory(false); loadTimeline(false); }
+  if (changed && snapshot && ((page === "traces" && !traffic["1h"]) || (page === "pool" && !traffic[routingWindow]))) {
+    loadTraffic().then(() => { if (snapshot) renderPage(); });
+  }
 }
 
 async function loadTraffic() {
-  const windows = [...new Set(["1h", routingWindow])];
-  const results = await Promise.allSettled(windows.map((window) => {
-    if (!trafficReads.has(window)) {
-      const read = request(`/api/routing?window=${window}`).finally(() => trafficReads.delete(window));
-      trafficReads.set(window, read);
-    }
-    return trafficReads.get(window);
-  }));
-  let failed = false;
-  results.forEach((result, index) => {
-    if (result.status === "fulfilled") {
-      traffic[windows[index]] = result.value;
-      if (result.value.hub_device) hubDeviceName = result.value.hub_device;
-    } else {
-      traffic[windows[index]] = null;
-      failed = true;
-    }
-  });
-  if (failed && !routingFailed) routingFailedSince = new Date();
-  if (!failed) routingFailedSince = null;
-  routingFailed = failed;
+  const active = page === "traces" ? "1h" : routingWindow;
+  const inactive = otherWindow(active);
+  if (!trafficReads.has(active)) {
+    const read = request(`/api/routing?window=${active}`).finally(() => trafficReads.delete(active));
+    trafficReads.set(active, read);
+  }
+  try {
+    const data = await trafficReads.get(active);
+    traffic[active] = data;
+    traffic[inactive] = null;
+    if (data.hub_device) hubDeviceName = data.hub_device;
+    routingFailed = false;
+    routingFailedSince = null;
+  } catch {
+    traffic[active] = null;
+    if (!routingFailed) routingFailedSince = new Date();
+    routingFailed = true;
+  }
 }
 
 // Renders as soon as the status lands; traffic and stats follow in a second render. `statusOnly` skips them.
@@ -2768,7 +2875,11 @@ element("window-seg").addEventListener("click", (event) => {
     const loading = request(`/api/routing?window=${window}`).then((data) => {
       traffic[window] = data;
       if (data.hub_device) hubDeviceName = data.hub_device;
-      if (routingWindow === window) { routingFailed = false; routingFailedSince = null; }
+      if (routingWindow === window) {
+        traffic[otherWindow(window)] = null;
+        routingFailed = false;
+        routingFailedSince = null;
+      }
     }).catch(() => {
       if (routingWindow === window) { routingFailed = true; routingFailedSince ??= new Date(); }
     }).finally(() => {
@@ -2944,7 +3055,7 @@ window.addEventListener("offline", () => {
 });
 new ResizeObserver(scheduleWires).observe(element("canvas"));
 // The hub and devices stay beside the accounts as the page scrolls, so their wires follow.
-window.addEventListener("scroll", () => { if (page === "pool") scheduleWires(); }, {passive: true});
+window.addEventListener("scroll", () => { if (page === "pool") scheduleWires(true); }, {passive: true});
 document.addEventListener("pointerdown", (event) => {
   if (inspectorMoreOpen && !event.target.closest?.("#inspector .more")) {
     inspectorMoreOpen = false;

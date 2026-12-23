@@ -101,19 +101,31 @@ export default function SignInScreen() {
 
   useEffect(() => { start(); }, [start]);
 
-  // Ticks the countdown and checks the session with the hub every second while it's open.
+  const pollingActive = Boolean(session) && !['complete', 'error'].includes(stage);
+
+  // Ticks the countdown every second while the sign-in session is open.
   useEffect(() => {
-    if (!session || ['complete', 'error'].includes(stage)) return;
-    const timer = setInterval(async () => {
-      setNow(Date.now());
+    if (!pollingActive) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [pollingActive]);
+
+  // Checks the session with the hub sequentially via chained setTimeout so slow responses never overlap.
+  useEffect(() => {
+    if (!pollingActive) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const poll = async () => {
+      if (cancelled) return;
       const current = sessionRef.current;
       if (!current) return;
       try {
         const state = await hub.request<SignInSession>(`/api/reauth/${current.id}`);
-        if (sessionRef.current !== current) return;
+        if (cancelled || sessionRef.current !== current) return;
         if (state.expires_in !== undefined) setDeadline(Date.now() + state.expires_in * 1000);
         if (state.status === 'wait') {
           if (state.callback_received && stageRef.current !== 'verifying') go('verifying');
+          if (!cancelled) timer = setTimeout(poll, 1000);
           return;
         }
         sessionRef.current = null;
@@ -136,15 +148,22 @@ export default function SignInScreen() {
           hub.reload();
         }
       } catch (error) {
+        if (cancelled || sessionRef.current !== current) return;
         const status = (error as { status?: number }).status;
         if (status && [403, 404, 410].includes(status)) {
           sessionRef.current = null;
           go('error', 'This sign-in session is no longer available. Try again for a fresh one.');
+          return;
         }
+        if (!cancelled) timer = setTimeout(poll, 1000);
       }
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [session, stage, hub, label, adding, params.account]);
+    };
+    timer = setTimeout(poll, 1000);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [pollingActive, session, hub, label, adding, params.account]);
 
   const relay = useCallback(async (url: string) => {
     const current = sessionRef.current;

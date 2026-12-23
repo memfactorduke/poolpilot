@@ -106,6 +106,94 @@ class MenuStatusTest(unittest.TestCase):
             'Session': {'used': 30.0, 'reset': '2026-11-04T22:00:00+00:00'},
             'Weekly': {'used': 100.0, 'reset': '2026-11-06T06:00:00+00:00'}}), 'Back in 1d 9h')
 
+    def test_history_append_only_bounded_ring_and_incremental_poll(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            old_state = poolpilot.STATE
+            try:
+                poolpilot.STATE = tmp_path
+                hub = poolpilot.Hub()
+                seats = [poolpilot.seat_record(row('A', provider='codex', weight=5.0, capacity_known=True))]
+                base_t = 1766500000.0
+                for step in range(5):
+                    raw = {'generated_at': poolpilot.reset_time(base_t + step * 60), 'seats': seats,
+                           'pool': {'running': True, 'headline': 'all', 'display': 'left', 'reserve_in_use': False}}
+                    hub.record_history('codex', raw)
+                hist = tmp_path / 'codex-history.jsonl'
+                lines = [json.loads(line) for line in hist.read_text().splitlines()]
+                self.assertEqual(lines[0].get('meta'), 'membership')
+                sample_lines = [entry for entry in lines if 't' in entry]
+                self.assertEqual(len(sample_lines), 5)
+                self.assertTrue(all('membership' not in entry for entry in sample_lines))
+
+                ds = poolpilot.mb.DataSource(tmp_path / 'codex-status.json', hist, pool='codex')
+                ds.poll(force=True)
+                self.assertEqual(len(ds.history), 5)
+                ino_before = hist.stat().st_ino
+                # Appending one more sample keeps the same inode and DataSource reads only the delta.
+                raw = {'generated_at': poolpilot.reset_time(base_t + 6 * 60), 'seats': seats,
+                       'pool': {'running': True, 'headline': 'all', 'display': 'left', 'reserve_in_use': False}}
+                hub.record_history('codex', raw)
+                self.assertEqual(hist.stat().st_ino, ino_before)
+                self.assertTrue(ds.poll())
+                self.assertEqual(len(ds.history), 6)
+            finally:
+                poolpilot.STATE = old_state
+
+    def test_keepalive_connection_reused_and_images_decoupled_from_model(self):
+        import gc, http.server, json, socketserver, threading, weakref
+        conns = set()
+
+        class LocalHTTPServer(http.server.ThreadingHTTPServer):
+            def server_bind(self):
+                socketserver.TCPServer.server_bind(self)
+                self.server_name, self.server_port = self.server_address[:2]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                conns.add(self.client_address)
+                body = json.dumps({'ok': True}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = LocalHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        old_base = poolpilot.BASE
+        try:
+            poolpilot.BASE = f'http://127.0.0.1:{server.server_port}'
+            self.assertEqual(poolpilot.request('api/status'), {'ok': True})
+            self.assertEqual(poolpilot.request('api/status'), {'ok': True})
+            self.assertEqual(len(conns), 1)
+        finally:
+            poolpilot._HTTP_POOL.close_all()
+            poolpilot.BASE = old_base
+            server.shutdown()
+            server.server_close()
+
+        # Verify symbol_image caches NSImage and menubar_image does not retain Model/history.
+        img1 = poolpilot.mb.symbol_image('globe', 12, poolpilot.mb.C.label())
+        img2 = poolpilot.mb.symbol_image('globe', 12, poolpilot.mb.C.label())
+        self.assertIs(img1, img2)
+
+        model = poolpilot.mb.Model(now=poolpilot.mb.utcnow(), status='regular', headline=40.0,
+                                   history=[poolpilot.mb.Sample(1.0, 40.0, False, 40.0)])
+        ref = weakref.ref(model)
+        bar_img = poolpilot.mb.menubar_image(model)
+        del model
+        gc.collect()
+        self.assertIsNone(ref())
+        self.assertIsNotNone(bar_img)
+
 
 if __name__ == '__main__':
     unittest.main()
