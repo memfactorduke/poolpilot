@@ -125,3 +125,20 @@ class EventsTest(unittest.TestCase):
                           "1,000,000 tokens a day over the last 24 hours: 952,000 input (900,000 cached) and 48,000 output (12,000 reasoning) in 50 turns."))
         app.optional_token_burn()
         self.assertEqual((len(app.db.calls), "FINAL" in app.db.calls[0], "min(started_at)" in app.db.calls[0]), (1, True, True))
+
+    def test_live_burn_aggregates_in_sql_and_error_reasons_lru_is_capped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dashboard(
+                [{"turns": "100000", "input_tokens": "500000", "cached_input_tokens": "400000",
+                  "output_tokens": "100000", "reasoning_tokens": "20000"}],
+                logs=Path(tmp), live_burn_lock=Lock(), live_burn_cache=(0.0, None), open_turn_files={}, speeds_ready=True,
+            )
+            result = app.live_burn()
+            self.assertEqual((result["turns"], result["tokens"], result["per_second"], len(app.db.calls)),
+                             (100000, 600000, 2000.0, 1))
+            self.assertIn("SELECT count() AS turns, sum(input_tokens)", app.db.calls[0])
+            for i in range(mod.ERROR_REASONS_KEPT + 50):
+                app.remember_reason(f"{i:064d}", f"err {i}")
+            self.assertEqual(len(app.error_reasons), mod.ERROR_REASONS_KEPT)
+            self.assertNotIn(f"{0:064d}", app.error_reasons)
+            self.assertIn(f"{mod.ERROR_REASONS_KEPT + 49:064d}", app.error_reasons)
