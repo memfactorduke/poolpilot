@@ -45,12 +45,16 @@ let timelineLoadedAt = 0;
 let timelineRevision = 0;
 const MAX_NOTICES = 10;
 const ACTIVITY_CACHE_MAX = 20;
-const MAX_TABLE_ROWS = 100;
-const MAX_HISTORY_IDS = 200;
-const DETAIL_SECTION_MAX = 2 * 1024 * 1024;
+const VIRTUAL_WINDOW = 110;
+const VIRTUAL_MARGIN = 15;
+let traceItems = [];
+const traceVirtual = {targetId: "trace-rows", cols: 7, rowHeight: 40, measuredHeight: false, start: 0, end: 0, rendered: false};
+let historyItems = [];
+const historyVirtual = {targetId: "history-rows", cols: 5, rowHeight: 44, measuredHeight: false, start: 0, end: 0, rendered: false};
+let virtualFrame = 0;
+let detailRaw = "";
 const detailSections = new Map();
 const detailCopyTimers = new Set();
-const otherWindow = (window) => (window === "1h" ? "24h" : "1h");
 const MODEL_PREFERENCES_KEY = "poolpilot.models.preferences";
 
 function loadModelPreferences() {
@@ -150,10 +154,14 @@ function notice(message, tone = "info") {
   if (!message || notices.has(message)) return;
   const box = element("notice");
   while (notices.size >= MAX_NOTICES) {
-    const oldestKey = notices.keys().next().value;
-    const oldestItem = notices.get(oldestKey);
+    let evictKey;
+    for (const [key, existing] of notices) {
+      if (existing._tone !== "error") { evictKey = key; break; }
+    }
+    if (evictKey === undefined) evictKey = notices.keys().next().value;
+    const oldestItem = notices.get(evictKey);
     if (oldestItem?._dismiss) oldestItem._dismiss();
-    else { notices.delete(oldestKey); oldestItem?.remove?.(); }
+    else { notices.delete(evictKey); oldestItem?.remove?.(); }
   }
   let timer;
   let hovered = false;
@@ -166,6 +174,7 @@ function notice(message, tone = "info") {
   const item = h("div", {class: `toast ${tone}`, role: tone === "error" ? "alert" : "status", "aria-atomic": "true"},
     h("span", {text: message}), h("button", {class: "toast-close", type: "button", "aria-label": "Dismiss notification", onclick: dismiss}, icon("x")));
   item._dismiss = dismiss;
+  item._tone = tone;
   const expire = () => {
     clearTimeout(timer);
     if (tone !== "error" && !hovered && !item.contains(document.activeElement)) timer = setTimeout(dismiss, tone === "success" ? 4500 : 10000);
@@ -984,6 +993,7 @@ function renderRoutingChrome() {
 let wireFrame = 0;
 let wireScrollOnly = false;
 let lastHubRel = null;
+let lastDevsRel = null;
 function scheduleWires(scrollOnly = false) {
   if (!scrollOnly) wireScrollOnly = false;
   if (wireFrame) return;
@@ -992,13 +1002,18 @@ function scheduleWires(scrollOnly = false) {
     const onlyScroll = wireScrollOnly;
     wireFrame = 0;
     wireScrollOnly = false;
-    if (onlyScroll && lastHubRel) {
+    if (onlyScroll && lastHubRel && lastDevsRel) {
       const canvas = element("canvas");
       const hubEl = element("hub");
-      if (canvas && hubEl) {
+      const devsEl = element("devices");
+      if (canvas && hubEl && devsEl
+        && typeof hubEl.getBoundingClientRect === "function"
+        && typeof devsEl.getBoundingClientRect === "function") {
         const box = canvas.getBoundingClientRect();
-        const rect = hubEl.getBoundingClientRect();
-        if (Math.abs((rect.top - box.top) - lastHubRel.t) < 0.5 && Math.abs((rect.left - box.left) - lastHubRel.l) < 0.5
+        const hubRect = hubEl.getBoundingClientRect();
+        const devsRect = devsEl.getBoundingClientRect();
+        if (Math.abs((hubRect.top - box.top) - lastHubRel.t) < 0.5 && Math.abs((hubRect.left - box.left) - lastHubRel.l) < 0.5
+          && Math.abs((devsRect.top - box.top) - lastDevsRel.t) < 0.5 && Math.abs((devsRect.left - box.left) - lastDevsRel.l) < 0.5
           && Math.abs(box.width - lastHubRel.w) < 0.5 && Math.abs(box.height - lastHubRel.h) < 0.5) {
           return;
         }
@@ -1053,6 +1068,13 @@ function drawWires() {
   wires.setAttribute("viewBox", `0 0 ${box.width} ${box.height}`);
   const hub = rel(element("hub"));
   lastHubRel = {l: hub.l, t: hub.t, w: box.width, h: box.height};
+  const devsEl = element("devices");
+  if (devsEl && typeof devsEl.getBoundingClientRect === "function") {
+    const devs = rel(devsEl);
+    lastDevsRel = {l: devs.l, t: devs.t};
+  } else {
+    lastDevsRel = null;
+  }
   const known = Boolean(currentTraffic());
   const paths = [];
   const ports = [];
@@ -2151,14 +2173,124 @@ function renderHistoryChips() {
       icon(historyTokens ? "check" : "plus", "i xs"), "Include token updates"));
 }
 
-function trimRows(target, max = MAX_TABLE_ROWS) {
-  while (target.children.length > max) target.children[0].remove();
+function virtualSpacer(height, cols) {
+  const td = h("td", {colspan: cols});
+  td.style.height = `${Math.max(0, Math.round(height))}px`;
+  return h("tr", {class: "vspacer", "aria-hidden": "true", dataset: {spacer: "true"}}, td);
 }
 
-function boundSet(set, max = MAX_HISTORY_IDS) {
-  if (set.size <= max) return;
-  const iter = set.values();
-  while (set.size > max) set.delete(iter.next().value);
+function renderVirtualTable(state, items, renderItem, force = false) {
+  const target = element(state.targetId);
+  if (!target) return;
+  const total = items.length;
+  if (!total) {
+    state.start = 0;
+    state.end = 0;
+    state.rendered = false;
+    return;
+  }
+  let start = 0;
+  let end = total;
+  if (total > VIRTUAL_WINDOW) {
+    const rect = typeof target.getBoundingClientRect === "function" ? target.getBoundingClientRect() : null;
+    const viewportH = typeof window.innerHeight === "number" && window.innerHeight > 0 ? window.innerHeight : 900;
+    const rowH = Math.max(24, state.rowHeight);
+    if (rect && Number.isFinite(rect.top)) {
+      const topPx = Math.max(0, -rect.top);
+      const botPx = Math.max(0, viewportH - rect.top);
+      const firstVis = Math.max(0, Math.min(total - 1, Math.floor(topPx / rowH)));
+      const lastVis = Math.max(firstVis + 1, Math.min(total, Math.ceil(botPx / rowH)));
+      if (!force && state.rendered
+        && (state.start === 0 || firstVis >= state.start + VIRTUAL_MARGIN)
+        && (state.end === total || lastVis <= state.end - VIRTUAL_MARGIN)) {
+        return;
+      }
+      const center = Math.floor((firstVis + lastVis) / 2);
+      start = Math.max(0, Math.min(total - VIRTUAL_WINDOW, center - Math.floor(VIRTUAL_WINDOW / 2)));
+      end = Math.min(total, start + VIRTUAL_WINDOW);
+    } else {
+      start = 0;
+      end = VIRTUAL_WINDOW;
+    }
+  }
+  if (!force && state.rendered && start === state.start && end === state.end) return;
+  const nodes = [];
+  const rowH = Math.max(24, state.rowHeight);
+  if (start > 0) nodes.push(virtualSpacer(start * rowH, state.cols));
+  for (let i = start; i < end; i++) nodes.push(renderItem(items[i]));
+  if (end < total) nodes.push(virtualSpacer((total - end) * rowH, state.cols));
+  target.replaceChildren(...nodes);
+  state.start = start;
+  state.end = end;
+  state.rendered = true;
+  if (!state.measuredHeight && end > start) {
+    const firstRow = start > 0 ? nodes[1] : nodes[0];
+    const lastRow = end < total ? nodes[nodes.length - 2] : nodes[nodes.length - 1];
+    if (typeof firstRow?.getBoundingClientRect === "function" && typeof lastRow?.getBoundingClientRect === "function") {
+      const span = lastRow.getBoundingClientRect().bottom - firstRow.getBoundingClientRect().top;
+      if (span > 0) {
+        state.rowHeight = Math.max(24, span / (end - start));
+        state.measuredHeight = true;
+      }
+    }
+  }
+}
+
+function scheduleVirtualTable() {
+  if (virtualFrame) return;
+  virtualFrame = requestAnimationFrame(() => {
+    virtualFrame = 0;
+    if (page === "traces" && traceItems.length > VIRTUAL_WINDOW) renderVirtualTable(traceVirtual, traceItems, traceRow, false);
+    else if (page === "signins" && historyItems.length > VIRTUAL_WINDOW) renderVirtualTable(historyVirtual, historyItems, historyRow, false);
+  });
+}
+
+function historyRow(item) {
+  const {event, finished, actionable} = item;
+  const account = findAccount(event.account_id);
+  const [source] = SOURCES[event.source] || SOURCES.proxy;
+  const tone = eventTone(event);
+  const subs = [];
+  if (event.expires_at && event.action === "observation" && event.event !== "access_token_expired") subs.push(`Access token expires ${when(toDate(event.expires_at))}`);
+  if (event.expires_at && event.event === "started" && !finished) subs.push(`Sign-in window closes ${when(toDate(event.expires_at))}`);
+  subs.push(...signOutLines(event));
+  if (Math.abs(event.observed_at - event.occurred_at) > 30) subs.push(`Observed ${when(toDate(event.observed_at))}`);
+  // The proxy is the usual source, so only the others are named.
+  if (event.source && event.source !== "proxy") subs.push(`Via ${source}`);
+  // A routine row (a token update) is one quiet line: its detail sits in a muted column on the right on desktop and
+  // in the tooltip on a phone. Other events keep their detail as lines under the event.
+  const routine = tone === "hollow";
+  return h("tr", {dataset: {event: event.id}, class: routine ? "routine" : "", title: subs.length ? subs.join("\n") : null},
+    h("td", {class: "t", text: when(toDate(event.occurred_at))}),
+    h("td", {}, h("span", {class: "acc-cell"}, glyph(event.provider || account?.provider, "tiny"), h("span", {text: event.label || account?.label || "Account"}))),
+    h("td", {class: "ev-cell"}, h("span", {class: `evtag ${tone}`}, h("i", {class: `evd ${tone}`}), h("b", {text: historyEvent(event)})),
+      routine ? null : subs.map((text) => h("span", {class: "ev-sub", text}))),
+    h("td", {class: "det"}, routine ? subs.join(". ") : null),
+    h("td", {class: "act"}, actionable && account ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(account)}, "Sign in again") : null));
+}
+
+function clearHistoryTable() {
+  ++historyGeneration;
+  historyView.pending = null;
+  historyView.ids = new Set();
+  historyView.rowsKey = "";
+  historyView.loadedQuery = "";
+  historyItems = [];
+  historyCursor = 0;
+  historyPaged = false;
+  historyVirtual.start = 0;
+  historyVirtual.end = 0;
+  historyVirtual.rendered = false;
+  const target = element("history-rows");
+  if (target) {
+    target.replaceChildren();
+    target.removeAttribute("aria-busy");
+  }
+  const button = element("history-more");
+  if (button) {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+  }
 }
 
 function loadHistory(append) {
@@ -2180,7 +2312,7 @@ function loadHistory(append) {
     try {
       const events = await request(`/api/auth/history?${new URLSearchParams({account: historyQuery, before})}`);
       if (generation !== historyGeneration) return;
-      const rows = [];
+      const newItems = [];
       const ids = append ? new Set(historyView.ids) : new Set();
       const latestRequired = new Map();
       for (const event of events) if (event.event === "sign_in_required" && !latestRequired.has(event.account_id)) latestRequired.set(event.account_id, event.id);
@@ -2197,7 +2329,7 @@ function loadHistory(append) {
         && other.account_id === event.account_id && Math.abs(other.occurred_at - event.occurred_at) < 120 && other.expires_at === event.expires_at)).map((event) => event.id));
       let lastShown = null;
       for (const event of shown) {
-        if (rows.length >= cap) break;
+        if (newItems.length >= cap) break;
         if (ids.has(event.id)) continue;
         if (absorbed.has(event.id)) { ids.add(event.id); lastShown = event.id; continue; }
         lastShown = event.id;
@@ -2206,47 +2338,33 @@ function loadHistory(append) {
         if (["completed", "cancelled", "expired", "failed", "interrupted"].includes(event.event)) settled.add(event.account_id);
         if (event.event === "started") settled.delete(event.account_id);
         const account = findAccount(event.account_id);
-        const [source] = SOURCES[event.source] || SOURCES.proxy;
-        const tone = eventTone(event);
-        const subs = [];
-        if (event.expires_at && event.action === "observation" && event.event !== "access_token_expired") subs.push(`Access token expires ${when(toDate(event.expires_at))}`);
-        if (event.expires_at && event.event === "started" && !finished) subs.push(`Sign-in window closes ${when(toDate(event.expires_at))}`);
-        subs.push(...signOutLines(event));
-        if (Math.abs(event.observed_at - event.occurred_at) > 30) subs.push(`Observed ${when(toDate(event.observed_at))}`);
-        // The proxy is the usual source, so only the others are named.
-        if (event.source && event.source !== "proxy") subs.push(`Via ${source}`);
-        const actionable = account?.requires_sign_in && latestRequired.get(event.account_id) === event.id && SIGN_IN_PROVIDERS.includes(account.provider);
-        // A routine row (a token update) is one quiet line: its detail sits in a muted column on the right on desktop and
-        // in the tooltip on a phone. Other events keep their detail as lines under the event.
-        const routine = tone === "hollow";
-        rows.push(h("tr", {dataset: {event: event.id}, class: routine ? "routine" : "", title: subs.length ? subs.join("\n") : null},
-          h("td", {class: "t", text: when(toDate(event.occurred_at))}),
-          h("td", {}, h("span", {class: "acc-cell"}, glyph(event.provider || account?.provider, "tiny"), h("span", {text: event.label || account?.label || "Account"}))),
-          h("td", {class: "ev-cell"}, h("span", {class: `evtag ${tone}`}, h("i", {class: `evd ${tone}`}), h("b", {text: historyEvent(event)})),
-            routine ? null : subs.map((text) => h("span", {class: "ev-sub", text}))),
-          h("td", {class: "det"}, routine ? subs.join(". ") : null),
-          h("td", {class: "act"}, actionable ? h("button", {class: "btn sm primary", type: "button", onclick: () => openSignIn(account)}, "Sign in again") : null)));
+        const actionable = Boolean(account?.requires_sign_in && latestRequired.get(event.account_id) === event.id && SIGN_IN_PROVIDERS.includes(account.provider));
+        newItems.push({event, finished, actionable});
       }
-      const capped = rows.length >= cap && lastShown !== null;
+      const capped = newItems.length >= cap && lastShown !== null;
       historyCursor = capped ? lastShown : events.length ? events.at(-1).id : before;
       historyPaged = Boolean(append);
-      boundSet(ids, MAX_HISTORY_IDS);
       historyView.ids = ids;
       historyView.loadedQuery = query;
-      if (!append && !shown.length) {
-        rows.push(h("tr", {dataset: {empty: "true"}}, h("td", {class: "empty", colspan: 5, text: events.length
+      if (!append && !newItems.length) {
+        historyItems = [];
+        historyVirtual.start = 0;
+        historyVirtual.end = 0;
+        historyVirtual.rendered = false;
+        target.replaceChildren(h("tr", {dataset: {empty: "true"}}, h("td", {class: "empty", colspan: 5, text: events.length
           ? "Only token updates on this page. Choose Include token updates under Show to see them." : "No sign-in events recorded yet."})));
-      }
-      if (append) {
-        if (rows.length) target.querySelector("[data-empty]")?.remove();
-        target.append(...rows);
-        trimRows(target, MAX_TABLE_ROWS);
-      } else if (key !== historyView.rowsKey) {
-        target.replaceChildren(...rows.slice(0, MAX_TABLE_ROWS));
+      } else if (append) {
+        if (newItems.length) {
+          historyItems.push(...newItems);
+          renderVirtualTable(historyVirtual, historyItems, historyRow, true);
+        }
+      } else if (key !== historyView.rowsKey || !historyVirtual.rendered) {
+        historyItems = newItems;
+        renderVirtualTable(historyVirtual, historyItems, historyRow, true);
       }
       historyView.rowsKey = append ? "" : key;
       button.hidden = !capped && events.length < 50;
-      element("history-status").textContent = `${plural(target.querySelectorAll("tr[data-event]").length, "event")} shown${button.hidden ? "." : ". Earlier activity is available."}`;
+      element("history-status").textContent = `${plural(historyItems.length, "event")} shown${button.hidden ? "." : ". Earlier activity is available."}`;
     } catch (error) {
       if (generation !== historyGeneration) return;
       element("history-status").textContent = `Could not load ${append ? "earlier " : ""}activity. Try again.`;
@@ -2506,6 +2624,21 @@ function scheduleTraceSearch() {
   }, 250);
 }
 
+function clearTraceTable() {
+  clearTimeout(traceFilterTimer);
+  traceFilterTimer = null;
+  ++traceGeneration;
+  traceItems = [];
+  traceCursor = "";
+  tracePages = 0;
+  traceQuery = null;
+  traceVirtual.start = 0;
+  traceVirtual.end = 0;
+  traceVirtual.rendered = false;
+  element("trace-rows")?.replaceChildren();
+  setTraceLoading(false);
+}
+
 async function loadTraces(append, quiet) {
   clearTimeout(traceFilterTimer);
   traceFilterTimer = null;
@@ -2527,12 +2660,21 @@ async function loadTraces(append, quiet) {
   try {
     const rows = await request(`/api/traces?${new URLSearchParams({...traceQuery, before: traceCursor})}`);
     if (generation !== traceGeneration) return;
-    if (!append) target.replaceChildren();
-    target.append(...rows.map(traceRow));
-    trimRows(target, MAX_TABLE_ROWS);
+    if (!append) {
+      traceItems = rows.slice();
+      traceVirtual.start = 0;
+      traceVirtual.end = 0;
+      traceVirtual.rendered = false;
+    } else if (rows.length) {
+      traceItems.push(...rows);
+    }
+    if (!traceItems.length) {
+      target.replaceChildren(h("tr", {}, h("td", {class: "empty", colspan: 7, text: traceEmptyMessage()})));
+    } else {
+      renderVirtualTable(traceVirtual, traceItems, traceRow, true);
+    }
     tracePages += 1;
     if (rows.length) traceCursor = rows.at(-1).trace_id;
-    if (!append && !rows.length) target.append(h("tr", {}, h("td", {class: "empty", colspan: 7, text: traceEmptyMessage()})));
     more.hidden = rows.length < 50;
     if (table) table.scrollTop = append ? scrollTop : 0;
     if (focusedTrace) target.querySelector(`tr[data-trace="${focusedTrace}"]`)?.focus({preventScroll: true});
@@ -2541,6 +2683,10 @@ async function loadTraces(append, quiet) {
     notice(error);
     // A failed "Load more" keeps the rows already shown; a failed fresh load says why in the table.
     if (!append) {
+      traceItems = [];
+      traceVirtual.start = 0;
+      traceVirtual.end = 0;
+      traceVirtual.rendered = false;
       target.replaceChildren(h("tr", {}, h("td", {class: "empty trace-error", colspan: 7, text: error.message})));
       more.hidden = true;
     }
@@ -2554,10 +2700,21 @@ async function loadTraces(append, quiet) {
   }
 }
 
-function traceSections(text) {
+function isSpaceCode(code) {
+  return code === 32 || code === 10 || code === 13 || code === 9 || code === 12 || code === 11 || code === 160
+    || (code > 160 && /\s/.test(String.fromCharCode(code)));
+}
+
+function traceSectionRanges(text) {
   const found = [...text.matchAll(/^=== (.+?) ===\r?$/gm)];
-  if (!found.length) return [["Trace", text]];
-  return found.map((match, index) => [match[1], text.slice(match.index + match[0].length, index + 1 < found.length ? found[index + 1].index : text.length).replace(/^\r?\n+|\s+$/g, "")]);
+  if (!found.length) return [["Trace", 0, text.length]];
+  return found.map((match, index) => {
+    let start = match.index + match[0].length;
+    let end = index + 1 < found.length ? found[index + 1].index : text.length;
+    while (start < end && (text.charCodeAt(start) === 10 || text.charCodeAt(start) === 13)) start++;
+    while (end > start && isSpaceCode(text.charCodeAt(end - 1))) end--;
+    return [match[1], start, end];
+  });
 }
 
 // Bodies first; transport metadata last and folded away.
@@ -2573,6 +2730,7 @@ function sectionRank(title) {
 const SECTION_LIMIT = 200000;
 
 function clearDetailBody() {
+  detailRaw = "";
   detailSections.clear();
   for (const timer of detailCopyTimers) clearTimeout(timer);
   detailCopyTimers.clear();
@@ -2581,18 +2739,18 @@ function clearDetailBody() {
   element("detail-meta")?.replaceChildren();
 }
 
-function sectionBlock(index, title, content, folded) {
-  const totalLength = content.length;
-  const bounded = totalLength > DETAIL_SECTION_MAX ? `${content.slice(0, DETAIL_SECTION_MAX)}\n… (truncated at 2 MB)` : content;
-  const truncated = bounded.length > SECTION_LIMIT;
-  const pre = h("pre", {tabindex: "0", text: truncated ? `${bounded.slice(0, SECTION_LIMIT)}\n…` : bounded});
-  if (truncated) detailSections.set(index, bounded);
+function sectionBlock(index, title, start, end, folded) {
+  const totalLength = Math.max(0, end - start);
+  const truncated = totalLength > SECTION_LIMIT;
+  const pre = h("pre", {tabindex: "0", text: truncated ? `${detailRaw.slice(start, start + SECTION_LIMIT)}\n…` : detailRaw.slice(start, end)});
+  detailSections.set(index, {start, end});
   const copy = h("button", {class: "btn ghost icon sm copy-sec", type: "button", "aria-label": `Copy ${title.toLowerCase()}`, title: "Copy"}, icon("copy", "i xs"));
   let copyTimer;
   copy.addEventListener("click", async (event) => {
     event.preventDefault();
     try {
-      const fullText = detailSections.get(index) ?? pre.textContent;
+      const range = detailSections.get(index);
+      const fullText = range ? detailRaw.slice(range.start, range.end) : pre.textContent;
       await navigator.clipboard.writeText(fullText);
       if (copyTimer) { clearTimeout(copyTimer); detailCopyTimers.delete(copyTimer); }
       copy.replaceChildren(icon("check", "i xs"));
@@ -2610,11 +2768,8 @@ function sectionBlock(index, title, content, folded) {
   });
   const expand = truncated ? h("button", {class: "btn sm", type: "button", onclick: (event) => {
     event.preventDefault();
-    const fullText = detailSections.get(index);
-    if (fullText !== undefined) {
-      pre.textContent = fullText;
-      detailSections.delete(index);
-    }
+    const range = detailSections.get(index);
+    if (range) pre.textContent = detailRaw.slice(range.start, range.end);
     expand.remove();
   }}, "Show all") : null;
   const name = title.toLowerCase().replace(/^api /, "upstream ").replace(/^\w/, (letter) => letter.toUpperCase());
@@ -2662,11 +2817,11 @@ async function showDetail(row, trigger = document.activeElement) {
   try {
     const trace = await request(`/api/traces/${encodeURIComponent(row.trace_id)}`);
     if (generation !== detailGeneration || !element("detail").classList.contains("open")) return;
-    const raw = String(trace.trace ?? "");
+    detailRaw = String(trace.trace ?? "");
     trace.trace = "";
-    const sections = traceSections(raw).map((section, index) => [...section, index])
-      .sort((a, b) => sectionRank(a[0]) - sectionRank(b[0]) || a[2] - b[2]);
-    const blocks = sections.map(([title, content], index) => sectionBlock(index, title, content, sectionRank(title) >= 3));
+    const sections = traceSectionRanges(detailRaw).map((section, index) => [...section, index])
+      .sort((a, b) => sectionRank(a[0]) - sectionRank(b[0]) || a[3] - b[3]);
+    const blocks = sections.map(([title, start, end], index) => sectionBlock(index, title, start, end, sectionRank(title) >= 3));
     sections.length = 0;
     body.replaceChildren(...[note, ...blocks].filter(Boolean));
     element("detail").removeAttribute("aria-busy");
@@ -2771,6 +2926,8 @@ function selectPage(name) {
   }
   if (page !== "pool" && selectedAccount) closeInspector();
   if (page !== "traces") closeDetail();
+  if (changed && previous === "traces") clearTraceTable();
+  if (changed && previous === "signins") clearHistoryTable();
   if (changed) { closeIssues(); modelView.kept.clear(); }
   if (snapshot) renderPage();
   // The first page opens at the top, title visible, whatever the URL's hash would scroll to.
@@ -2789,24 +2946,27 @@ function selectPage(name) {
 }
 
 async function loadTraffic() {
-  const active = page === "traces" ? "1h" : routingWindow;
-  const inactive = otherWindow(active);
-  if (!trafficReads.has(active)) {
-    const read = request(`/api/routing?window=${active}`).finally(() => trafficReads.delete(active));
-    trafficReads.set(active, read);
-  }
-  try {
-    const data = await trafficReads.get(active);
-    traffic[active] = data;
-    traffic[inactive] = null;
-    if (data.hub_device) hubDeviceName = data.hub_device;
-    routingFailed = false;
-    routingFailedSince = null;
-  } catch {
-    traffic[active] = null;
-    if (!routingFailed) routingFailedSince = new Date();
-    routingFailed = true;
-  }
+  const windows = [...new Set(["1h", routingWindow])];
+  const results = await Promise.allSettled(windows.map((window) => {
+    if (!trafficReads.has(window)) {
+      const read = request(`/api/routing?window=${window}`).finally(() => trafficReads.delete(window));
+      trafficReads.set(window, read);
+    }
+    return trafficReads.get(window);
+  }));
+  let failed = false;
+  results.forEach((result, index) => {
+    if (result.status === "fulfilled") {
+      traffic[windows[index]] = result.value;
+      if (result.value.hub_device) hubDeviceName = result.value.hub_device;
+    } else {
+      traffic[windows[index]] = null;
+      failed = true;
+    }
+  });
+  if (failed && !routingFailed) routingFailedSince = new Date();
+  if (!failed) routingFailedSince = null;
+  routingFailed = failed;
 }
 
 // Renders as soon as the status lands; traffic and stats follow in a second render. `statusOnly` skips them.
@@ -2876,7 +3036,6 @@ element("window-seg").addEventListener("click", (event) => {
       traffic[window] = data;
       if (data.hub_device) hubDeviceName = data.hub_device;
       if (routingWindow === window) {
-        traffic[otherWindow(window)] = null;
         routingFailed = false;
         routingFailedSince = null;
       }
@@ -3054,8 +3213,17 @@ window.addEventListener("offline", () => {
   if (snapshot) renderPage(); else renderHeader();
 });
 new ResizeObserver(scheduleWires).observe(element("canvas"));
-// The hub and devices stay beside the accounts as the page scrolls, so their wires follow.
-window.addEventListener("scroll", () => { if (page === "pool") scheduleWires(true); }, {passive: true});
+// The hub and devices stay beside the accounts as the page scrolls, so their wires follow;
+// virtualized trace and sign-in tables also update their rendered DOM slice on scroll.
+window.addEventListener("scroll", () => {
+  if (page === "pool") scheduleWires(true);
+  else if (page === "traces" || page === "signins") scheduleVirtualTable();
+}, {passive: true});
+window.addEventListener("resize", () => {
+  traceVirtual.measuredHeight = false;
+  historyVirtual.measuredHeight = false;
+  if (page === "traces" || page === "signins") scheduleVirtualTable();
+}, {passive: true});
 document.addEventListener("pointerdown", (event) => {
   if (inspectorMoreOpen && !event.target.closest?.("#inspector .more")) {
     inspectorMoreOpen = false;

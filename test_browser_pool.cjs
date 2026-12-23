@@ -14,6 +14,7 @@ run(`
   ]};
   traffic['1h'] = {total:5,accounts:[],clients:[],edges:[]};
   activityCache.set('work',{at:Date.now(),events:[]});
+  const origScheduleWires = scheduleWires;
   scheduleWires = notice = () => {}; renderPage = () => renderInspector();
 `);
 
@@ -83,6 +84,13 @@ runTest(async () => {
   assert.equal(run('routingFailed'), true);
   await sw('24h'); reqs.shift().resolve({total:24,accounts:[],clients:[]}); await flush();
   assert.equal(app.rt.total, 24);
+  // Switching back to 1h uses the cached window immediately with zero extra network request.
+  await sw('1h');
+  assert.equal(reqs.length, 0);
+  assert.equal(app.rt.total, 5);
+  await sw('24h');
+  assert.equal(reqs.length, 0);
+  assert.equal(app.rt.total, 24);
 
   // Mobile wire highlight
   const card = new Element(), client = new Element();
@@ -142,4 +150,23 @@ runTest(async () => {
   run('selectedAccount = "main"; renderInspector()');
   assert.equal(el('inspector-main-fable-reset').disabled, true);
   assert.match(el('inspector-main-fable-reset').textContent, /nothing to refill/);
+
+  // Sticky wire scroll optimization tracks both #hub and #devices so right-hand wires never detach
+  let devsTop = 20, draws = 0;
+  app.el('canvas').getBoundingClientRect = () => ({left: 0, right: 800, top: 0, bottom: 600, width: 800, height: 600});
+  app.el('hub').getBoundingClientRect = () => ({left: 300, right: 500, top: 20, bottom: 220});
+  app.el('devices').getBoundingClientRect = () => ({left: 600, right: 780, top: devsTop, bottom: devsTop + 120});
+  const realDraw = app.drawWires;
+  app.drawWires();
+  app.drawWires = () => { draws++; realDraw(); };
+  app.run('scheduleWires = origScheduleWires;');
+  // Unchanged hub and devices skips redraw on scrollOnly=true
+  app.run('scheduleWires(true)');
+  for (const [id, cb] of [...app.frames.entries()]) { app.frames.delete(id); cb(); }
+  assert.equal(draws, 0);
+  // Moving only #devices (hub stopped at bottom of sticky range) triggers redraw
+  devsTop = 60;
+  app.run('scheduleWires(true)');
+  for (const [id, cb] of [...app.frames.entries()]) { app.frames.delete(id); cb(); }
+  assert.equal(draws, 1);
 });

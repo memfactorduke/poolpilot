@@ -39,11 +39,16 @@ def backup(path, keep=2):
                 entry for entry in path.parent.iterdir()
                 if entry.name.startswith(prefix) and not entry.is_dir()
             )
-            for stale in backups[:-keep] if keep else backups:
-                try:
-                    stale.unlink()
-                except OSError:
-                    pass
+            if backups:
+                # Always preserve backups[0] (the original pre-PoolPilot config) plus the latest `keep` backups.
+                kept = {backups[0], *backups[-keep:]} if keep else {backups[0]}
+                for stale in backups:
+                    if stale in kept:
+                        continue
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
 
 
 DISCOVERY_FEATURE = "api_key_model_discovery"

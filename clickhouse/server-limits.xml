@@ -1,14 +1,14 @@
 <clickhouse>
   <!-- Mount into /etc/clickhouse-server/config.d/server-limits.xml (and mount user-limits.xml into users.d/).
-       Tightly bounded to 512 MiB so the Colima VM can drop from 4 GiB to <=1 GiB RAM. -->
-  <max_server_memory_usage>536870912</max_server_memory_usage>
+       Bounded to 768 MiB so idle + a single ZSTD(9) merge + interactive queries stay comfortably inside cap. -->
+  <max_server_memory_usage>805306368</max_server_memory_usage>
   <mark_cache_size>16777216</mark_cache_size>
   <index_mark_cache_size>4194304</index_mark_cache_size>
   <!-- Disable uncompressed and mmap caches on RAM-constrained hosts; the OS page cache handles hot pages. -->
   <uncompressed_cache_size>0</uncompressed_cache_size>
   <mmap_cache_size>0</mmap_cache_size>
-  <!-- Limit background merge/schedule concurrency and active queries to prevent memory spikes. -->
-  <background_pool_size>2</background_pool_size>
+  <!-- Serialize background merges (1 thread) so concurrent ZSTD(9) merges cannot stack in RAM. -->
+  <background_pool_size>1</background_pool_size>
   <background_schedule_pool_size>4</background_schedule_pool_size>
   <max_concurrent_queries>16</max_concurrent_queries>
   <merge_tree>

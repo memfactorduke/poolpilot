@@ -4,7 +4,7 @@
        ignores <profiles> placed under config.d). -->
   <profiles>
     <default>
-      <!-- Cap any single query to 256 MiB inside the 512 MiB server budget. -->
+      <!-- Cap any single query to 256 MiB inside the 768 MiB server budget. -->
       <max_memory_usage>268435456</max_memory_usage>
       <!-- Spill GROUP BY and ORDER BY to disk past 64 MiB (well under half of max_memory_usage). -->
       <max_bytes_before_external_group_by>67108864</max_bytes_before_external_group_by>

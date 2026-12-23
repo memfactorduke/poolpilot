@@ -49,6 +49,8 @@ import sys
 import tempfile
 import threading
 import time
+from array import array
+from bisect import bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass, field
 try:
@@ -186,12 +188,8 @@ COUNTDOWN_EVERY_S = 30       # how often countdown labels refresh while the popo
 TOAST_S = 8                  # how long an action's feedback replaces the header subtitle
 REOPEN_GUARD_S = 0.35        # a click this soon after the popover closed is the click that closed it
 KEY_ESCAPE = 53              # kVK_Escape: closes the popover
-HISTORY_TAIL_BYTES = 1 << 20 # read at most the last 1 MiB of history.jsonl
-HISTORY_MAX_BUCKETS = 288    # bounded in-memory ring across the 8-day window
+HISTORY_TAIL_BYTES = 2 << 20 # read at most the last 2 MiB of history.jsonl (covers >8 days of 1-min samples)
 HISTORY_RETENTION_S = 8 * 86400
-HISTORY_RECENT_WINDOW_S = 24 * 3600
-HISTORY_RECENT_BUCKET_S = 600
-HISTORY_OLDER_BUCKET_S = 4500
 PACE_WINDOW_S = 6 * 3600     # the pace slope looks at the last 6 h of history
 PACE_MIN_RISING_S = 30 * 60  # ... and needs at least 30 min of non-dropping samples
 MIN_CHART_SAMPLES = 3        # fewer than this in the range shows "Collecting history…"
@@ -430,6 +428,137 @@ class Sample:
 def sample_value(s: Sample, mode: str) -> float | None:
     """What the headline was at this sample, for headline mode `mode` (all | regular), as used %."""
     return s.all if mode == 'all' else s.used
+
+
+class SampleStore:
+    """Compact lossless parallel-array storage for 1-minute history samples.
+
+    Stores timestamps and percentages in array('d') (NaN encodes None) plus reserve/spending flags in
+    bytearray (~25 B/sample, <=281 KiB for a full 8-day window of 11,520 samples) with zero loss of
+    resolution or IEEE-754 precision.
+    """
+    __slots__ = ('_t', '_used', '_all', '_flags')
+
+    def __init__(self, samples=()):
+        self._t = array('d')
+        self._used = array('d')
+        self._all = array('d')
+        self._flags = bytearray()
+        if samples:
+            self.extend(samples)
+
+    def __len__(self) -> int:
+        return len(self._t)
+
+    def __bool__(self) -> bool:
+        return bool(self._t)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            out = SampleStore()
+            out._t = self._t[index]
+            out._used = self._used[index]
+            out._all = self._all[index]
+            out._flags = self._flags[index]
+            return out
+        t = self._t[index]
+        u = self._used[index]
+        a = self._all[index]
+        fl = self._flags[index]
+        return Sample(t, None if math.isnan(u) else u, bool(fl & 1),
+                      None if math.isnan(a) else a, bool(fl & 2))
+
+    def __iter__(self):
+        t_arr, u_arr, a_arr, fl_arr = self._t, self._used, self._all, self._flags
+        isnan = math.isnan
+        for i in range(len(t_arr)):
+            u = u_arr[i]
+            a = a_arr[i]
+            fl = fl_arr[i]
+            yield Sample(t_arr[i], None if isnan(u) else u, bool(fl & 1),
+                         None if isnan(a) else a, bool(fl & 2))
+
+    def append_values(self, t: float, used: float | None, reserve: bool,
+                      all_used: float | None = None, spending: bool = False) -> None:
+        self._t.append(t)
+        self._used.append(math.nan if used is None else used)
+        self._all.append(math.nan if all_used is None else all_used)
+        self._flags.append((1 if reserve else 0) | (2 if spending else 0))
+
+    def append(self, sample: Sample) -> None:
+        self.append_values(sample.t, sample.used, sample.reserve, sample.all, sample.spending)
+
+    def extend(self, samples) -> None:
+        if isinstance(samples, SampleStore):
+            self._t.extend(samples._t)
+            self._used.extend(samples._used)
+            self._all.extend(samples._all)
+            self._flags.extend(samples._flags)
+            return
+        for s in samples:
+            self.append(s)
+
+    def sort_by_time(self) -> None:
+        n = len(self._t)
+        if n < 2:
+            return
+        t_arr = self._t
+        if all(t_arr[i] <= t_arr[i + 1] for i in range(n - 1)):
+            return
+        order = sorted(range(n), key=t_arr.__getitem__)
+        self._t = array('d', (t_arr[i] for i in order))
+        self._used = array('d', (self._used[i] for i in order))
+        self._all = array('d', (self._all[i] for i in order))
+        self._flags = bytearray(self._flags[i] for i in order)
+
+    def prune_older_than(self, cutoff: float) -> None:
+        n = len(self._t)
+        if not n:
+            return
+        t_arr = self._t
+        if t_arr[0] > cutoff:
+            return
+        if n == 1 or all(t_arr[i] <= t_arr[i + 1] for i in range(n - 1)):
+            idx = bisect_right(t_arr, cutoff)
+            if idx:
+                del self._t[:idx]
+                del self._used[:idx]
+                del self._all[:idx]
+                del self._flags[:idx]
+            return
+        keep = [i for i in range(n) if t_arr[i] > cutoff]
+        self._t = array('d', (t_arr[i] for i in keep))
+        self._used = array('d', (self._used[i] for i in keep))
+        self._all = array('d', (self._all[i] for i in keep))
+        self._flags = bytearray(self._flags[i] for i in keep)
+
+    def last_t(self) -> float | None:
+        return self._t[-1] if self._t else None
+
+    def memory_bytes(self) -> int:
+        return (self._t.buffer_info()[1] * self._t.itemsize
+                + self._used.buffer_info()[1] * self._used.itemsize
+                + self._all.buffer_info()[1] * self._all.itemsize
+                + len(self._flags))
+
+    def iter_values(self, mode: str):
+        t_arr = self._t
+        v_arr = self._all if mode == 'all' else self._used
+        a_arr = self._all
+        fl_arr = self._flags
+        isnan = math.isnan
+        for i in range(len(t_arr)):
+            v = v_arr[i]
+            if isnan(v):
+                continue
+            a = a_arr[i]
+            alarm = bool(fl_arr[i]) or (not isnan(a) and a >= 100)
+            yield t_arr[i], v, alarm
+
+    def count_values(self, mode: str) -> int:
+        v_arr = self._all if mode == 'all' else self._used
+        isnan = math.isnan
+        return sum(1 for v in v_arr if not isnan(v))
 
 
 @dataclass
@@ -691,7 +820,7 @@ class DataSource:
         self.raw: dict | None = None
         self.problem = NO_FILE
         self.status_mtime: dt.datetime | None = None   # when the copy in self.raw was written
-        self.history: list[Sample] = []
+        self.history: SampleStore = SampleStore()
         self._status_ns = None
         self._history_ns = None
         self._history_ino = None
@@ -726,7 +855,7 @@ class DataSource:
         hs = self._history_stat(self.history_path)
         if hs is None:
             if force or self._history_ns is not None or self.history:
-                self.history = []
+                self.history = SampleStore()
                 self._history_ns = None
                 self._history_ino = None
                 self._history_offset = 0
@@ -739,11 +868,14 @@ class DataSource:
         alarm_key = getattr(ui, 'history_alarm_key', None) if ui else None
         if not force and ino == self._history_ino and size > self._history_offset:
             # Fast O(1) incremental read for append-only history updates.
-            added, new_offset = _read_history_delta(self.history_path, self._history_offset, alarm_key)
+            prev_last = self.history.last_t()
+            added, new_offset = _read_history_delta(self.history_path, self._history_offset, alarm_key, self.history)
             if added:
-                self.history.extend(added)
-                if len(self.history) > HISTORY_MAX_BUCKETS:
-                    self.history = compact_samples(self.history)
+                if (prev_last is not None and self.history._t[-added] < prev_last) or added > 1:
+                    self.history.sort_by_time()
+                latest = self.history.last_t()
+                if latest is not None:
+                    self.history.prune_older_than(latest - HISTORY_RETENTION_S)
             self._history_ns = mtime_ns
             self._history_offset = new_offset
             changed = True
@@ -777,7 +909,7 @@ class DataSource:
 # 4. History, pace and the chart series
 # ══════════════════════════════════════════════════════════════════════════════════════════════════════
 
-def _parse_history_line(raw_line: bytes | str, alarm_key: str | None = None) -> Sample | None:
+def _parse_history_values(raw_line: bytes | str, alarm_key: str | None = None):
     try:
         d = json.loads(raw_line)
     except ValueError:
@@ -786,46 +918,20 @@ def _parse_history_line(raw_line: bytes | str, alarm_key: str | None = None) -> 
     t = parse_time(d.get('t'))
     if t is None:
         return None
-    return Sample(t.timestamp(), clamp_pct(as_num(d.get('used'))), d.get('reserve') is True,
-                  clamp_pct(as_num(d.get('all'))),
-                  spending=bool(alarm_key) and d.get(alarm_key) is True)
+    return (t.timestamp(), clamp_pct(as_num(d.get('used'))), d.get('reserve') is True,
+            clamp_pct(as_num(d.get('all'))), bool(alarm_key) and d.get(alarm_key) is True)
 
 
-def compact_samples(samples: list[Sample], now_t: float | None = None) -> list[Sample]:
-    """Keep a bounded 288-bucket ring across the 8-day window (10-min recent 24h + 75-min older 7d)."""
-    if not samples:
-        return []
-    latest = max(s.t for s in samples) if now_t is None else now_t
-    cutoff = latest - HISTORY_RETENTION_S
-    kept = [s for s in samples if s.t > cutoff]
-    if len(kept) <= HISTORY_MAX_BUCKETS:
-        kept.sort(key=lambda s: s.t)
-        return kept
-    recent_cutoff = latest - HISTORY_RECENT_WINDOW_S
-    older_buckets: dict[int, Sample] = {}
-    recent_buckets: dict[int, Sample] = {}
-    for s in kept:
-        if s.t < recent_cutoff:
-            key = int(s.t // HISTORY_OLDER_BUCKET_S)
-            target = older_buckets
-        else:
-            key = int(s.t // HISTORY_RECENT_BUCKET_S)
-            target = recent_buckets
-        prev = target.get(key)
-        if prev is None or s.t >= prev.t:
-            if prev is not None and ((prev.reserve and not s.reserve) or (prev.spending and not s.spending)):
-                s = Sample(s.t, s.used, s.reserve or prev.reserve, s.all, s.spending or prev.spending)
-            target[key] = s
-        elif (s.reserve and not prev.reserve) or (s.spending and not prev.spending):
-            target[key] = Sample(prev.t, prev.used, prev.reserve or s.reserve, prev.all, prev.spending or s.spending)
-    merged = sorted((*older_buckets.values(), *recent_buckets.values()), key=lambda s: s.t)
-    return merged[-HISTORY_MAX_BUCKETS:]
+def _parse_history_line(raw_line: bytes | str, alarm_key: str | None = None) -> Sample | None:
+    vals = _parse_history_values(raw_line, alarm_key)
+    return Sample(*vals) if vals is not None else None
 
 
-def _read_history_delta(path: Path | None, offset: int, alarm_key: str | None = None) -> tuple[list[Sample], int]:
+def _read_history_delta(path: Path | None, offset: int, alarm_key: str | None = None,
+                        store: SampleStore | None = None) -> tuple[int, int]:
     if not path:
-        return [], offset
-    out: list[Sample] = []
+        return 0, offset
+    added = 0
     pos = offset
     try:
         with open(path, 'rb') as f:
@@ -837,18 +943,20 @@ def _read_history_delta(path: Path | None, offset: int, alarm_key: str | None = 
                 if not line.endswith(b'\n'):
                     break  # partial line still being written
                 pos = f.tell()
-                sample = _parse_history_line(line, alarm_key)
-                if sample is not None:
-                    out.append(sample)
+                vals = _parse_history_values(line, alarm_key)
+                if vals is not None:
+                    if store is not None:
+                        store.append_values(*vals)
+                    added += 1
     except OSError:
-        return [], offset
-    return out, pos
+        return 0, offset
+    return added, pos
 
 
-def _load_history_with_offset(path: Path | None, alarm_key: str | None = None) -> tuple[list[Sample], int]:
+def _load_history_with_offset(path: Path | None, alarm_key: str | None = None) -> tuple[SampleStore, int]:
+    store = SampleStore()
     if not path:
-        return [], 0
-    out: list[Sample] = []
+        return store, 0
     pos = 0
     try:
         with open(path, 'rb') as f:
@@ -862,20 +970,22 @@ def _load_history_with_offset(path: Path | None, alarm_key: str | None = None) -
                 line = f.readline()
                 if not line:
                     break
-                if not line.endswith(b'\n') and f.tell() < size:
-                    break
+                vals = _parse_history_values(line, alarm_key)
+                if vals is None and not line.endswith(b'\n'):
+                    break  # partial line still being written at EOF
                 pos = f.tell()
-                sample = _parse_history_line(line, alarm_key)
-                if sample is not None:
-                    out.append(sample)
-                    if len(out) >= HISTORY_MAX_BUCKETS * 2:
-                        out = compact_samples(out)
+                if vals is not None:
+                    store.append_values(*vals)
     except OSError:
-        return [], 0
-    return compact_samples(out), pos
+        return SampleStore(), 0
+    store.sort_by_time()
+    latest = store.last_t()
+    if latest is not None:
+        store.prune_older_than(latest - HISTORY_RETENTION_S)
+    return store, pos
 
 
-def load_history(path: Path | None, alarm_key: str | None = None) -> list[Sample]:
+def load_history(path: Path | None, alarm_key: str | None = None) -> SampleStore:
     """history.jsonl lines: {t, used, all, reserve, seats{label: week_used}}. Bad lines are skipped. alarm_key: an
     add-on pool's per-sample flag for paid use (PoolUI.history_alarm_key)."""
     samples, _ = _load_history_with_offset(path, alarm_key)
@@ -902,8 +1012,12 @@ def pace_text(m: Model) -> str | None:
     if m.status not in covered or m.headline is None or m.headline >= 99.5:
         return None
     now = m.now.timestamp()
-    pts = [(s.t, v) for s in m.history
-           if (v := sample_value(s, m.headline_mode)) is not None and now - PACE_WINDOW_S <= s.t <= now + 300]
+    if isinstance(m.history, SampleStore):
+        pts = [(t, v) for t, v, _ in m.history.iter_values(m.headline_mode)
+               if now - PACE_WINDOW_S <= t <= now + 300]
+    else:
+        pts = [(s.t, v) for s in m.history
+               if (v := sample_value(s, m.headline_mode)) is not None and now - PACE_WINDOW_S <= s.t <= now + 300]
     if len(pts) < 2:
         return None
     rise = rising_s = 0.0
@@ -944,8 +1058,11 @@ def chart_data(m: Model, range_key: str) -> ChartData:
     span_s, _, bucket_s, _ = RANGES.get(range_key, RANGES['24h'])
     t1 = m.now.timestamp()
     t0 = t1 - span_s
-    series = [(s.t, v, s.alarm) for s in m.history
-              if (v := sample_value(s, m.headline_mode)) is not None and s.t <= t1 + 300]
+    if isinstance(m.history, SampleStore):
+        series = [(t, v, a) for t, v, a in m.history.iter_values(m.headline_mode) if t <= t1 + 300]
+    else:
+        series = [(s.t, v, s.alarm) for s in m.history
+                  if (v := sample_value(s, m.headline_mode)) is not None and s.t <= t1 + 300]
     rows = [(t, m.shown(v), a) for t, v, a in series]
     inside = [r for r in rows if r[0] >= t0]
     before = [r for r in rows if r[0] < t0][-1:]   # lets the line enter from the left edge
@@ -1718,6 +1835,8 @@ def app_mark(pool: str):
             image = build_mark(pool, key[0])
         except Exception as e:  # noqa: BLE001 - a broken icon file must not take the menu bar down
             mark_note(pool, f'could not make it from {key[0]}', str(e))
+    if entry is not None and entry[2] is not None and entry[2] is not image:
+        _MARK_IMAGE_CACHE.clear()
     _MARKS[pool] = [now, key if image is not None else None, image]
     return image
 
@@ -2085,7 +2204,8 @@ class PopoverLayout:
         self.tips: dict = {}         # key -> tooltip
         self.height = 0.0
         self.scroll_span: tuple[float, float] | None = None   # (top, bottom) of the seat rows
-        self.samples = sum(1 for s in m.history if sample_value(s, m.headline_mode) is not None)
+        self.samples = (m.history.count_values(m.headline_mode) if isinstance(m.history, SampleStore)
+                        else sum(1 for s in m.history if sample_value(s, m.headline_mode) is not None))
 
     # -- plumbing ------------------------------------------------------------------------------------
     def add(self, fn, *args, **kwargs):
