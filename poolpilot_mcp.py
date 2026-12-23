@@ -15,14 +15,15 @@ Every request and every hub call is logged to stderr as one JSON line, with its 
 failure, the underlying error. A bot that only sees "fetch failed" can be matched against this log: no line means
 its request never arrived; a "hub" line with an error means the hub leg failed.
 """
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hmac
 import http.client
 import json
 import os
 import sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Lock
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import BoundedSemaphore, Lock
 import time
 import urllib.error
 import urllib.request
@@ -31,6 +32,20 @@ from pathlib import Path
 PROTOCOL = "2025-06-18"
 URL = os.environ.get("POOLPILOT_URL", "https://openclaws-mac-mini.tailc90c8f.ts.net:8319").rstrip("/")
 HUB_TIMEOUT = 20
+MAX_BATCH = 16
+MAX_WORKERS = 32
+MAX_QUEUED = 64
+SOCKET_TIMEOUT = 15.0
+
+_key_cache_lock = Lock()
+_key_cache = None  # (expanded_path, mtime_ns, size, text)
+_BUSY_BODY = b'{"error": "Server busy."}'
+_BUSY_RESPONSE = (
+    b"HTTP/1.1 503 Service Unavailable\r\n"
+    b"Content-Type: application/json\r\n"
+    b"Content-Length: " + str(len(_BUSY_BODY)).encode("ascii") + b"\r\n"
+    b"Connection: close\r\n\r\n" + _BUSY_BODY
+)
 
 TOOLS = [
     {
@@ -86,11 +101,27 @@ def explain(error):
     return f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
 
 
+def read_key_file(key_file):
+    """Read key_file with (mtime_ns, size) caching so repeated hub calls avoid disk reads."""
+    global _key_cache
+    path = Path(key_file).expanduser()
+    key_path = str(path)
+    st = path.stat()
+    sig = (key_path, st.st_mtime_ns, st.st_size)
+    with _key_cache_lock:
+        if _key_cache is not None and _key_cache[:3] == sig:
+            return _key_cache[3]
+    value = path.read_text().strip()
+    with _key_cache_lock:
+        _key_cache = (key_path, st.st_mtime_ns, st.st_size, value)
+    return value
+
+
 def call_hub(method, path, body=None):
     headers = {"Accept": "application/json", "Origin": URL}
     key_file = os.environ.get("POOLPILOT_KEY_FILE")
     if key_file:
-        headers["Authorization"] = "Bearer " + Path(key_file).expanduser().read_text().strip()
+        headers["Authorization"] = "Bearer " + read_key_file(key_file)
     data = None
     if body is not None:
         data = json.dumps(body).encode()
@@ -211,6 +242,10 @@ def handle(message):
 
 def dispatch(message):
     if isinstance(message, list):
+        if not message:
+            return reply(None, error={"code": -32600, "message": "Invalid request"})
+        if len(message) > MAX_BATCH:
+            return reply(None, error={"code": -32600, "message": f"Batch too large (max {MAX_BATCH})"})
         replies = [item for item in map(handle, message) if item is not None]
         return replies or None
     return handle(message)
@@ -234,6 +269,7 @@ class HttpHandler(BaseHTTPRequestHandler):
     """Streamable HTTP transport, JSON responses only. Reachable from the internet through Funnel, so every
     request must carry the secret; anything else gets a bare 404."""
     server_version = "PoolPilotMCP"
+    timeout = SOCKET_TIMEOUT
     token = ""
     # Funnel URLs are public, so scanners hit them. Rejections are logged at most once a minute, with a count.
     rejections = {"count": 0, "logged_at": float("-inf")}
@@ -300,6 +336,9 @@ class HttpHandler(BaseHTTPRequestHandler):
             return self.send(400, reply(None, error={"code": -32700, "message": "Parse error"}))
         except OSError as error:
             return self.log_request_line(None, started, error=f"reading the body failed: {explain(error)}")
+        if isinstance(message, list) and len(message) > MAX_BATCH:
+            self.log_request_line(400, started, error=f"batch too large ({len(message)} > {MAX_BATCH})")
+            return self.send(400, reply(None, error={"code": -32600, "message": f"Batch too large (max {MAX_BATCH})"}))
         result = dispatch(message)
         status = 202 if result is None else 200
         hung_up = self.send(status, result)
@@ -317,12 +356,57 @@ class HttpHandler(BaseHTTPRequestHandler):
     do_DELETE = do_GET
 
 
+class BoundedHTTPServer(HTTPServer):
+    """HTTP server with a fixed-size worker pool, bounded admission queue, and strict socket timeouts."""
+    allow_reuse_address = True
+    request_queue_size = 128
+
+    def __init__(self, server_address, RequestHandlerClass, max_workers=MAX_WORKERS,
+                 max_queued=MAX_QUEUED, socket_timeout=SOCKET_TIMEOUT):
+        self.max_workers = max(1, int(max_workers))
+        self.max_queued = max(0, int(max_queued))
+        self.socket_timeout = float(socket_timeout)
+        self._slots = BoundedSemaphore(self.max_workers + self.max_queued)
+        self._pool = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="mcp-http")
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.settimeout(2.0)
+                request.sendall(_BUSY_RESPONSE)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            request.settimeout(self.socket_timeout)
+            self._pool.submit(self._handle_pooled, request, client_address)
+        except RuntimeError:
+            self._slots.release()
+            self.shutdown_request(request)
+
+    def _handle_pooled(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+            self._slots.release()
+
+    def server_close(self):
+        super().server_close()
+        self._pool.shutdown(wait=False)
+
+
 def serve_http(port):
     token_file = os.environ.get("POOLPILOT_MCP_TOKEN_FILE", "")
     HttpHandler.token = Path(token_file).expanduser().read_text().strip() if token_file else ""
     if len(HttpHandler.token) < 32:
         sys.exit("POOLPILOT_MCP_TOKEN_FILE must hold a secret of at least 32 characters.")
-    with ThreadingHTTPServer(("127.0.0.1", port), HttpHandler) as server:
+    with BoundedHTTPServer(("127.0.0.1", port), HttpHandler) as server:
         log("listening", port=port, hub=URL)
         server.serve_forever()
 

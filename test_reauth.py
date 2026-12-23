@@ -6,7 +6,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
-from reauth import Reauth, ReauthError
+from reauth import Reauth, ReauthError, Session
 sys.path.insert(0, str(Path(__file__).parent / 'menu'))
 import signin
 
@@ -71,6 +71,22 @@ class ReauthTest(unittest.TestCase):
         with patch('reauth.time.time', return_value=session['expires_at'] + 61):
             result = self.broker.status(session['id'], 'owner')
         self.assertEqual((result['status'], result['reason']), ('error', 'not_saved'))
+
+    def test_session_uses_slots_and_reauth_enforces_hard_cap(self):
+        sample = Session('owner', 'acct', 'n.json', 'a', 'codex', 'st', 'https://auth.openai.com/x', 100.0)
+        self.assertFalse(hasattr(sample, '__dict__'))
+        self.assertTrue(hasattr(Session, '__slots__'))
+        capped = Reauth(self.proxy, lambda _: {'name': 'existing.json', 'provider': 'codex'}, lambda: None, max_sessions=4)
+        ids = []
+        for i in range(6):
+            created = capped.create('codex', f'Account {i}', 'owner')
+            ids.append(created['id'])
+        self.assertEqual(len(capped.sessions), 4)
+        self.assertNotIn(ids[0], capped.sessions)
+        self.assertNotIn(ids[1], capped.sessions)
+        self.assertIn(ids[-1], capped.sessions)
+        # Cancels were sent to the proxy for the evicted waiting sessions.
+        self.assertGreaterEqual(sum(1 for c in self.proxy.calls if c.startswith('/oauth/session?')), 2)
 
     def test_native_callback_reaches_original_host(self):
         for mode, expected, session_id in (

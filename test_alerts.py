@@ -4,11 +4,14 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from alerts import Alerts
+import poolpilot_mcp
 
 
 class AlertsTest(unittest.TestCase):
@@ -25,6 +28,35 @@ class AlertsTest(unittest.TestCase):
             self.assertEqual((reasons(500), reasons(200 + 86400), reasons(300 + 86400)), ([], [("request_error", "reminder")], []))
             alerts.acknowledge([first[0]["id"]], now=400 + 86400)
             self.assertEqual((reasons(200 + 3 * 86400), alerts.pending()), ([], []))
+
+    def test_indexes_limits_and_closed_retention_pruning(self):
+        with tempfile.TemporaryDirectory() as d:
+            alerts = Alerts(d)
+            self.addCleanup(alerts.close)
+            with alerts.connect() as db:
+                indexes = {row["name"] for row in db.execute("PRAGMA index_list(alerts)")}
+                self.assertTrue({"alerts_closed_acked_sev_seen", "alerts_id"}.issubset(indexes))
+                self.assertEqual(db.execute("PRAGMA cache_size").fetchone()[0], -256)
+                self.assertEqual(db.execute("PRAGMA journal_size_limit").fetchone()[0], 4194304)
+            base = 10_000_000.0
+            events = [{"id": f"t:{i}", "kind": "request_error", "severity": "error", "provider": "codex",
+                       "account": f"A{i}", "model": "gpt-6", "status": 500, "recorded_at": base + i,
+                       "message": f"err {i}"} for i in range(15)]
+            alerts.record({"events": events, "cursor": base + 15}, now=base + 15)
+            self.assertEqual(len(alerts.pending(limit=5)), 5)
+            claimed = alerts.claim(now=base + 20, limit=4)
+            self.assertEqual((len(claimed["alerts"]), claimed["unacknowledged"]), (4, 4))
+            # Close one alert and verify pruning drops only closed alerts older than 30 days.
+            with alerts.connect() as db:
+                db.execute("UPDATE alerts SET open = 0, closed = 1, resolved_at = ? WHERE fingerprint = ?",
+                           (base, "request_error:codex:A0:gpt-6:500"))
+                db.execute("UPDATE alerts SET open = 0, closed = 1, resolved_at = ? WHERE fingerprint = ?",
+                           (base + 25 * 86400, "request_error:codex:A1:gpt-6:500"))
+            self.assertEqual(alerts.prune(now=base + 31 * 86400), 1)
+            with alerts.connect() as db:
+                remaining = {row["fingerprint"] for row in db.execute("SELECT fingerprint FROM alerts")}
+            self.assertNotIn("request_error:codex:A0:gpt-6:500", remaining)
+            self.assertIn("request_error:codex:A1:gpt-6:500", remaining)
 
 
 class McpHttpTest(unittest.TestCase):
@@ -75,3 +107,63 @@ class McpHttpTest(unittest.TestCase):
                          ([(200, "initialize"), (200, "tools/list"), (202, "notifications/initialized"),
                            (200, "tools/call:poolpilot_list_alerts")], ("203.0.113.7", True),
                           "/api/alerts", "ConnectionRefusedError", [1]))
+
+    def test_batch_cap_key_cache_and_bounded_server(self):
+        # Batch limit rejects > MAX_BATCH calls in dispatch() and over HTTP without amplification.
+        ok_batch = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(poolpilot_mcp.MAX_BATCH)]
+        self.assertEqual(len(poolpilot_mcp.dispatch(ok_batch)), poolpilot_mcp.MAX_BATCH)
+        oversized = [{"jsonrpc": "2.0", "id": i, "method": "tools/list"} for i in range(poolpilot_mcp.MAX_BATCH + 1)]
+        rejected = poolpilot_mcp.dispatch(oversized)
+        self.assertEqual(rejected["error"]["code"], -32600)
+
+        # Key-file reads are cached by (mtime_ns, size) and refresh on modification.
+        with tempfile.TemporaryDirectory() as d:
+            key_path = Path(d) / "key.txt"
+            key_path.write_text("secret-v1\n")
+            poolpilot_mcp._key_cache = None
+            real_read = Path.read_text
+            reads = []
+            def counting_read(self_path, *args, **kwargs):
+                reads.append(str(self_path))
+                return real_read(self_path, *args, **kwargs)
+            with patch.object(Path, "read_text", counting_read):
+                self.assertEqual(poolpilot_mcp.read_key_file(str(key_path)), "secret-v1")
+                self.assertEqual(poolpilot_mcp.read_key_file(str(key_path)), "secret-v1")
+                self.assertEqual(len(reads), 1)
+                key_path.write_text("secret-v2-longer\n")
+                self.assertEqual(poolpilot_mcp.read_key_file(str(key_path)), "secret-v2-longer")
+                self.assertEqual(len(reads), 2)
+
+        # BoundedHTTPServer rejects oversized batch with HTTP 400 and enforces concurrency cap + timeout.
+        token = "k" * 40
+        old_token = poolpilot_mcp.HttpHandler.token
+        poolpilot_mcp.HttpHandler.token = token
+        self.addCleanup(setattr, poolpilot_mcp.HttpHandler, "token", old_token)
+        server = poolpilot_mcp.BoundedHTTPServer(("127.0.0.1", 0), poolpilot_mcp.HttpHandler,
+                                                 max_workers=2, max_queued=1, socket_timeout=2.0)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(timeout=3)))
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("POST", f"/mcp/{token}", json.dumps(oversized), {"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        body = json.loads(resp.read())
+        self.assertEqual((resp.status, body["error"]["code"]), (400, -32600))
+
+        # When admission slots are full, new connections receive 503 instead of spawning unbounded threads.
+        acquired = 0
+        try:
+            while server._slots.acquire(blocking=False):
+                acquired += 1
+            busy_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            self.addCleanup(busy_conn.close)
+            busy_conn.request("POST", f"/mcp/{token}", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+                              {"Content-Type": "application/json"})
+            busy_resp = busy_conn.getresponse()
+            self.assertEqual((busy_resp.status, json.loads(busy_resp.read())), (503, {"error": "Server busy."}))
+        finally:
+            for _ in range(acquired):
+                server._slots.release()

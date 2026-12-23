@@ -1,5 +1,4 @@
 """Account-scoped OAuth sessions held on the proxy host."""
-from dataclasses import dataclass, field
 import secrets
 from threading import Lock
 import sys
@@ -17,6 +16,7 @@ CALLBACKS = {'codex': (1455, '/auth/callback'), 'claude': (54545, '/callback')}
 PROVIDER_HOSTS = {'codex': {'auth.openai.com'}, 'claude': {'claude.ai', 'platform.claude.com', 'console.anthropic.com'}}
 # A reused session needs enough time left for provider sign-in and two-factor prompts.
 MIN_REUSE_SECONDS = 90
+MAX_SESSIONS = 64
 NATIVE_FAILURES = {'port_busy', 'helper_busy'}
 
 
@@ -47,28 +47,36 @@ def pin_authorize_url(url, provider, target):
     return urlunsplit(parsed._replace(query=urlencode(query)))
 
 
-@dataclass
 class Session:
-    owner: str
-    account: str
-    name: str
-    auth_id: str
-    provider: str
-    state: str
-    url: str
-    expires_at: float
-    status: str = 'wait'
-    finished_at: float = 0
-    reason: str = ''
-    duplicate: bool = False
-    native_error: str = ''
-    known: frozenset = frozenset()
+    __slots__ = (
+        'owner', 'account', 'name', 'auth_id', 'provider', 'state', 'url', 'expires_at',
+        'status', 'finished_at', 'reason', 'duplicate', 'native_error', 'known',
+        'callback_received', 'label', 'source', 'native_attached', 'attempt',
+    )
 
-    callback_received: bool = False
-    label: str = ''
-    source: str = 'web'
-    native_attached: bool = False
-    attempt: str = field(default_factory=lambda: secrets.token_hex(16))
+    def __init__(self, owner, account, name, auth_id, provider, state, url, expires_at,
+                 status='wait', finished_at=0, reason='', duplicate=False, native_error='',
+                 known=frozenset(), callback_received=False, label='', source='web',
+                 native_attached=False, attempt=None):
+        self.owner = owner
+        self.account = account
+        self.name = name
+        self.auth_id = auth_id
+        self.provider = provider
+        self.state = state
+        self.url = url
+        self.expires_at = expires_at
+        self.status = status
+        self.finished_at = finished_at
+        self.reason = reason
+        self.duplicate = duplicate
+        self.native_error = native_error
+        self.known = known
+        self.callback_received = callback_received
+        self.label = label
+        self.source = source
+        self.native_attached = native_attached
+        self.attempt = secrets.token_hex(16) if attempt is None else attempt
 
 
 def callback_url(value, provider, state):
@@ -93,7 +101,7 @@ def callback_url(value, provider, state):
 
 
 class Reauth:
-    def __init__(self, proxy, resolve, changed, adopt=None, record=None, known=None):
+    def __init__(self, proxy, resolve, changed, adopt=None, record=None, known=None, max_sessions=MAX_SESSIONS):
         self.proxy = proxy
         self.resolve = resolve
         self.changed = changed
@@ -101,8 +109,29 @@ class Reauth:
         self.record = record
         # Returns the opaque handles of accounts already in the pool for one provider.
         self.known = known or (lambda provider: frozenset())
+        self.max_sessions = max(1, int(max_sessions))
         self.sessions = {}
         self.lock = Lock()
+
+    def _evict_if_full(self):
+        """Enforce a hard cap on retained sessions, evicting finished then oldest idle sessions first."""
+        while len(self.sessions) >= self.max_sessions:
+            finished = [
+                (max(session.finished_at, session.expires_at), ident)
+                for ident, session in self.sessions.items()
+                if session.status != 'wait'
+            ]
+            if finished:
+                _, victim = min(finished)
+                del self.sessions[victim]
+                continue
+            victim = min(
+                self.sessions,
+                key=lambda ident: (self.sessions[ident].callback_received, self.sessions[ident].expires_at),
+            )
+            evicted = self.sessions.pop(victim)
+            self._cancel(evicted)
+            self._transition(evicted, 'cancelled')
 
     def _session(self, identifier, owner):
         session = self.sessions.get(identifier)
@@ -201,6 +230,7 @@ class Reauth:
             except OSError:
                 self._cancel(session)
                 raise
+            self._evict_if_full()
             self.sessions[identifier] = session
             return {**self._view(identifier, session), 'url': session.url}
 

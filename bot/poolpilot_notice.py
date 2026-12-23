@@ -35,6 +35,10 @@ except ImportError:  # Python < 3.9: fall back to the box's own zone
 UNREACHABLE_BEFORE_NOTICE = 3600  # seconds of failed checks before Mem is told
 UNCONFIRMED_AFTER = 1800  # a send still pending this long is looked up, never resent blind
 ATTEMPTS_PER_DAY = 3
+MAX_LOG_ENTRIES = 1000
+TRIM_LOG_ENTRIES = 800
+MAX_LOG_BYTES = 512 * 1024
+TRIM_LOG_BYTES = 384 * 1024
 
 
 def state_dir():
@@ -60,6 +64,7 @@ class Book:
         directory.mkdir(parents=True, exist_ok=True)
         self.path = directory / "notice-state.json"
         self.log_path = directory / "checks.jsonl"
+        self._log_lines = None
         self.lock = open(directory / "notice-state.lock", "w")
         fcntl.flock(self.lock, fcntl.LOCK_EX)
         self.state = json.loads(self.path.read_text()) if self.path.exists() else {}
@@ -72,9 +77,50 @@ class Book:
         temporary.write_text(json.dumps(self.state, indent=2) + "\n")
         os.replace(temporary, self.path)
 
+    def _trim_log(self, size, last_line):
+        """Keep checks.jsonl bounded by both entry count and file size without reading huge files into RAM."""
+        if size <= MAX_LOG_BYTES:
+            if self._log_lines is None:
+                count = 0
+                with open(self.log_path, "rb") as stream:
+                    while True:
+                        chunk = stream.read(65536)
+                        if not chunk:
+                            break
+                        count += chunk.count(b"\n")
+                self._log_lines = count
+            if self._log_lines <= MAX_LOG_ENTRIES:
+                return
+            with open(self.log_path, "rb") as stream:
+                lines = stream.read().splitlines(keepends=True)
+            kept = lines[-TRIM_LOG_ENTRIES:]
+        else:
+            start = max(0, size - TRIM_LOG_BYTES)
+            with open(self.log_path, "rb") as stream:
+                stream.seek(start)
+                tail = stream.read()
+            if start > 0:
+                first_nl = tail.find(b"\n")
+                if first_nl != -1 and first_nl + 1 < len(tail):
+                    tail = tail[first_nl + 1:]
+                else:
+                    tail = last_line
+            lines = tail.splitlines(keepends=True)
+            kept = lines[-TRIM_LOG_ENTRIES:] if lines else [last_line]
+        temporary = self.log_path.with_name(self.log_path.name + ".tmp")
+        with open(temporary, "wb") as output:
+            output.writelines(kept)
+        os.replace(temporary, self.log_path)
+        self._log_lines = len(kept)
+
     def log(self, record):
-        with open(self.log_path, "a") as output:
-            output.write(json.dumps(record, ensure_ascii=False) + "\n")
+        line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+        with open(self.log_path, "ab") as output:
+            output.write(line)
+            size = output.tell()
+        if self._log_lines is not None:
+            self._log_lines += 1
+        self._trim_log(size, line)
 
     def today(self, now):
         notice = self.state["notice"]

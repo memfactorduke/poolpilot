@@ -43,3 +43,20 @@ class SpeedCheckTest(unittest.TestCase):
         self.assertEqual(app.check_ultrafast(sleep=pauses.append), [])
         proxy.replies += [reply(678), reply(678)]
         self.assertEqual(len(app.check_ultrafast(forced=True, sleep=pauses.append)), 2)
+
+    def test_reverse_scan_tail_and_prune_removed_credentials(self):
+        decoy = 'data: {"type":"response.output_text.delta","delta":"data: {\\"type\\":\\"response.completed\\"}"}\r\n'
+        tail = 'data: {"type":"response.completed","response":{"usage":{"output_tokens":512}}}\r\n'
+        res = speed_check.measure(Proxy({"status_code": 200, "body": decoy * 50 + tail}),
+                                  "idx", "acct", "gpt-6.2-sol", "0.177.4")
+        self.assertEqual((res["status"], res["tokens"]), (200, 512))
+        with tempfile.TemporaryDirectory() as d:
+            checks = speed_check.UltrafastChecks(d, 7)
+            sample = [{"status": 200, "tokens": 600, "seconds": 3.0}]
+            checks.store("keep.json", speed_check.DELIVERING, sample, "gpt-6.2-sol", now=100)
+            checks.store("gone.json", speed_check.DELIVERING, sample, "gpt-6.2-sol", now=100)
+            self.assertEqual(checks.prune(["keep.json"]), 1)
+            self.assertIsNotNone(checks.view("keep.json"))
+            self.assertIsNone(checks.view("gone.json"))
+            reloaded = speed_check.UltrafastChecks(d, 7)
+            self.assertEqual(sorted(reloaded.records), ["keep.json"])

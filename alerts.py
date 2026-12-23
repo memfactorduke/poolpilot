@@ -10,12 +10,18 @@ errors is one alert with a count. `claim()` returns what is due and marks it tol
 """
 from contextlib import contextmanager
 import hashlib
+import math
 import os
 import sqlite3
+import sys
+from threading import Lock
 import time
 from pathlib import Path
 
 REMIND_SECONDS = 86400
+DEFAULT_LIMIT = 500
+CLOSED_RETENTION_SECONDS = 30 * 86400
+PRUNE_INTERVAL_SECONDS = 3600.0
 # Standing issues must last this long before anyone is told, so routine cooldowns and restarts stay quiet.
 ISSUE_GRACE = {"error": 120, "warning": 600}
 # Sign-in state is tracked as a standing issue; the matching events would only duplicate it.
@@ -53,6 +59,9 @@ class Alerts:
 
     def __init__(self, state):
         self.path = Path(state) / "alerts.sqlite3"
+        self.lock = Lock()
+        self._db = None
+        self._last_prune = -math.inf
         os.close(os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600))
         self.path.chmod(0o600)
         with self.connect() as db:
@@ -62,22 +71,75 @@ class Alerts:
                     message TEXT NOT NULL, url TEXT NOT NULL DEFAULT '', count INTEGER NOT NULL DEFAULT 0,
                     first_seen REAL NOT NULL, last_seen REAL NOT NULL, open INTEGER NOT NULL DEFAULT 1,
                     resolved_at REAL, notified_at REAL, acked_at REAL, closed INTEGER NOT NULL DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS alerts_closed_acked_sev_seen
+                    ON alerts(closed, acked_at, severity, last_seen);
+                CREATE INDEX IF NOT EXISTS alerts_id ON alerts(id);
                 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             """)
 
+    def _open(self):
+        if self._db is None:
+            db = sqlite3.connect(self.path, timeout=10, check_same_thread=False)
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA cache_size = -256")
+            db.execute("PRAGMA journal_size_limit = 4194304")
+            db.execute("PRAGMA busy_timeout = 10000")
+            self._db = db
+        return self._db
+
+    def close(self):
+        with self.lock:
+            if self._db is not None:
+                try:
+                    self._db.close()
+                except sqlite3.Error:
+                    pass
+                self._db = None
+
+    def __del__(self):
+        db = getattr(self, "_db", None)
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+            self._db = None
+
     @contextmanager
     def connect(self):
-        db = None
-        try:
-            db = sqlite3.connect(self.path, timeout=10)
-            db.row_factory = sqlite3.Row
-            with db:
-                yield db
-        except sqlite3.Error as error:
-            raise OSError("Alert storage is temporarily unavailable.") from error
-        finally:
-            if db is not None:
-                db.close()
+        with self.lock:
+            db = None
+            try:
+                db = self._open()
+                with db:
+                    yield db
+            except sqlite3.Error as error:
+                if db is not None:
+                    try:
+                        db.close()
+                    except sqlite3.Error:
+                        pass
+                    if self._db is db:
+                        self._db = None
+                raise OSError("Alert storage is temporarily unavailable.") from error
+
+    @staticmethod
+    def _prune_db(db, now, max_age_seconds):
+        cutoff = now - max_age_seconds
+        return db.execute(
+            """DELETE FROM alerts WHERE closed = 1
+               AND MAX(COALESCE(resolved_at, 0), COALESCE(acked_at, 0), COALESCE(notified_at, 0), last_seen) < ?""",
+            (cutoff,),
+        ).rowcount
+
+    def prune(self, now=None, max_age_seconds=CLOSED_RETENTION_SECONDS):
+        """Remove closed alerts older than max_age_seconds (default 30 days)."""
+        now = time.time() if now is None else now
+        with self.connect() as db:
+            deleted = self._prune_db(db, now, max_age_seconds)
+            self._last_prune = time.monotonic()
+            return deleted
 
     def cursor(self):
         with self.connect() as db:
@@ -123,13 +185,16 @@ class Alerts:
                 if row["fingerprint"] not in current:
                     db.execute(self.RESOLVE, (now, row["fingerprint"]))
             db.execute("INSERT OR REPLACE INTO metadata VALUES ('cursor', ?)", (str(feed.get("cursor", now)),))
+            if time.monotonic() - self._last_prune >= PRUNE_INTERVAL_SECONDS:
+                self._prune_db(db, now, CLOSED_RETENTION_SECONDS)
+                self._last_prune = time.monotonic()
 
     @staticmethod
     def _view(row, reason=None):
-        item = {"id": row["id"], "kind": row["kind"], "severity": row["severity"], "message": row["message"],
-                "count": row["count"], "first_seen": row["first_seen"], "last_seen": row["last_seen"],
-                "open": bool(row["open"]), "resolved_at": row["resolved_at"], "notified_at": row["notified_at"],
-                "acknowledged": row["acked_at"] is not None, "url": row["url"]}
+        item = {"id": row["id"], "kind": sys.intern(row["kind"]), "severity": sys.intern(row["severity"]),
+                "message": row["message"], "count": row["count"], "first_seen": row["first_seen"],
+                "last_seen": row["last_seen"], "open": bool(row["open"]), "resolved_at": row["resolved_at"],
+                "notified_at": row["notified_at"], "acknowledged": row["acked_at"] is not None, "url": row["url"]}
         if reason:
             item["reason"] = reason
         return item
@@ -155,36 +220,81 @@ class Alerts:
             return "new"
         return "reminder" if told_long_ago else None
 
-    def claim(self, now=None):
+    def claim(self, now=None, limit=DEFAULT_LIMIT):
         """Alerts due to be told now. Marks them told, so each is returned once per day at most."""
         now = time.time() if now is None else now
+        cap = None if limit is None else max(0, int(limit))
         due = []
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            for row in db.execute("SELECT * FROM alerts WHERE closed = 0 ORDER BY severity = 'error' DESC, last_seen DESC").fetchall():
-                reason = self._reason(row, now)
-                if reason is None:
-                    # Cleared before anyone was told: nothing worth saying.
-                    if not row["open"] and row["notified_at"] is None:
-                        db.execute("UPDATE alerts SET closed = 1 WHERE fingerprint = ?", (row["fingerprint"],))
-                    continue
-                due.append(self._view(row, reason))
-                if reason == "resolved":
-                    db.execute("UPDATE alerts SET notified_at = ?, closed = 1 WHERE fingerprint = ?", (now, row["fingerprint"]))
-                else:
-                    db.execute("UPDATE alerts SET notified_at = ? WHERE fingerprint = ?", (now, row["fingerprint"]))
-        return {"generated_at": now, "alerts": due, "unacknowledged": self.unacknowledged_count()}
+            if cap != 0:
+                db.execute("BEGIN IMMEDIATE")
+                to_close = []
+                to_resolve = []
+                to_notify = []
+                cursor = db.execute(
+                    """SELECT * FROM alerts
+                       WHERE closed = 0 AND (open = 0 OR notified_at IS NULL OR notified_at <= ?)
+                       ORDER BY severity = 'error' DESC, last_seen DESC""",
+                    (now - REMIND_SECONDS,),
+                )
+                try:
+                    for row in cursor:
+                        reason = self._reason(row, now)
+                        if reason is None:
+                            # Cleared before anyone was told: nothing worth saying.
+                            if not row["open"] and row["notified_at"] is None:
+                                to_close.append((row["fingerprint"],))
+                            continue
+                        due.append(self._view(row, reason))
+                        if reason == "resolved":
+                            to_resolve.append((now, row["fingerprint"]))
+                        else:
+                            to_notify.append((now, row["fingerprint"]))
+                        if cap is not None and len(due) >= cap:
+                            break
+                finally:
+                    cursor.close()
+                if to_close:
+                    db.executemany("UPDATE alerts SET closed = 1 WHERE fingerprint = ?", to_close)
+                if to_resolve:
+                    db.executemany("UPDATE alerts SET notified_at = ?, closed = 1 WHERE fingerprint = ?", to_resolve)
+                if to_notify:
+                    db.executemany("UPDATE alerts SET notified_at = ? WHERE fingerprint = ?", to_notify)
+            unacknowledged = db.execute(
+                "SELECT count(*) FROM alerts WHERE closed = 0 AND acked_at IS NULL AND notified_at IS NOT NULL"
+            ).fetchone()[0]
+        return {"generated_at": now, "alerts": due, "unacknowledged": unacknowledged}
 
     def unacknowledged_count(self):
         with self.connect() as db:
             return db.execute("SELECT count(*) FROM alerts WHERE closed = 0 AND acked_at IS NULL AND notified_at IS NOT NULL").fetchone()[0]
 
-    def pending(self):
+    def pending(self, limit=DEFAULT_LIMIT):
         """Everything told but not yet acknowledged; no side effects."""
+        cap = None if limit is None else max(0, int(limit))
+        if cap == 0:
+            return []
+        sql = """SELECT id, kind, severity, message, count, first_seen, last_seen,
+                        open, resolved_at, notified_at, acked_at, url
+                 FROM alerts WHERE closed = 0 AND acked_at IS NULL
+                 ORDER BY severity = 'error' DESC, last_seen DESC"""
         with self.connect() as db:
-            rows = db.execute("""SELECT * FROM alerts WHERE closed = 0 AND acked_at IS NULL
-                                 ORDER BY severity = 'error' DESC, last_seen DESC""").fetchall()
-            return [self._view(row) for row in rows]
+            cursor = db.cursor()
+            cursor.row_factory = None
+            try:
+                if cap is None:
+                    cursor.execute(sql)
+                else:
+                    cursor.execute(sql + " LIMIT ?", (cap,))
+                return [
+                    {"id": row[0], "kind": sys.intern(row[1]), "severity": sys.intern(row[2]),
+                     "message": row[3], "count": row[4], "first_seen": row[5], "last_seen": row[6],
+                     "open": bool(row[7]), "resolved_at": row[8], "notified_at": row[9],
+                     "acknowledged": row[10] is not None, "url": row[11]}
+                    for row in cursor
+                ]
+            finally:
+                cursor.close()
 
     def acknowledge(self, ids=None, everything=False, now=None):
         now = time.time() if now is None else now

@@ -27,6 +27,9 @@ CLAUDE_PROGRAM = "cedar_ember"
 CLAUDE_GRANT_ID = re.compile(r"^[a-z0-9_-]{1,40}$")
 POLL_SECONDS = 600
 RETRY_SECONDS = 120  # a failed read is tried again this much sooner than a regular poll
+MAX_RESETS_PER_GRANT = 64
+MAX_TOTAL_GRANTS = 256
+MAX_CACHED_ACCOUNTS = 2048
 OUTCOMES = {
     "already_redeemed": "That reset was already used. Refresh and try again.",
     "already_used": "That reset was already used. Refresh and try again.",
@@ -74,12 +77,21 @@ def claude_grants(data):
               and isinstance(grant.get("id"), str) and CLAUDE_GRANT_ID.match(grant["id"])
               and not grant.get("paused") and not grant.get("gives_back_weekly")
               and "seven_day" in (grant.get("clears") or [])
-              and isinstance(grant.get("resets_left"), int) and grant["resets_left"] > 0]
+              and isinstance(grant.get("resets_left"), int) and not isinstance(grant.get("resets_left"), bool)
+              and grant["resets_left"] > 0]
     first = status.get("next_grant_id")
     grants.sort(key=lambda grant: (grant["id"] != first, expiry_key(grant.get("ends_at"))))
-    return [{"id": grant["id"], "title": grant.get("label") or "Limit reset", "expires_at": grant.get("ends_at"),
-             "clears": list(grant["clears"])}
-            for grant in grants for _ in range(grant["resets_left"])]
+    result = []
+    for grant in grants:
+        count = min(grant["resets_left"], MAX_RESETS_PER_GRANT, MAX_TOTAL_GRANTS - len(result))
+        if count <= 0:
+            break
+        clears = list(grant["clears"])
+        template = {"id": grant["id"], "title": grant.get("label") or "Limit reset",
+                    "expires_at": grant.get("ends_at"), "clears": clears}
+        for _ in range(count):
+            result.append(dict(template))
+    return result
 
 
 def fable_grants(data):
@@ -96,14 +108,23 @@ def fable_grants(data):
     grants = [grant for grant in status.get("grants") or [] if isinstance(grant, dict)
               and isinstance(grant.get("id"), str) and CLAUDE_GRANT_ID.match(grant["id"])
               and not grant.get("paused") and grant.get("gives_back_weekly") is True
-              and isinstance(grant.get("resets_left"), int) and grant["resets_left"] > 0]
+              and isinstance(grant.get("resets_left"), int) and not isinstance(grant.get("resets_left"), bool)
+              and grant["resets_left"] > 0]
     first = status.get("next_grant_id")
     grants.sort(key=lambda grant: (grant["id"] != first, expiry_key(grant.get("ends_at"))))
-    return [{"id": grant["id"], "title": grant.get("label") or "Fable reset", "expires_at": grant.get("ends_at"),
-             "clears": [item for item in grant.get("clears") or [] if isinstance(item, str)], "fable": True,
-             "usable_now": grant.get("usable_now") is not False,
-             "percent_used": grant["percent_used"] if isinstance(grant.get("percent_used"), dict) else {}}
-            for grant in grants for _ in range(grant["resets_left"])]
+    result = []
+    for grant in grants:
+        count = min(grant["resets_left"], MAX_RESETS_PER_GRANT, MAX_TOTAL_GRANTS - len(result))
+        if count <= 0:
+            break
+        clears = [item for item in grant.get("clears") or [] if isinstance(item, str)]
+        percent_used = grant["percent_used"] if isinstance(grant.get("percent_used"), dict) else {}
+        template = {"id": grant["id"], "title": grant.get("label") or "Fable reset",
+                    "expires_at": grant.get("ends_at"), "clears": clears, "fable": True,
+                    "usable_now": grant.get("usable_now") is not False, "percent_used": percent_used}
+        for _ in range(count):
+            result.append(dict(template))
+    return result
 
 
 def fable_refills(credit):
@@ -151,7 +172,10 @@ class BankedResets:
 
     def remember(self, identifier, value, now=None):
         with self.lock:
+            self.cache.pop(identifier, None)
             self.cache[identifier] = (time.monotonic() if now is None else now, value)
+            while len(self.cache) > MAX_CACHED_ACCOUNTS:
+                self.cache.pop(next(iter(self.cache)))
 
     def fable_for(self, identifier):
         with self.lock:
@@ -159,7 +183,22 @@ class BankedResets:
 
     def remember_fable(self, identifier, value):
         with self.lock:
+            self.fable.pop(identifier, None)
             self.fable[identifier] = value
+            while len(self.fable) > MAX_CACHED_ACCOUNTS:
+                self.fable.pop(next(iter(self.fable)))
+
+    def prune(self, active_ids):
+        """Drop cached entries for credentials no longer present in the pool."""
+        keep = set(active_ids)
+        with self.lock:
+            removed = 0
+            for store in (self.cache, self.fable):
+                stale = [key for key in store if key not in keep]
+                for key in stale:
+                    del store[key]
+                removed += len(stale)
+            return removed
 
     def remember_kind(self, identifier, credits, fable):
         if fable:

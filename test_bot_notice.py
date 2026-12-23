@@ -47,3 +47,21 @@ class NoticeTest(unittest.TestCase):
         self.assertTrue(self.failed(at(7, 8, 36)).startswith("VERIFY: the send started at 8:03 AM was never confirmed."))
         self.run_(at(7, 8, 52), "delivered", "--message-id", "t198s676")
         self.assertTrue(self.failed(at(7, 9, 3)).startswith("SILENT: today's notice was delivered"))
+
+    def test_checks_jsonl_is_bounded_by_entry_count_and_size(self):
+        directory = Path(os.environ["POOLPILOT_NOTICE_DIR"])
+        book = poolpilot_notice.Book(directory)
+        self.addCleanup(book.lock.close)
+        for i in range(poolpilot_notice.MAX_LOG_ENTRIES + 250):
+            book.log({"at": f"2026-11-06T00:00:{i % 60:02d}Z", "ok": True, "seq": i})
+        lines = (directory / "checks.jsonl").read_text().splitlines()
+        self.assertLessEqual(len(lines), poolpilot_notice.MAX_LOG_ENTRIES)
+        self.assertEqual(json.loads(lines[-1])["seq"], poolpilot_notice.MAX_LOG_ENTRIES + 249)
+        # Also verify hard byte-size cap produces valid JSONL containing the newest entry.
+        big_error = "E" * 8000
+        for i in range(90):
+            book.log({"at": "2026-11-07T00:00:00Z", "ok": False, "seq": i, "error": big_error})
+        raw = (directory / "checks.jsonl").read_bytes()
+        self.assertLessEqual(len(raw), poolpilot_notice.MAX_LOG_BYTES)
+        parsed = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+        self.assertEqual(parsed[-1]["seq"], 89)

@@ -34,16 +34,26 @@ def refresh_cause(error):
     return {'code': str(code)[:80] if code else None, 'http_status': error.get('http_status'), 'message': str(text)[:300]}
 
 
+ROUTINE_RETENTION_SECONDS = 90 * 86400
+ROUTINE_EVENTS = ('token_refreshed', 'token_expiry_updated', 'access_token_expired')
+SUMMARY_CACHE_TTL = 300.0
+PRUNE_INTERVAL_SECONDS = 3600.0
+PRUNE_BATCH_LIMIT = 5000
+
+
 class AuthHistory:
     def __init__(self, state):
         self.path = state / 'auth-history.sqlite3'
         self.lock = Lock()
+        self._db = None
+        self._summary_cache = None
+        self._summary_cached_at = 0.0
+        self._last_prune = 0.0
         descriptor = os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600)
         os.close(descriptor)
         os.chmod(self.path, 0o600)
         with self.connect() as db:
             db.executescript('''
-                PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY, event_key TEXT NOT NULL UNIQUE,
                     occurred_at REAL NOT NULL, observed_at REAL NOT NULL,
@@ -52,6 +62,8 @@ class AuthHistory:
                     attempt TEXT, expires_at REAL
                 );
                 CREATE INDEX IF NOT EXISTS events_account ON events(account_id, id);
+                CREATE INDEX IF NOT EXISTS events_attempt ON events(attempt);
+                CREATE INDEX IF NOT EXISTS events_observed_at ON events(observed_at);
                 CREATE TABLE IF NOT EXISTS observations (account_id TEXT PRIMARY KEY, data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value REAL NOT NULL);
             ''')
@@ -67,20 +79,91 @@ class AuthHistory:
             for row in pending:
                 self.insert(db, 'attempt:' + row['attempt'] + ':interrupted', time.time(), row['account_id'],
                             row['provider'], row['label'], 'interrupted', row['action'], row['source'], row['attempt'])
+            self._prune_db(db, time.time(), ROUTINE_RETENTION_SECONDS, batch_limit=PRUNE_BATCH_LIMIT)
+            self._last_prune = time.monotonic()
+
+    def _open(self):
+        if self._db is None:
+            db = sqlite3.connect(self.path, timeout=10, check_same_thread=False)
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA journal_mode = WAL')
+            db.execute('PRAGMA cache_size = -256')
+            db.execute('PRAGMA journal_size_limit = 4194304')
+            db.execute('PRAGMA busy_timeout = 10000')
+            self._db = db
+        return self._db
+
+    def close(self):
+        with self.lock:
+            if self._db is not None:
+                try:
+                    self._db.close()
+                except sqlite3.Error:
+                    pass
+                self._db = None
+            self._summary_cache = None
+
+    def __del__(self):
+        db = getattr(self, '_db', None)
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+            self._db = None
 
     @contextmanager
     def connect(self):
         with self.lock:
+            db = None
             try:
-                db = sqlite3.connect(self.path, timeout=10)
-                db.row_factory = sqlite3.Row
+                db = self._open()
+                before = db.total_changes
                 with db:
                     yield db
+                if db.total_changes != before:
+                    self._summary_cache = None
             except sqlite3.Error as error:
+                if db is not None:
+                    try:
+                        db.close()
+                    except sqlite3.Error:
+                        pass
+                    if self._db is db:
+                        self._db = None
+                self._summary_cache = None
                 raise OSError('Sign-in history is temporarily unavailable.') from error
-            finally:
-                if 'db' in locals():
-                    db.close()
+
+    @staticmethod
+    def _prune_db(db, now, max_age_seconds, batch_limit=None):
+        cutoff = now - max_age_seconds
+        placeholders = ','.join('?' * len(ROUTINE_EVENTS))
+        if batch_limit is not None:
+            return db.execute(
+                f'''DELETE FROM events WHERE id IN (
+                    SELECT id FROM events WHERE observed_at < ? AND event IN ({placeholders}) LIMIT ?
+                )''',
+                (cutoff, *ROUTINE_EVENTS, batch_limit),
+            ).rowcount
+        deleted = 0
+        while True:
+            removed = db.execute(
+                f'''DELETE FROM events WHERE id IN (
+                    SELECT id FROM events WHERE observed_at < ? AND event IN ({placeholders}) LIMIT ?
+                )''',
+                (cutoff, *ROUTINE_EVENTS, PRUNE_BATCH_LIMIT),
+            ).rowcount
+            deleted += removed
+            if removed < PRUNE_BATCH_LIMIT:
+                return deleted
+
+    def prune(self, now=None, max_age_seconds=ROUTINE_RETENTION_SECONDS, batch_limit=None):
+        """Delete old routine token-refresh events while keeping sign-in lifecycle history."""
+        now = time.time() if now is None else now
+        with self.connect() as db:
+            deleted = self._prune_db(db, now, max_age_seconds, batch_limit=batch_limit)
+            self._last_prune = time.monotonic()
+            return deleted
 
     @staticmethod
     def insert(db, key, occurred, account, provider, label, event, action='observation', source='proxy', attempt=None, expires=None):
@@ -147,29 +230,41 @@ class AuthHistory:
                               'previous_sign_out_at': previous_out}
                     db.execute('UPDATE events SET detail = ? WHERE event_key = ? AND detail IS NULL',
                                (json.dumps(detail), f'observation:{identifier}:sign_in_required:{since}'))
-                db.execute('INSERT OR REPLACE INTO observations VALUES (?, ?)', (identifier, json.dumps(current)))
+                if previous is None or current != old:
+                    db.execute('INSERT OR REPLACE INTO observations VALUES (?, ?)', (identifier, json.dumps(current)))
+            if time.monotonic() - self._last_prune >= PRUNE_INTERVAL_SECONDS:
+                self._prune_db(db, now, ROUTINE_RETENTION_SECONDS, batch_limit=PRUNE_BATCH_LIMIT)
+                self._last_prune = time.monotonic()
 
     def summary(self):
+        with self.lock:
+            cached = self._summary_cache
+            if cached is not None and (time.monotonic() - self._summary_cached_at) < SUMMARY_CACHE_TTL:
+                summary_map, started = cached
+                return {account_id: dict(data) for account_id, data in summary_map.items()}, started
         with self.connect() as db:
+            cutoff = time.time() - 30 * 86400
             rows = db.execute('''SELECT account_id,
                 sum(event = 'completed' AND action = 'reauth' AND observed_at >= ?) AS reauth_count_30d,
                 max(CASE WHEN event = 'completed' THEN occurred_at END) AS last_sign_in_at,
                 max(CASE WHEN event = 'completed' AND action = 'reauth' THEN occurred_at END) AS last_reauthenticated_at,
                 sum(event = 'sign_in_required' AND observed_at >= ?) AS sign_in_required_count_30d
                 FROM events WHERE account_id IS NOT NULL GROUP BY account_id''',
-                              (time.time() - 30 * 86400, time.time() - 30 * 86400)).fetchall()
+                              (cutoff, cutoff)).fetchall()
             summary = {row['account_id']: dict(row) for row in rows}
             for row in db.execute('SELECT * FROM observations'):
                 summary.setdefault(row['account_id'], {}).update(json.loads(row['data']))
             started = db.execute("SELECT value FROM metadata WHERE key = 'tracking_started_at'").fetchone()[0]
-        return summary, started
+            self._summary_cache = (summary, started)
+            self._summary_cached_at = time.monotonic()
+            return {account_id: dict(data) for account_id, data in summary.items()}, started
 
     def alerts(self, since):
         """Sign-in changes worth telling someone about, recorded after `since`."""
         with self.connect() as db:
             rows = db.execute('''SELECT id, occurred_at, observed_at, provider, label, event, detail FROM events
                 WHERE observed_at > ? AND event IN ('sign_in_required', 'sign_in_restored', 'failed')
-                ORDER BY id DESC LIMIT 100''', (since,)).fetchall()
+                ORDER BY +id DESC LIMIT 100''', (since,)).fetchall()
             return [self.row(row) for row in rows]
 
     def events(self, account='', before=0):

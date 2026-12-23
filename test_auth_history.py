@@ -1,7 +1,7 @@
-import json, stat, tempfile, unittest
+import json, stat, tempfile, time, unittest
 from pathlib import Path
 
-from auth_history import AuthHistory
+from auth_history import AuthHistory, ROUTINE_RETENTION_SECONDS
 from reauth import Reauth
 from test_reauth import FakeProxy
 
@@ -57,3 +57,36 @@ class AuthHistoryTest(unittest.TestCase):
         self.assertEqual((detail['previous_sign_out_at'], detail['message'], detail['last_refresh_at'],
                           self.history.alerts(0)[0]['detail']['code']),
                          (signed_in + 600, 'not json', signed_in + 700, 'unauthorized'))
+
+    def test_indexes_summary_cache_invalidation_and_retention_pruning(self):
+        aid = 'b' * 24
+        with self.history.connect() as db:
+            indexes = {row['name'] for row in db.execute('PRAGMA index_list(events)')}
+            self.assertTrue({'events_attempt', 'events_observed_at'}.issubset(indexes))
+            self.assertEqual(db.execute('PRAGMA cache_size').fetchone()[0], -256)
+            self.assertEqual(db.execute('PRAGMA journal_size_limit').fetchone()[0], 4194304)
+        self.history.record('att1', 'completed', aid, 'codex', 'Work', 'reauth', 'web')
+        first, _ = self.history.summary()
+        self.assertEqual(first[aid]['reauth_count_30d'], 1)
+        # Cached hit serves from RAM without re-reading SQLite, and a write invalidates it immediately.
+        self.assertIsNotNone(self.history._summary_cache)
+        second, _ = self.history.summary()
+        self.assertEqual(second[aid]['reauth_count_30d'], 1)
+        self.history.record('att2', 'completed', aid, 'codex', 'Work', 'reauth', 'web')
+        self.assertIsNone(self.history._summary_cache)
+        third, _ = self.history.summary()
+        self.assertEqual(third[aid]['reauth_count_30d'], 2)
+        # Prune deletes routine token events >90d old while preserving sign-in lifecycle events.
+        now = time.time()
+        old = now - ROUTINE_RETENTION_SECONDS - 3600
+        with self.history.connect() as db:
+            db.execute(
+                '''INSERT INTO events (event_key, occurred_at, observed_at, account_id, provider, label, event, action, source)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                ('old-refresh', old, old, aid, 'codex', 'Work', 'token_refreshed', 'observation', 'proxy',
+                 'old-signout', old, old, aid, 'codex', 'Work', 'sign_in_required', 'observation', 'proxy'),
+            )
+        self.assertEqual(self.history.prune(now=now), 1)
+        remaining_events = {e['event'] for e in self.history.events(aid)}
+        self.assertNotIn('token_refreshed', remaining_events)
+        self.assertIn('sign_in_required', remaining_events)

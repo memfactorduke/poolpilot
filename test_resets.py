@@ -2,7 +2,8 @@ import json, tempfile, unittest
 from pathlib import Path
 
 from reauth import ReauthError
-from resets import CLAUDE_STATUS_URL, CONSUME_URL, CREDITS_URL, BankedResets
+from resets import (CLAUDE_STATUS_URL, CONSUME_URL, CREDITS_URL, MAX_RESETS_PER_GRANT,
+                    BankedResets, claude_grants, fable_grants)
 
 
 class FakeProxy:
@@ -115,3 +116,23 @@ class ResetTest(unittest.TestCase):
                 resets.redeem('acct', 'Main', 'idx', None, 'claude', fable=True)
             self.assertEqual((raised.exception.status, proxy.posts, resets.fable_for('acct')['available']), (409, [], 1))
             self.assertIn(text, str(raised.exception))
+
+    def test_resets_left_clamped_and_cache_pruned(self):
+        huge = {'cedar_ember': {'eligible': True, 'grants': [
+            grant('huge-std', 100_000, False),
+            grant('bool-std', True, False),
+            grant('huge-fable', 100_000, True, {'seven_day_overage_included': 50}),
+            grant('bool-fable', True, True, {'seven_day_overage_included': 50}),
+        ]}}
+        self.assertEqual(len(claude_grants(huge)), MAX_RESETS_PER_GRANT)
+        self.assertEqual(len(fable_grants(huge)), MAX_RESETS_PER_GRANT)
+        resets = BankedResets(FakeProxy([]), self.state)
+        resets.remember('keep', {'available': 1, 'next_expiry': None}, now=10.0)
+        resets.remember('gone', {'available': 2, 'next_expiry': None}, now=10.0)
+        resets.remember_fable('keep', {'available': 1, 'next_expiry': None, 'clears_session': True})
+        resets.remember_fable('gone', {'available': 2, 'next_expiry': None, 'clears_session': False})
+        self.assertEqual(resets.prune(['keep']), 2)
+        self.assertIsNotNone(resets.summary_for('keep'))
+        self.assertIsNone(resets.summary_for('gone'))
+        self.assertIsNotNone(resets.fable_for('keep'))
+        self.assertIsNone(resets.fable_for('gone'))
