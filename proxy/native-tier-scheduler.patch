@@ -1,0 +1,937 @@
+diff --git a/internal/pluginhost/adapters_interceptors.go b/internal/pluginhost/adapters_interceptors.go
+index a415118..f075c64 100644
+--- a/internal/pluginhost/adapters_interceptors.go
++++ b/internal/pluginhost/adapters_interceptors.go
+@@ -141,6 +141,11 @@ func (h *Host) interceptRequest(ctx context.Context, req pluginapi.RequestInterc
+ 		patchMethod = "RequestBodyPatcher.PatchRequestBodyBeforeAuth"
+ 	}
+ 
++	zeroCopyInterceptor := func(interceptor pluginapi.RequestInterceptor) bool {
++		zc, ok := interceptor.(interface{ RequestInterceptorZeroCopyBody() bool })
++		return ok && zc != nil && zc.RequestInterceptorZeroCopyBody()
++	}
++
+ 	for _, record := range h.activeRecords() {
+ 		if h.isPluginFused(record.id) || record.id == skipPluginID {
+ 			continue
+@@ -170,35 +175,47 @@ func (h *Host) interceptRequest(ctx context.Context, req pluginapi.RequestInterc
+ 			}
+ 		}
+ 		nextReq := req
+-		nextReq.Headers = cloneHeader(current.Headers)
+-		if requestInterceptorOmitsBody(record, beforeAuth) {
+-			nextReq.Body = nil
+-		} else if len(currentBase) > 0 {
+-			nextReq.Body = requestInterceptorInputBody(interceptor, currentBase)
++		if zeroCopyInterceptor(interceptor) {
++			nextReq.Headers = current.Headers
++			if requestInterceptorOmitsBody(record, beforeAuth) {
++				nextReq.Body = nil
++			} else {
++				nextReq.Body = currentBase
++			}
++			nextReq.Metadata = req.Metadata
+ 		} else {
+-			nextReq.Body = nil
+-		}
+-		nextReq.Metadata = cloneInterceptorMetadata(req.Metadata)
+-		if nextReq.CallerScope == "" {
+-			if scope, ok := nextReq.Metadata[coreexecutor.CallerScopeMetadataKey].(string); ok {
+-				nextReq.CallerScope = strings.TrimSpace(scope)
++			nextReq.Headers = cloneHeader(current.Headers)
++			if requestInterceptorOmitsBody(record, beforeAuth) {
++				nextReq.Body = nil
++			} else if len(currentBase) > 0 {
++				nextReq.Body = requestInterceptorInputBody(interceptor, currentBase)
++			} else {
++				nextReq.Body = nil
+ 			}
+-		} else if _, ok := nextReq.Metadata[coreexecutor.CallerScopeMetadataKey]; !ok {
+-			if nextReq.Metadata == nil {
+-				nextReq.Metadata = make(map[string]any, 1)
++			nextReq.Metadata = cloneInterceptorMetadata(req.Metadata)
++			if nextReq.CallerScope == "" {
++				if scope, ok := nextReq.Metadata[coreexecutor.CallerScopeMetadataKey].(string); ok {
++					nextReq.CallerScope = strings.TrimSpace(scope)
++				}
++			} else if _, ok := nextReq.Metadata[coreexecutor.CallerScopeMetadataKey]; !ok {
++				if nextReq.Metadata == nil {
++					nextReq.Metadata = make(map[string]any, 1)
++				}
++				nextReq.Metadata[coreexecutor.CallerScopeMetadataKey] = strings.TrimSpace(nextReq.CallerScope)
+ 			}
+-			nextReq.Metadata[coreexecutor.CallerScopeMetadataKey] = strings.TrimSpace(nextReq.CallerScope)
+-		}
+-		if current.Path != "" {
+-			if nextReq.Metadata == nil {
+-				nextReq.Metadata = make(map[string]any, 1)
++			if current.Path != "" {
++				if nextReq.Metadata == nil {
++					nextReq.Metadata = make(map[string]any, 1)
++				}
++				nextReq.Metadata[coreexecutor.RequestPathMetadataKey] = current.Path
+ 			}
+-			nextReq.Metadata[coreexecutor.RequestPathMetadataKey] = current.Path
+ 		}
+ 		if resp, ok := h.callRequestInterceptor(ctx, record, method, func(callCtx context.Context, callReq pluginapi.RequestInterceptRequest) (pluginapi.RequestInterceptResponse, error) {
+ 			return invoke(interceptor, callCtx, callReq)
+ 		}, nextReq); ok {
+-			current.Headers = mergeHeaders(current.Headers, resp.Headers, resp.ClearHeaders)
++			if len(resp.Headers) > 0 || len(resp.ClearHeaders) > 0 {
++				current.Headers = mergeHeaders(current.Headers, resp.Headers, resp.ClearHeaders)
++			}
+ 			if len(resp.ClearHeaders) > 0 {
+ 				current.ClearHeaders = append(current.ClearHeaders, resp.ClearHeaders...)
+ 			}
+@@ -557,6 +574,9 @@ func requestInterceptorOutputBody(interceptor pluginapi.RequestInterceptor, body
+ 	if _, isRPC := interceptor.(*rpcPluginAdapter); isRPC {
+ 		return body
+ 	}
++	if zc, ok := interceptor.(interface{ RequestInterceptorZeroCopyBody() bool }); ok && zc != nil && zc.RequestInterceptorZeroCopyBody() {
++		return body
++	}
+ 	return bytes.Clone(body)
+ }
+ 
+diff --git a/internal/pluginhost/host.go b/internal/pluginhost/host.go
+index f95b69b..5bced1e 100644
+--- a/internal/pluginhost/host.go
++++ b/internal/pluginhost/host.go
+@@ -68,6 +68,7 @@ type Host struct {
+ 	loaded                   map[string]*loadedPlugin
+ 	retired                  map[string][]*loadedPlugin
+ 	loading                  map[string]*pluginLoadRequest
++	nativeTierPlugin         *poolPilotTierPlugin
+ 	fused                    map[string]string
+ 	pluginFileVersions       map[string]string
+ 	activePluginVersions     map[string]string
+@@ -239,13 +240,41 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
+ 	h.runtimeConfig = cfg
+ 	h.mu.Unlock()
+ 
++	nativeTierEnabled, nativeTierPriority, nativeTierPolicyPath := resolveNativePoolPilotTierConfig(rc)
++	var nativeTierRecord *capabilityRecord
++	if nativeTierEnabled {
++		h.mu.Lock()
++		if h.nativeTierPlugin == nil {
++			h.nativeTierPlugin = newPoolPilotTierPlugin(nativeTierPolicyPath)
++		} else {
++			h.nativeTierPlugin.SetPolicyPath(nativeTierPolicyPath)
++		}
++		nativePlugin := h.nativeTierPlugin.pluginDescriptor()
++		h.mu.Unlock()
++		rec := capabilityRecord{
++			id:       poolPilotTierPluginID,
++			path:     poolPilotTierPluginPath,
++			version:  poolPilotTierPluginVersion,
++			priority: nativeTierPriority,
++			meta:     clonePluginMetadata(nativePlugin.Metadata),
++			plugin:   nativePlugin,
++		}
++		nativeTierRecord = &rec
++	}
++
+ 	if !rc.Enabled {
+ 		h.detachUnselectedPlugins(ctx, nil)
+ 		h.mu.Lock()
+ 		h.managementRoutes = make(map[string]managementRouteRecord)
+ 		h.resourceRoutes = make(map[string]resourceRouteRecord)
+-		h.rebuildActivePluginMapsLocked(nil)
+-		h.snapshot.Store(emptySnapshot())
++		if nativeTierRecord != nil {
++			records := []capabilityRecord{*nativeTierRecord}
++			h.rebuildActivePluginMapsLocked(records)
++			h.snapshot.Store(&Snapshot{enabled: true, records: records, quotaSupportedProviders: make(map[string][]string)})
++		} else {
++			h.rebuildActivePluginMapsLocked(nil)
++			h.snapshot.Store(emptySnapshot())
++		}
+ 		h.mu.Unlock()
+ 		h.refreshThinkingProviders(nil)
+ 		return
+@@ -258,12 +287,28 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
+ 		h.mu.Lock()
+ 		h.managementRoutes = make(map[string]managementRouteRecord)
+ 		h.resourceRoutes = make(map[string]resourceRouteRecord)
+-		h.rebuildActivePluginMapsLocked(nil)
+-		h.snapshot.Store(emptySnapshot())
++		if nativeTierRecord != nil {
++			records := []capabilityRecord{*nativeTierRecord}
++			h.rebuildActivePluginMapsLocked(records)
++			h.snapshot.Store(&Snapshot{enabled: true, records: records, quotaSupportedProviders: make(map[string][]string)})
++		} else {
++			h.rebuildActivePluginMapsLocked(nil)
++			h.snapshot.Store(emptySnapshot())
++		}
+ 		h.mu.Unlock()
+ 		h.refreshThinkingProviders(nil)
+ 		return
+ 	}
++	if nativeTierRecord != nil {
++		filtered := make([]pluginFile, 0, len(files))
++		for _, f := range files {
++			if f.ID == poolPilotTierPluginID {
++				continue
++			}
++			filtered = append(filtered, f)
++		}
++		files = filtered
++	}
+ 	files = h.withLoadedPluginFallbacks(files, rc.Items, desiredVersions)
+ 	h.detachUnselectedPlugins(ctx, enabledPluginIDs(files, rc.Items))
+ 
+@@ -448,6 +493,10 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
+ 		loadedFiles = append(loadedFiles, file)
+ 	}
+ 
++	if nativeTierRecord != nil {
++		records = append(records, *nativeTierRecord)
++	}
++
+ 	sortRecords(records)
+ 	h.mu.Lock()
+ 	cleanupFiles := h.cleanupFilesPending
+@@ -893,6 +942,7 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
+ 	}
+ 	h.loaded = make(map[string]*loadedPlugin)
+ 	h.retired = make(map[string][]*loadedPlugin)
++	h.nativeTierPlugin = nil
+ 	h.modelClientIDs = make(map[string]struct{})
+ 	h.executorModelClientIDs = make(map[string]struct{})
+ 	h.modelProviders = make(map[string]string)
+diff --git a/internal/pluginhost/poolpilot_tier.go b/internal/pluginhost/poolpilot_tier.go
+new file mode 100644
+index 0000000..5c49fef
+--- /dev/null
++++ b/internal/pluginhost/poolpilot_tier.go
+@@ -0,0 +1,546 @@
++package pluginhost
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"math"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"time"
++
++	"github.com/MoeForge/moego/ojson"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++	"gopkg.in/yaml.v3"
++)
++
++const (
++	poolPilotTierPluginID         = "poolpilot-tier"
++	poolPilotTierPluginPath       = "/builtin/poolpilot-tier"
++	poolPilotTierPluginVersion    = "0.3.1-go"
++	poolPilotTierUnavailableCode  = "poolpilot_tier_unavailable"
++	poolPilotTierUnavailableMsg   = "No eligible credential can serve the requested Codex speed. If you changed speed in a WebSocket chat, start a new chat or reconnect with full context."
++	poolPilotTierPolicyStatTTL    = time.Second
++	poolPilotTierChangeBurstDelay = 2 * time.Second
++)
++
++var (
++	poolPilotServiceTierKeyBytes = []byte(`"service_tier"`)
++	poolPilotTierRejectHeaders   = http.Header{"Content-Type": []string{"application/json"}}
++	poolPilotTierRejectBody      = []byte(`{"error":{"message":"This request is pinned to a credential that cannot serve the requested Codex speed. Start a new chat or reconnect with full context.","type":"invalid_request_error","code":"poolpilot_tier_unavailable"}}`)
++)
++
++type poolPilotTierPolicy struct {
++	ultrafastIDs      []string
++	ultrafastSet      map[string]struct{}
++	fastIDs           []string
++	fastSet           map[string]struct{}
++	hasFastIDs        bool
++	ultrafastFallback bool
++	ultrafastModels   map[string]map[string]struct{}
++
++	exists        bool
++	mtimeUnixNano int64
++	ino           uint64
++	size          int64
++}
++
++func emptyPoolPilotTierPolicy(exists bool, mtimeUnixNano int64, ino uint64, size int64) *poolPilotTierPolicy {
++	return &poolPilotTierPolicy{
++		ultrafastFallback: true,
++		exists:            exists,
++		mtimeUnixNano:     mtimeUnixNano,
++		ino:               ino,
++		size:              size,
++	}
++}
++
++func (p *poolPilotTierPolicy) servesUltrafast(credID, baseModel string) bool {
++	if p == nil {
++		return false
++	}
++	if baseModel == "" {
++		return true
++	}
++	models, restricted := p.ultrafastModels[credID]
++	if !restricted {
++		return true
++	}
++	_, ok := models[baseModel]
++	return ok
++}
++
++func (p *poolPilotTierPolicy) allowsUltrafastFallback() bool {
++	return p != nil && len(p.ultrafastIDs) > 0 && p.ultrafastFallback
++}
++
++type poolPilotTierPlugin struct {
++	path           atomic.Pointer[string]
++	policy         atomic.Pointer[poolPilotTierPolicy]
++	lastStatNano   atomic.Int64
++	lastChangeNano atomic.Int64
++	reloadMu       sync.Mutex
++}
++
++func newPoolPilotTierPlugin(policyPath string) *poolPilotTierPlugin {
++	p := &poolPilotTierPlugin{}
++	p.SetPolicyPath(policyPath)
++	return p
++}
++
++func (p *poolPilotTierPlugin) SetPolicyPath(policyPath string) {
++	trimmed := strings.TrimSpace(policyPath)
++	if trimmed != "" && !filepath.IsAbs(trimmed) {
++		trimmed = ""
++	}
++	p.reloadMu.Lock()
++	defer p.reloadMu.Unlock()
++	prev := ""
++	if cur := p.path.Load(); cur != nil {
++		prev = *cur
++	}
++	if prev == trimmed && p.policy.Load() != nil {
++		return
++	}
++	p.path.Store(&trimmed)
++	p.policy.Store(nil)
++	p.lastStatNano.Store(0)
++	p.lastChangeNano.Store(time.Now().UnixNano())
++}
++
++func (p *poolPilotTierPlugin) pluginDescriptor() pluginapi.Plugin {
++	return pluginapi.Plugin{
++		SchemaVersion: pluginabi.SchemaVersion,
++		Metadata: pluginapi.Metadata{
++			Name:             poolPilotTierPluginID,
++			Version:          poolPilotTierPluginVersion,
++			Author:           "PoolPilot",
++			GitHubRepository: "https://github.com/router-for-me/CLIProxyAPI",
++			ConfigFields: []pluginapi.ConfigField{{
++				Name:        "policy_path",
++				Type:        pluginapi.ConfigFieldTypeString,
++				Description: "Absolute path to PoolPilot's private JSON tier policy",
++			}},
++		},
++		Capabilities: pluginapi.Capabilities{
++			Scheduler:                        p,
++			SchedulerAcrossPriorities:        true,
++			RequestInterceptor:               p,
++			RequestInterceptorOmitBodyBefore: true,
++		},
++	}
++}
++
++// RequestInterceptorZeroCopyBody signals pluginhost to pass request bodies
++// read-only without cloning 30-40 MB buffers on every turn.
++func (*poolPilotTierPlugin) RequestInterceptorZeroCopyBody() bool {
++	return true
++}
++
++func (p *poolPilotTierPlugin) currentPolicy() *poolPilotTierPolicy {
++	now := time.Now().UnixNano()
++	if cached := p.policy.Load(); cached != nil {
++		if (now-p.lastChangeNano.Load()) >= int64(poolPilotTierChangeBurstDelay) &&
++			(now-p.lastStatNano.Load()) < int64(poolPilotTierPolicyStatTTL) {
++			return cached
++		}
++	}
++
++	p.reloadMu.Lock()
++	defer p.reloadMu.Unlock()
++
++	now = time.Now().UnixNano()
++	cached := p.policy.Load()
++	if cached != nil &&
++		(now-p.lastChangeNano.Load()) >= int64(poolPilotTierChangeBurstDelay) &&
++		(now-p.lastStatNano.Load()) < int64(poolPilotTierPolicyStatTTL) {
++		return cached
++	}
++
++	pathPtr := p.path.Load()
++	path := ""
++	if pathPtr != nil {
++		path = *pathPtr
++	}
++	if path == "" {
++		if cached == nil {
++			cached = emptyPoolPilotTierPolicy(false, 0, 0, 0)
++			p.policy.Store(cached)
++		}
++		p.lastStatNano.Store(now)
++		return cached
++	}
++
++	fi, errStat := os.Stat(path)
++	exists := errStat == nil && !fi.IsDir()
++	var mtimeNano int64
++	var ino uint64
++	var size int64
++	if exists {
++		mtimeNano = fi.ModTime().UnixNano()
++		size = fi.Size()
++		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
++			ino = st.Ino
++		}
++	}
++
++	if cached != nil &&
++		cached.exists == exists &&
++		cached.mtimeUnixNano == mtimeNano &&
++		cached.ino == ino &&
++		cached.size == size {
++		p.lastStatNano.Store(now)
++		return cached
++	}
++
++	fresh := loadPoolPilotTierPolicy(path, exists, mtimeNano, ino, size)
++	p.policy.Store(fresh)
++	p.lastStatNano.Store(now)
++	p.lastChangeNano.Store(now)
++	return fresh
++}
++
++func loadPoolPilotTierPolicy(path string, exists bool, mtimeNano int64, ino uint64, size int64) *poolPilotTierPolicy {
++	pol := emptyPoolPilotTierPolicy(exists, mtimeNano, ino, size)
++	if !exists {
++		return pol
++	}
++	raw, errRead := os.ReadFile(path)
++	if errRead != nil || len(raw) == 0 {
++		return pol
++	}
++	var doc map[string]json.RawMessage
++	if errUnmarshal := json.Unmarshal(raw, &doc); errUnmarshal != nil {
++		return pol
++	}
++
++	addUltrafast := func(id string) {
++		id = strings.TrimSpace(id)
++		if id == "" {
++			return
++		}
++		if pol.ultrafastSet == nil {
++			pol.ultrafastSet = make(map[string]struct{})
++		}
++		if _, dup := pol.ultrafastSet[id]; dup {
++			return
++		}
++		pol.ultrafastSet[id] = struct{}{}
++		pol.ultrafastIDs = append(pol.ultrafastIDs, id)
++	}
++
++	if rawIDs, ok := doc["ultrafast_auth_ids"]; ok {
++		var ids []string
++		if json.Unmarshal(rawIDs, &ids) == nil {
++			for _, id := range ids {
++				addUltrafast(id)
++			}
++		}
++	}
++	if rawLegacy, ok := doc["ultrafast_auth_id"]; ok {
++		var legacy string
++		if json.Unmarshal(rawLegacy, &legacy) == nil {
++			addUltrafast(legacy)
++		}
++	}
++
++	if rawFast, ok := doc["fast_auth_ids"]; ok && string(bytes.TrimSpace(rawFast)) != "null" {
++		pol.hasFastIDs = true
++		var ids []string
++		if json.Unmarshal(rawFast, &ids) == nil {
++			pol.fastSet = make(map[string]struct{}, len(ids))
++			for _, id := range ids {
++				id = strings.TrimSpace(id)
++				if id != "" {
++					pol.fastSet[id] = struct{}{}
++					pol.fastIDs = append(pol.fastIDs, id)
++				}
++			}
++		}
++	}
++
++	if rawFallback, ok := doc["ultrafast_fallback"]; ok {
++		var fb bool
++		if json.Unmarshal(rawFallback, &fb) == nil {
++			pol.ultrafastFallback = fb
++		}
++	}
++
++	if rawModels, ok := doc["ultrafast_models"]; ok {
++		var modelMap map[string][]string
++		if json.Unmarshal(rawModels, &modelMap) == nil && len(modelMap) > 0 {
++			pol.ultrafastModels = make(map[string]map[string]struct{}, len(modelMap))
++			for credID, models := range modelMap {
++				credID = strings.TrimSpace(credID)
++				if credID == "" {
++					continue
++				}
++				set := make(map[string]struct{}, len(models))
++				for _, m := range models {
++					if norm := poolPilotBaseModel(m); norm != "" {
++						set[norm] = struct{}{}
++					}
++				}
++				pol.ultrafastModels[credID] = set
++			}
++		}
++	}
++
++	return pol
++}
++
++func poolPilotNormalizeTier(raw string) string {
++	tier := strings.ToLower(strings.TrimSpace(raw))
++	if tier == "fast" {
++		return "priority"
++	}
++	return tier
++}
++
++func poolPilotBaseModel(raw string) string {
++	model := strings.ToLower(strings.TrimSpace(raw))
++	if idx := strings.IndexByte(model, '('); idx >= 0 {
++		return model[:idx]
++	}
++	return model
++}
++
++func poolPilotIsPremiumTier(tier string) bool {
++	return tier == "ultrafast" || tier == "priority"
++}
++
++func poolPilotBestCandidate(ids []string, pol *poolPilotTierPolicy, model string, checkModel bool, candidates []pluginapi.SchedulerAuthCandidate) string {
++	if len(ids) == 0 || len(candidates) == 0 {
++		return ""
++	}
++	winner := ""
++	bestPriority := math.MinInt
++	bestIndex := math.MaxInt
++	for _, c := range candidates {
++		if !strings.EqualFold(strings.TrimSpace(c.Provider), "codex") ||
++			strings.EqualFold(strings.TrimSpace(c.Status), "disabled") {
++			continue
++		}
++		cid := strings.TrimSpace(c.ID)
++		if cid == "" {
++			continue
++		}
++		idx := -1
++		for i, allowed := range ids {
++			if allowed == cid {
++				idx = i
++				break
++			}
++		}
++		if idx < 0 {
++			continue
++		}
++		if checkModel && !pol.servesUltrafast(cid, model) {
++			continue
++		}
++		if winner == "" || c.Priority > bestPriority || (c.Priority == bestPriority && idx < bestIndex) {
++			winner = cid
++			bestPriority = c.Priority
++			bestIndex = idx
++		}
++	}
++	return winner
++}
++
++func (p *poolPilotTierPlugin) Pick(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, error) {
++	rawTier, _ := req.Options.Metadata["service_tier"].(string)
++	tier := poolPilotNormalizeTier(rawTier)
++	if !poolPilotIsPremiumTier(tier) {
++		return pluginapi.SchedulerPickResponse{Handled: false}, nil
++	}
++
++	pol := p.currentPolicy()
++	model := poolPilotBaseModel(req.Model)
++
++	if tier == "ultrafast" {
++		if winner := poolPilotBestCandidate(pol.ultrafastIDs, pol, model, true, req.Candidates); winner != "" {
++			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: winner}, nil
++		}
++		if pol.allowsUltrafastFallback() {
++			if !pol.hasFastIDs {
++				return pluginapi.SchedulerPickResponse{Handled: false}, nil
++			}
++			if fast := poolPilotBestCandidate(pol.fastIDs, pol, "", false, req.Candidates); fast != "" {
++				return pluginapi.SchedulerPickResponse{Handled: true, AuthID: fast}, nil
++			}
++		}
++		return pluginapi.SchedulerPickResponse{}, pluginabi.NewError(poolPilotTierUnavailableCode, poolPilotTierUnavailableMsg, http.StatusConflict)
++	}
++
++	// priority / fast
++	if !pol.hasFastIDs {
++		return pluginapi.SchedulerPickResponse{Handled: false}, nil
++	}
++	if winner := poolPilotBestCandidate(pol.fastIDs, pol, "", false, req.Candidates); winner != "" {
++		return pluginapi.SchedulerPickResponse{Handled: true, AuthID: winner}, nil
++	}
++	return pluginapi.SchedulerPickResponse{}, pluginabi.NewError(poolPilotTierUnavailableCode, poolPilotTierUnavailableMsg, http.StatusConflict)
++}
++
++func (p *poolPilotTierPlugin) InterceptRequestBeforeAuth(_ context.Context, _ pluginapi.RequestInterceptRequest) (pluginapi.RequestInterceptResponse, error) {
++	return pluginapi.RequestInterceptResponse{}, nil
++}
++
++// isNonEmptyJSONObject checks in O(1) without scanning nested content whether
++// raw starts with a JSON object containing at least one key.
++func isNonEmptyJSONObject(raw []byte) bool {
++	i := 0
++	n := len(raw)
++	for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') {
++		i++
++	}
++	if i >= n || raw[i] != '{' {
++		return false
++	}
++	i++
++	for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') {
++		i++
++	}
++	return i < n && raw[i] == '"'
++}
++
++func (p *poolPilotTierPlugin) InterceptRequestAfterAuth(_ context.Context, req pluginapi.RequestInterceptRequest) (pluginapi.RequestInterceptResponse, error) {
++	body := req.Body
++	tier := ""
++	hasNonEmptyObj := isNonEmptyJSONObject(body)
++
++	// Fast SIMD substring pre-check avoids scanning 40 MB bodies that never
++	// mention "service_tier" (100% of Claude /v1/messages & Standard turns).
++	if len(body) > 0 && bytes.Index(body, poolPilotServiceTierKeyBytes) >= 0 {
++		if res := ojson.GetBytesNoCopy(body, "service_tier"); res.Type == ojson.String {
++			tier = poolPilotNormalizeTier(res.String())
++		}
++	}
++	if tier == "" && !hasNonEmptyObj {
++		if metaTier, ok := req.Metadata["service_tier"].(string); ok {
++			tier = poolPilotNormalizeTier(metaTier)
++		}
++	}
++	if !poolPilotIsPremiumTier(tier) {
++		return pluginapi.RequestInterceptResponse{}, nil
++	}
++
++	pol := p.currentPolicy()
++	model := ""
++	if len(body) > 0 {
++		if res := ojson.GetBytesNoCopy(body, "model"); res.Type == ojson.String {
++			model = poolPilotBaseModel(res.String())
++		}
++	}
++	if model == "" {
++		model = poolPilotBaseModel(req.Model)
++	}
++
++	format := strings.ToLower(strings.TrimSpace(req.ToFormat))
++	selected := ""
++	if rawSelected, ok := req.Metadata["selected_auth_id"].(string); ok {
++		selected = strings.TrimSpace(rawSelected)
++	}
++
++	if tier == "priority" {
++		if !pol.hasFastIDs {
++			return pluginapi.RequestInterceptResponse{}, nil
++		}
++		if format == "codex" {
++			if _, ok := pol.fastSet[selected]; ok {
++				return pluginapi.RequestInterceptResponse{}, nil
++			}
++		}
++		return poolPilotTierRejectResponse(), nil
++	}
++
++	// tier == "ultrafast"
++	if format == "codex" {
++		if _, ok := pol.ultrafastSet[selected]; ok && pol.servesUltrafast(selected, model) {
++			return pluginapi.RequestInterceptResponse{}, nil
++		}
++		if pol.allowsUltrafastFallback() {
++			if rewritten, ok := poolPilotDowngradeBody(body, pol, selected); ok {
++				return pluginapi.RequestInterceptResponse{Body: rewritten}, nil
++			}
++		}
++	}
++	return poolPilotTierRejectResponse(), nil
++}
++
++func poolPilotDowngradeBody(body []byte, pol *poolPilotTierPolicy, selected string) ([]byte, bool) {
++	allowFast := !pol.hasFastIDs
++	if !allowFast {
++		_, allowFast = pol.fastSet[selected]
++	}
++	trimmed := bytes.TrimSpace(body)
++	if len(trimmed) == 0 {
++		if allowFast {
++			return []byte(`{"service_tier":"priority"}`), true
++		}
++		return []byte(`{}`), true
++	}
++	if trimmed[0] != '{' || !json.Valid(trimmed) {
++		return nil, false
++	}
++	if allowFast {
++		rewritten, errSet := ojson.SetBytes(bytes.Clone(trimmed), "service_tier", "priority")
++		if errSet != nil {
++			return nil, false
++		}
++		return rewritten, true
++	}
++	rewritten, errDel := ojson.DeleteBytes(bytes.Clone(trimmed), "service_tier")
++	if errDel != nil {
++		return nil, false
++	}
++	return rewritten, true
++}
++
++func poolPilotTierRejectResponse() pluginapi.RequestInterceptResponse {
++	return pluginapi.RequestInterceptResponse{
++		Terminate:       true,
++		StatusCode:      http.StatusConflict,
++		ResponseHeaders: poolPilotTierRejectHeaders,
++		ResponseBody:    poolPilotTierRejectBody,
++	}
++}
++
++func extractPoolPilotPolicyPathFromYAML(configYAML []byte) string {
++	if len(configYAML) > 0 {
++		var parsed struct {
++			PolicyPath string `yaml:"policy_path"`
++		}
++		if errUnmarshal := yaml.Unmarshal(configYAML, &parsed); errUnmarshal == nil {
++			if p := strings.TrimSpace(parsed.PolicyPath); filepath.IsAbs(p) {
++				return p
++			}
++		}
++	}
++	if envPath := strings.TrimSpace(os.Getenv("POOLPILOT_TIER_POLICY")); filepath.IsAbs(envPath) {
++		return envPath
++	}
++	return ""
++}
++
++func resolveNativePoolPilotTierConfig(rc runtimeConfig) (enabled bool, priority int, policyPath string) {
++	if strings.TrimSpace(os.Getenv("POOLPILOT_USE_CGO_TIER_PLUGIN")) == "1" {
++		return false, 0, ""
++	}
++	if item, configured := rc.Items[poolPilotTierPluginID]; configured {
++		if !rc.Enabled || !item.Enabled {
++			return false, 0, ""
++		}
++		return true, item.Priority, extractPoolPilotPolicyPathFromYAML(item.ConfigYAML)
++	}
++	if envPath := strings.TrimSpace(os.Getenv("POOLPILOT_TIER_POLICY")); filepath.IsAbs(envPath) {
++		return true, 100, envPath
++	}
++	return false, 0, ""
++}
+diff --git a/internal/pluginhost/poolpilot_tier_test.go b/internal/pluginhost/poolpilot_tier_test.go
+new file mode 100644
+index 0000000..3d8406d
+--- /dev/null
++++ b/internal/pluginhost/poolpilot_tier_test.go
+@@ -0,0 +1,178 @@
++package pluginhost
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++)
++
++func TestNativePoolPilotTierRoutingAndGuard(t *testing.T) {
++	dir := t.TempDir()
++	policyPath := filepath.Join(dir, "tier-policy.json")
++	writePolicy := func(v any) {
++		t.Helper()
++		raw, err := json.Marshal(v)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := os.WriteFile(policyPath, raw, 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	writePolicy(map[string]any{"ultrafast_auth_id": "reserve-special"})
++	plugin := newPoolPilotTierPlugin(policyPath)
++	ctx := context.Background()
++
++	candidates := func(entries ...pluginapi.SchedulerAuthCandidate) []pluginapi.SchedulerAuthCandidate {
++		return entries
++	}
++	pick := func(tier, model string, cands []pluginapi.SchedulerAuthCandidate) (pluginapi.SchedulerPickResponse, error) {
++		return plugin.Pick(ctx, pluginapi.SchedulerPickRequest{
++			Model: model,
++			Options: pluginapi.SchedulerOptions{
++				Metadata: map[string]any{"service_tier": tier},
++			},
++			Candidates: cands,
++		})
++	}
++
++	// Standard/unmanaged Fast stay on native strategy.
++	for _, tier := range []string{"auto", "default", "standard", "priority", "fast"} {
++		resp, err := pick(tier, "gpt-6.2-sol", candidates(pluginapi.SchedulerAuthCandidate{ID: "ordinary", Provider: "codex", Priority: 0, Status: "active"}))
++		if err != nil || resp.Handled {
++			t.Fatalf("tier %q: got (%+v, %v), want unhandled", tier, resp, err)
++		}
++	}
++
++	// Fast policy respects priority and does not authorize ultrafast.
++	writePolicy(map[string]any{
++		"ultrafast_auth_id": "reserve-special",
++		"fast_auth_ids":     []string{"reserve-special", "ordinary"},
++	})
++	both := candidates(
++		pluginapi.SchedulerAuthCandidate{ID: "ordinary", Provider: "codex", Priority: 0, Status: "active"},
++		pluginapi.SchedulerAuthCandidate{ID: "reserve-special", Provider: "codex", Priority: -100, Status: "active"},
++	)
++	if resp, err := pick("fast", "gpt-6.2-sol", both); err != nil || !resp.Handled || resp.AuthID != "ordinary" {
++		t.Fatalf("fast pick = (%+v, %v), want ordinary", resp, err)
++	}
++	if resp, err := pick("ultrafast", "gpt-6.2-sol", both); err != nil || !resp.Handled || resp.AuthID != "reserve-special" {
++		t.Fatalf("ultrafast pick = (%+v, %v), want reserve-special", resp, err)
++	}
++
++	// Model-specific Ultrafast entitlement & graceful downgrade.
++	writePolicy(map[string]any{
++		"ultrafast_auth_ids": []string{"promax", "pro"},
++		"ultrafast_models":   map[string][]string{"pro": {"gpt-6.2-sol"}},
++	})
++	proCands := candidates(
++		pluginapi.SchedulerAuthCandidate{ID: "business", Provider: "codex", Priority: 0, Status: "active"},
++		pluginapi.SchedulerAuthCandidate{ID: "pro", Provider: "codex", Priority: -100, Status: "active"},
++	)
++	if resp, err := pick("ultrafast", "GPT-6.2-sol(high)", proCands); err != nil || resp.AuthID != "pro" {
++		t.Fatalf("thinking-suffix model pick = (%+v, %v), want pro", resp, err)
++	}
++	if resp, err := pick("ultrafast", "gpt-6.1-sol", proCands); err != nil || resp.Handled {
++		t.Fatalf("fallback pick = (%+v, %v), want unhandled native fallback", resp, err)
++	}
++
++	// After-auth downgrade to priority (Fast) and Standard (remove service_tier).
++	afterResp, err := plugin.InterceptRequestAfterAuth(ctx, pluginapi.RequestInterceptRequest{
++		ToFormat: "codex",
++		Model:    "gpt-6.1-sol",
++		Body:     []byte(`{"model":"gpt-6.1-sol","service_tier":"ultrafast"}`),
++		Metadata: map[string]any{"selected_auth_id": "pro"},
++	})
++	if err != nil || afterResp.Terminate || !bytes.Contains(afterResp.Body, []byte(`"priority"`)) {
++		t.Fatalf("downgrade to fast = (%+v, %v), want priority body", afterResp, err)
++	}
++
++	writePolicy(map[string]any{
++		"ultrafast_auth_id": "reserve-special",
++		"fast_auth_ids":     []string{"fast-only"},
++	})
++	stdResp, err := plugin.InterceptRequestAfterAuth(ctx, pluginapi.RequestInterceptRequest{
++		ToFormat: "codex",
++		Body:     []byte(`{"model":"gpt-6.2-sol","service_tier":"ultrafast"}`),
++		Metadata: map[string]any{"selected_auth_id": "ordinary"},
++	})
++	if err != nil || stdResp.Terminate || bytes.Contains(stdResp.Body, []byte(`service_tier`)) {
++		t.Fatalf("downgrade to standard = (%+v, %v), want service_tier stripped", stdResp, err)
++	}
++
++	// Stale metadata tier ignored when body is a non-empty JSON object omitting service_tier.
++	writePolicy(map[string]any{
++		"ultrafast_auth_id":  "reserve-special",
++		"ultrafast_fallback": false,
++	})
++	staleResp, err := plugin.InterceptRequestAfterAuth(ctx, pluginapi.RequestInterceptRequest{
++		ToFormat: "codex",
++		Body:     []byte(`{"model":"gpt-6.2-sol","input":"follow-up"}`),
++		Metadata: map[string]any{"service_tier": "ultrafast", "selected_auth_id": "ordinary"},
++	})
++	if err != nil || staleResp.Terminate {
++		t.Fatalf("stale metadata turn = (%+v, %v), want pass-through", staleResp, err)
++	}
++
++	// Missing policy fails closed with HTTP 409.
++	if err := os.Remove(policyPath); err != nil {
++		t.Fatal(err)
++	}
++	_, err = pick("ultrafast", "gpt-6.2-sol", both)
++	var abiErr *pluginabi.Error
++	if !errors.As(err, &abiErr) || abiErr.HTTPStatus != http.StatusConflict || abiErr.Code != poolPilotTierUnavailableCode {
++		t.Fatalf("missing policy pick err = %v, want 409 %s", err, poolPilotTierUnavailableCode)
++	}
++	termResp, err := plugin.InterceptRequestAfterAuth(ctx, pluginapi.RequestInterceptRequest{
++		ToFormat: "codex",
++		Body:     []byte(`{"service_tier":"ultrafast"}`),
++		Metadata: map[string]any{"selected_auth_id": "reserve-special"},
++	})
++	if err != nil || !termResp.Terminate || termResp.StatusCode != http.StatusConflict {
++		t.Fatalf("missing policy guard = (%+v, %v), want 409 Terminate", termResp, err)
++	}
++}
++
++func TestNativePoolPilotTierZeroAllocOnLargeClaudeBody(t *testing.T) {
++	dir := t.TempDir()
++	policyPath := filepath.Join(dir, "tier-policy.json")
++	if err := os.WriteFile(policyPath, []byte(`{"ultrafast_auth_id":"reserve-special"}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	plugin := newPoolPilotTierPlugin(policyPath)
++	host := New()
++	setHostSnapshotForTest(host, true, capabilityRecord{
++		id:      poolPilotTierPluginID,
++		path:    poolPilotTierPluginPath,
++		version: poolPilotTierPluginVersion,
++		plugin:  plugin.pluginDescriptor(),
++	})
++
++	body := append([]byte(`{"model":"claude-opus-5-6","messages":[{"role":"user","content":"`), bytes.Repeat([]byte("a"), 2<<20)...)
++	body = append(body, []byte(`"}]}`)...)
++	req := pluginapi.RequestInterceptRequest{
++		ToFormat: "claude",
++		Model:    "claude-opus-5-6",
++		Body:     body,
++		Metadata: map[string]any{"service_tier": "auto", "selected_auth_id": "claude-1"},
++	}
++
++	allocs := testing.AllocsPerRun(20, func() {
++		resp := host.InterceptRequestAfterAuth(context.Background(), req)
++		if resp.Terminate || len(resp.Body) != 0 {
++			t.Fatalf("unexpected resp: %+v", resp)
++		}
++	})
++	if allocs > 2 {
++		t.Fatalf("InterceptRequestAfterAuth on 2 MiB Claude body allocated %.1f times/op, want <= 2", allocs)
++	}
++}
