@@ -55,11 +55,11 @@ class InstallClientsTest(unittest.TestCase):
                               os.stat(backups[0]).st_mode & 0o777),
                              (True, 'model = "y"\n', [b'model = "x"\r\n'], 0o600))
 
-    def test_backup_prunes_old_backups_keeping_latest_two(self):
+    def test_backup_preserves_original_and_latest_two(self):
         with tempfile.TemporaryDirectory() as root:
             config = Path(root) / 'config.toml'
-            for index in range(4):
+            for index in range(5):
                 config.write_text(f'version = {index}\n')
                 install_clients.backup(config)
             backups = sorted(Path(root).glob('config.toml.before-poolpilot-*'))
-            self.assertEqual([p.read_text() for p in backups], ['version = 2\n', 'version = 3\n'])
+            self.assertEqual([p.read_text() for p in backups], ['version = 0\n', 'version = 3\n', 'version = 4\n'])

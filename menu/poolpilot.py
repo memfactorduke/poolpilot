@@ -310,12 +310,7 @@ def estimate_capacity(seats):
 
 
 HISTORY_RETENTION_S = 8 * 86400
-HISTORY_MAX_BUCKETS = 288
-HISTORY_RECENT_WINDOW_S = 24 * 3600
-HISTORY_RECENT_BUCKET_S = 600
-HISTORY_OLDER_BUCKET_S = 4500
-HISTORY_COMPACT_EVERY = 288
-HISTORY_COMPACT_MAX_BYTES = 64 * 1024
+HISTORY_REWRITE_EVERY = 1440
 
 
 def _hash_membership(membership_json):
@@ -325,34 +320,6 @@ def _hash_membership(membership_json):
 def _membership_signature(seats):
     membership = sorted((seat.name, seat.weight, seat.state != 'disabled') for seat in seats)
     return _hash_membership(json.dumps(membership))
-
-
-def _compact_history_records(records, now_t):
-    cutoff = now_t - HISTORY_RETENTION_S
-    kept = [r for r in records if r['t'] > cutoff]
-    if len(kept) <= HISTORY_MAX_BUCKETS:
-        kept.sort(key=lambda r: r['t'])
-        return kept
-    recent_cutoff = now_t - HISTORY_RECENT_WINDOW_S
-    older_buckets = {}
-    recent_buckets = {}
-    for rec in kept:
-        t = rec['t']
-        if t < recent_cutoff:
-            key = int(t // HISTORY_OLDER_BUCKET_S)
-            target = older_buckets
-        else:
-            key = int(t // HISTORY_RECENT_BUCKET_S)
-            target = recent_buckets
-        prev = target.get(key)
-        if prev is None or t >= prev['t']:
-            if prev is not None and prev.get('reserve') and not rec.get('reserve'):
-                rec = {**rec, 'reserve': True}
-            target[key] = rec
-        elif rec.get('reserve') and not prev.get('reserve'):
-            target[key] = {**prev, 'reserve': True}
-    merged = sorted((*older_buckets.values(), *recent_buckets.values()), key=lambda r: r['t'])
-    return merged[-HISTORY_MAX_BUCKETS:]
 
 
 class Hub:
@@ -385,14 +352,13 @@ class Hub:
             self.error = None
 
     def _load_history_state(self, provider, path):
-        ring = []
         membership_sig = None
         legacy_membership = None
         last_t = None
-        needs_compact = False
+        oldest_t = None
+        has_samples = False
+        needs_rewrite = False
         try:
-            st = path.stat()
-            needs_compact = st.st_size > HISTORY_COMPACT_MAX_BYTES
             with open(path, 'rb') as handle:
                 for raw_line in handle:
                     try:
@@ -408,36 +374,59 @@ class Hub:
                             legacy_membership = None
                         continue
                     t = entry.get('t')
-                    if not isinstance(t, (int, float)):
+                    if not isinstance(t, (int, float)) or isinstance(t, bool):
                         continue
+                    tf = float(t)
+                    has_samples = True
                     if 'membership' in entry and isinstance(entry['membership'], str):
                         legacy_membership = entry['membership']
-                        needs_compact = True
-                    rec = {'t': float(t), 'all': entry.get('all'), 'used': entry.get('used'),
-                           'reserve': bool(entry.get('reserve'))}
-                    last_t = rec['t'] if last_t is None or rec['t'] > last_t else last_t
-                    ring.append(rec)
-                    if len(ring) >= HISTORY_MAX_BUCKETS * 2:
-                        ring = _compact_history_records(ring, last_t)
+                        needs_rewrite = True
+                    if last_t is None or tf > last_t:
+                        last_t = tf
+                    if oldest_t is None or tf < oldest_t:
+                        oldest_t = tf
         except OSError:
             pass
-        if ring and last_t is not None:
-            ring = _compact_history_records(ring, last_t)
         if legacy_membership is not None:
             membership_sig = _hash_membership(legacy_membership)
-        state = {'path': path, 'ring': ring, 'last_t': last_t, 'membership': membership_sig,
-                 'appends': 0, 'needs_compact': needs_compact}
+        if has_samples and membership_sig is None:
+            needs_rewrite = True
+        if oldest_t is not None and last_t is not None and oldest_t <= last_t - HISTORY_RETENTION_S:
+            needs_rewrite = True
+        state = {'path': path, 'last_t': last_t, 'membership': membership_sig,
+                 'appends': 0, 'needs_rewrite': needs_rewrite}
         self._history_state[provider] = state
         return state
 
     @staticmethod
-    def _write_compacted_history(path, membership_sig, ring):
+    def _rewrite_history(path, membership_sig, cutoff, extra_sample=None):
         temporary = path.with_suffix('.tmp')
-        with open(temporary, 'w', encoding='utf-8') as handle:
+        with open(temporary, 'w', encoding='utf-8') as dst:
             if membership_sig is not None:
-                handle.write(json.dumps({'meta': 'membership', 'v': membership_sig}, separators=(',', ':')) + '\n')
-            for sample in ring:
-                handle.write(json.dumps(sample, separators=(',', ':')) + '\n')
+                dst.write(json.dumps({'meta': 'membership', 'v': membership_sig}, separators=(',', ':')) + '\n')
+            if cutoff is not None:
+                try:
+                    with open(path, 'rb') as src:
+                        for raw_line in src:
+                            try:
+                                entry = json.loads(raw_line)
+                            except ValueError:
+                                continue
+                            if not isinstance(entry, dict) or entry.get('meta') == 'membership':
+                                continue
+                            t = entry.get('t')
+                            if not isinstance(t, (int, float)) or isinstance(t, bool):
+                                continue
+                            tf = float(t)
+                            if tf <= cutoff:
+                                continue
+                            rec = {'t': tf, 'all': entry.get('all'), 'used': entry.get('used'),
+                                   'reserve': bool(entry.get('reserve'))}
+                            dst.write(json.dumps(rec, separators=(',', ':')) + '\n')
+                except OSError:
+                    pass
+            if extra_sample is not None:
+                dst.write(json.dumps(extra_sample, separators=(',', ':')) + '\n')
         temporary.replace(path)
 
     def record_history(self, provider, raw):
@@ -456,25 +445,21 @@ class Hub:
                   'reserve': bool(raw['pool']['reserve_in_use'])}
         membership_changed = state['membership'] is not None and state['membership'] != signature
         if membership_changed:
-            state['ring'] = [sample]
             state['membership'] = signature
             state['last_t'] = generated
             state['appends'] = 0
-            state['needs_compact'] = False
-            self._write_compacted_history(path, signature, state['ring'])
+            state['needs_rewrite'] = False
+            self._rewrite_history(path, signature, None, sample)
             return
         first_file = state['membership'] is None and not path.exists()
         state['membership'] = signature
         state['last_t'] = generated
-        state['ring'].append(sample)
-        if len(state['ring']) > HISTORY_MAX_BUCKETS:
-            state['ring'] = _compact_history_records(state['ring'], generated)
         state['appends'] += 1
-        if first_file or state['needs_compact'] or state['appends'] >= HISTORY_COMPACT_EVERY:
-            state['ring'] = _compact_history_records(state['ring'], generated)
+        if first_file or state['needs_rewrite'] or state['appends'] >= HISTORY_REWRITE_EVERY:
+            cutoff = None if first_file else generated - HISTORY_RETENTION_S
             state['appends'] = 0
-            state['needs_compact'] = False
-            self._write_compacted_history(path, signature, state['ring'])
+            state['needs_rewrite'] = False
+            self._rewrite_history(path, signature, cutoff, sample)
         else:
             with open(path, 'a', encoding='utf-8') as handle:
                 handle.write(json.dumps(sample, separators=(',', ':')) + '\n')

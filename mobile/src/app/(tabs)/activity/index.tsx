@@ -14,7 +14,6 @@ import { system, usePalette } from '@/lib/theme';
 import type { AuthEvent } from '@/lib/types';
 
 const PAGE = 50;
-const MAX_EVENTS = 200;
 
 function dayTitle(date: Date) {
   const today = new Date();
@@ -34,7 +33,6 @@ export default function SignInsScreen() {
   const [events, setEvents] = useState<AuthEvent[]>([]);
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [more, setMore] = useState(true);
-  const [capped, setCapped] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const request = useRef(0);
@@ -43,24 +41,16 @@ export default function SignInsScreen() {
   useEffect(() => { if (params.account !== undefined) setAccount(params.account); }, [params.account]);
 
   const load = useCallback(async (append: boolean) => {
-    if (append && eventsRef.current.length >= MAX_EVENTS) {
-      setMore(false);
-      setCapped(true);
-      return;
-    }
     const generation = append ? request.current : ++request.current;
     if (append) setLoadingMore(true);
     try {
       const before = append ? eventsRef.current[eventsRef.current.length - 1]?.id ?? 0 : 0;
       const batch = await hub.history(account, before);
       if (generation !== request.current) return;
-      const combined = append ? [...eventsRef.current, ...batch] : batch;
-      const next = combined.length > MAX_EVENTS ? combined.slice(0, MAX_EVENTS) : combined;
-      const hitCap = next.length >= MAX_EVENTS && (combined.length > MAX_EVENTS || batch.length >= PAGE);
+      const next = append ? [...eventsRef.current, ...batch] : batch;
       eventsRef.current = next;
       setEvents(next);
-      setCapped(hitCap);
-      setMore(batch.length >= PAGE && !hitCap);
+      setMore(batch.length >= PAGE);
       setState('ready');
     } catch {
       if (generation !== request.current) return;
@@ -75,7 +65,6 @@ export default function SignInsScreen() {
     setState('loading');
     eventsRef.current = [];
     setEvents([]);
-    setCapped(false);
   }, [account]);
 
   // Coming back to the tab, or the hub finishing a sign-in, re-reads the newest page so recent events show at once.
@@ -149,6 +138,7 @@ export default function SignInsScreen() {
       <SectionList
         contentInsetAdjustmentBehavior="automatic" style={{ backgroundColor: system.background }} contentContainerStyle={{ paddingBottom: 40 }}
         sections={sections} keyExtractor={(event) => String(event.id)} stickySectionHeadersEnabled={false} testID="history-list"
+        initialNumToRender={20} maxToRenderPerBatch={15} updateCellsBatchingPeriod={50} windowSize={7} removeClippedSubviews
         ListHeaderComponent={header}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={async () => { setRefreshing(true); try { await load(false); } finally { setRefreshing(false); } }} />}
         renderSectionHeader={({ section }) => <Text style={styles.day} accessibilityRole="header">{section.title}</Text>}
@@ -184,8 +174,7 @@ export default function SignInsScreen() {
         onEndReached={() => { if (state === 'ready' && more && !loadingMore && events.length) load(true); }}
         ListFooterComponent={loadingMore ? <ActivityIndicator style={{ marginVertical: 20 }} />
           : state === 'ready' && events.length && !more ? <Text style={[type.footnote, { textAlign: 'center', marginTop: 20 }]}>
-            {capped ? `Showing the latest ${MAX_EVENTS} events.`
-              : snapshot?.auth_tracking_started_at ? `Tracking started ${toDate(snapshot.auth_tracking_started_at)!.toLocaleDateString([], { month: 'long', day: 'numeric' })}.` : 'That’s everything.'}
+            {snapshot?.auth_tracking_started_at ? `Tracking started ${toDate(snapshot.auth_tracking_started_at)!.toLocaleDateString([], { month: 'long', day: 'numeric' })}.` : 'That’s everything.'}
           </Text> : undefined}
       />
     </>

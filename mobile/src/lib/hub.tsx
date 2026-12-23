@@ -15,7 +15,6 @@ import { useToast } from './toast';
 const HUB_KEY = 'poolpilot.hub';
 const CACHE_KEY = 'poolpilot.cache';
 const POLL_MS = 15000;
-const CACHE_WRITE_MIN_MS = 60000;
 
 function hashString(value: string): string {
   let hash = 2166136261;
@@ -87,7 +86,6 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   const generation = useRef(0);
   const inFlight = useRef<Promise<void> | null>(null);
   const lastCachedHash = useRef('');
-  const lastCachedAt = useRef(0);
 
   const request = useCallback(<T,>(path: string, body?: unknown, timeout?: number) => {
     if (!hubRef.current) return Promise.reject(new HubError('Connect to a hub first.', 'failed'));
@@ -102,10 +100,9 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     setConnection('ok');
     setConnectionMessage('');
     const currentHub = hubRef.current;
-    if (currentHub && (forcePersist || !lastCachedAt.current || now - lastCachedAt.current >= CACHE_WRITE_MIN_MS)) {
+    if (currentHub) {
       const snapshotJson = JSON.stringify(next);
       const nextHash = hashString(`${currentHub}\0${snapshotJson}`);
-      lastCachedAt.current = now;
       if (forcePersist || nextHash !== lastCachedHash.current) {
         lastCachedHash.current = nextHash;
         AsyncStorage.setItem(CACHE_KEY, `{"hub":${JSON.stringify(currentHub)},"snapshot":${snapshotJson},"at":${now}}`).catch(() => {});
@@ -153,7 +150,6 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
           if (cached?.hub === saved && cached.snapshot) {
             snapshotRef.current = cached.snapshot;
             lastCachedHash.current = hashString(`${saved}\0${JSON.stringify(cached.snapshot)}`);
-            lastCachedAt.current = Number(cached.at) || Date.now();
             setSnapshot(cached.snapshot);
             setUpdatedAt(cached.at);
           }
@@ -190,7 +186,6 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     }
     hubRef.current = address;
     lastCachedHash.current = '';
-    lastCachedAt.current = 0;
     setHub(address);
     await AsyncStorage.setItem(HUB_KEY, address);
     apply(next, true);
@@ -202,7 +197,6 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     hubRef.current = null;
     snapshotRef.current = null;
     lastCachedHash.current = '';
-    lastCachedAt.current = 0;
     setHub(null);
     setSnapshot(null);
     setStats(null);

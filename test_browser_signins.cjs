@@ -71,4 +71,19 @@ runTest(async () => {
     'Last good request 2 s before · 6 h after sign-in · 1 h after token renewal']);
   assert.deepEqual([...app.signOutLines({...so, detail: null})], []);
   assert.deepEqual([...app.signOutLines({...so, event: 'completed'})], []);
+
+  // Windowed history pagination past 120 rows keeps full historyItems & accurate count while bounding DOM <= 120
+  run('page = "signins"; historyQuery = ""; historyTokens = false; historyView.rowsKey = ""; historyView.loadedQuery = "";');
+  await load(false, batch('completed', 50, 500));
+  await load(true, batch('completed', 50, 450));
+  await load(true, batch('completed', 50, 400));
+  assert.equal(run('historyItems.length'), 150);
+  assert.equal(run('historyView.ids.size'), 150);
+  assert.ok(rows.children.length <= 120);
+  assert.match(el('history-status').textContent, /^150 events shown/);
+  app.renderPage = app.renderHeader = () => {};
+  app.selectPage('pool');
+  assert.equal(run('historyItems.length'), 0);
+  assert.equal(run('historyView.ids.size'), 0);
+  assert.equal(rows.children.length, 0);
 });
