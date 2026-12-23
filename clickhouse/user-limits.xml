@@ -1,0 +1,14 @@
+<clickhouse>
+  <!-- Mount into /etc/clickhouse-server/users.d/user-limits.xml alongside config.d/server-limits.xml.
+       Per-query memory caps and external sort/group spill thresholds belong in users.d (ClickHouse
+       ignores <profiles> placed under config.d). -->
+  <profiles>
+    <default>
+      <!-- Cap any single query to 256 MiB inside the 512 MiB server budget. -->
+      <max_memory_usage>268435456</max_memory_usage>
+      <!-- Spill GROUP BY and ORDER BY to disk past 64 MiB (well under half of max_memory_usage). -->
+      <max_bytes_before_external_group_by>67108864</max_bytes_before_external_group_by>
+      <max_bytes_before_external_sort>67108864</max_bytes_before_external_sort>
+    </default>
+  </profiles>
+</clickhouse>

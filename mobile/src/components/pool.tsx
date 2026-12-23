@@ -14,7 +14,39 @@ import {
   returnPhrase, WINDOW_ORDER, windowTitle, type Issue,
 } from '@/lib/model';
 import { levelColor, stateColor, system, usePalette } from '@/lib/theme';
-import type { Account, Provider } from '@/lib/types';
+import type { Account, Provider, Snapshot } from '@/lib/types';
+
+const providerWindowCache = new WeakMap<Snapshot, { true?: Map<Provider, string[]>; false?: Map<Provider, string[]> }>();
+
+/** Precompute which main quota windows each provider reports in a single O(A) pass per snapshot. */
+export function providerWindowNames(snapshot: Snapshot | null, showFable: boolean): Map<Provider, string[]> {
+  if (!snapshot) return new Map();
+  let entry = providerWindowCache.get(snapshot);
+  if (!entry) {
+    entry = {};
+    providerWindowCache.set(snapshot, entry);
+  }
+  const key = showFable ? 'true' : 'false';
+  const cached = entry[key];
+  if (cached) return cached;
+  const seen = new Map<Provider, Set<string>>();
+  for (const row of accountsOf(snapshot)) {
+    let names = seen.get(row.provider);
+    if (!names) {
+      names = new Set();
+      seen.set(row.provider, names);
+    }
+    for (const window of quotaWindows(row, showFable)) {
+      if (WINDOW_ORDER.includes(window.name)) names.add(window.name);
+    }
+  }
+  const result = new Map<Provider, string[]>();
+  for (const [provider, names] of seen) {
+    result.set(provider, WINDOW_ORDER.filter((name) => names.has(name)));
+  }
+  entry[key] = result;
+  return result;
+}
 
 /** Re-renders every few seconds so "updated 20 s ago" style text stays true. */
 export function useTick(ms = 5000) {
@@ -225,7 +257,7 @@ export function PoolCard({ provider, heldOut: held = [] }: { provider: Provider;
   );
 }
 
-export function AccountRow({ account, last }: { account: Account; last?: boolean }) {
+export function AccountRow({ account, last, windowNames }: { account: Account; last?: boolean; windowNames?: string[] }) {
   const { snapshot, showFable, pending } = useHub();
   const palette = usePalette();
   const state = accountState(account, showFable);
@@ -248,8 +280,7 @@ export function AccountRow({ account, last }: { account: Account; last?: boolean
   ].filter(Boolean) as string[];
   // Every row of a provider lays out the same columns (the main windows any of its accounts report), so bars line up
   // and compare down the list.
-  const names = WINDOW_ORDER.filter((name) => accountsOf(snapshot, account.provider)
-    .some((row) => quotaWindows(row, showFable).some((window) => window.name === name)));
+  const names = windowNames ?? providerWindowNames(snapshot, showFable).get(account.provider) ?? [];
   const columns = names.map((name) => main.find((window) => window.name === name) ?? null);
   const showBars = main.length > 0 && state !== 'signin';
   return (

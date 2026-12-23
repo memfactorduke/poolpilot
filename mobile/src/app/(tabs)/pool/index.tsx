@@ -4,7 +4,7 @@ import { RefreshControl, ScrollView, Text, View } from 'react-native';
 import Animated, { FadeIn } from 'react-native-reanimated';
 
 import { HeaderButton } from '@/components/header';
-import { AccountRow, AttentionList, ConnectionLine, IssueBanner, PoolCard } from '@/components/pool';
+import { AccountRow, AttentionList, ConnectionLine, IssueBanner, PoolCard, providerWindowNames } from '@/components/pool';
 import { Button, Card, EmptyState, SectionHeader, type } from '@/components/ui';
 import { useHub } from '@/lib/hub';
 import { attention } from '@/lib/attention';
@@ -16,6 +16,7 @@ export default function PoolScreen() {
   const [refreshing, setRefreshing] = useState(false);
   // Critical problems get a banner; everything else that needs the owner is one compact row each.
   const needs = useMemo(() => attention(snapshot, stats, showFable), [snapshot, stats, showFable]);
+  const windowNamesByProvider = useMemo(() => providerWindowNames(snapshot, showFable), [snapshot, showFable]);
   const names = providers(snapshot);
 
   const onRefresh = async () => {
@@ -58,7 +59,10 @@ export default function PoolScreen() {
                   <SectionHeader title={`${providerInfo(provider).name} accounts`}
                     trailing={<Text style={[type.footnote, { marginBottom: 2 }]}>{rows.length}</Text>} />
                   <Card>
-                    {rows.map((account, index) => <AccountRow key={account.id} account={account} last={index === rows.length - 1} />)}
+                    {rows.map((account, index) => (
+                      <AccountRow key={account.id} account={account} last={index === rows.length - 1}
+                        windowNames={windowNamesByProvider.get(provider)} />
+                    ))}
                   </Card>
                 </View>
               );

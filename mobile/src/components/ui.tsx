@@ -6,7 +6,7 @@ import { SymbolView } from 'expo-symbols';
 import type { SFSymbol } from 'sf-symbols-typescript';
 import React, { useEffect } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, useWindowDimensions, View, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
-import Animated, { useAnimatedProps, useAnimatedStyle, useSharedValue, withTiming, Easing, useReducedMotion } from 'react-native-reanimated';
+import Animated, { useAnimatedProps, useSharedValue, withTiming, Easing, useReducedMotion } from 'react-native-reanimated';
 import Svg, { Circle, Path } from 'react-native-svg';
 
 import { STATE_LABEL, type AccountState } from '@/lib/model';
@@ -85,15 +85,10 @@ export function Pill({ text, color, background, symbol }: { text: string; color:
 
 export function QuotaBar({ left, height = 6, color }: { left: number; height?: number; color?: string }) {
   const palette = usePalette();
-  const reduced = useReducedMotion();
-  const width = useSharedValue(reduced ? left : 0);
-  useEffect(() => {
-    width.value = reduced ? left : withTiming(left, { duration: 650, easing: Easing.out(Easing.cubic) });
-  }, [left, reduced, width]);
-  const fill = useAnimatedStyle(() => ({ width: `${Math.max(0, Math.min(100, width.value))}%` }));
+  const clamped = Math.max(0, Math.min(100, left));
   return (
     <View style={{ height, borderRadius: height / 2, backgroundColor: palette.track, overflow: 'hidden' }}>
-      <Animated.View style={[{ height, borderRadius: height / 2, backgroundColor: color ?? levelColor(left, palette) }, fill]} />
+      <View style={{ height, borderRadius: height / 2, backgroundColor: color ?? levelColor(left, palette), width: `${clamped}%` }} />
     </View>
   );
 }
