@@ -12,6 +12,7 @@ import json
 import re
 import os
 from pathlib import Path
+import select
 import ssl
 import sys
 import threading
@@ -39,10 +40,35 @@ mb = load_module('poolpilot_subpool', ROOT / 'vendor' / 'subpool_menubar.py')
 claude = load_module('poolpilot_claude', ROOT / 'vendor' / 'claude_ext.py')
 claude.mb = mb
 
+def _is_idle_socket_usable(conn):
+    """Return False if an idle keep-alive socket is closed, errored, or has unread EOF/alert bytes."""
+    sock = getattr(conn, 'sock', None)
+    if sock is None:
+        return False
+    try:
+        fd = sock.fileno()
+        if fd < 0:
+            return False
+        if hasattr(select, 'poll'):
+            poller = select.poll()
+            poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+            if poller.poll(0):
+                return False
+        else:
+            readable, _, errored = select.select([sock], [], [sock], 0)
+            if readable or errored:
+                return False
+        if hasattr(sock, 'pending') and sock.pending() > 0:
+            return False
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 class _ConnectionPool:
     """Thread-safe pool of persistent HTTP/HTTPS keep-alive connections."""
 
-    def __init__(self, max_idle=2, idle_ttl=120.0):
+    def __init__(self, max_idle=2, idle_ttl=12.0):
         self._lock = threading.Lock()
         self._idle = []
         self._max_idle = max_idle
@@ -60,7 +86,9 @@ class _ConnectionPool:
             return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._context())
         return http.client.HTTPConnection(host, port, timeout=timeout)
 
-    def acquire(self, key, timeout):
+    def acquire(self, key, timeout, allow_reuse=True):
+        if not allow_reuse:
+            return self._connect(key, timeout), False
         now = time.monotonic()
         stale = []
         conn = None
@@ -70,7 +98,10 @@ class _ConnectionPool:
                 if now - last_used > self._idle_ttl:
                     stale.append(item_conn)
                 elif conn is None and item_key == key:
-                    conn = item_conn
+                    if _is_idle_socket_usable(item_conn):
+                        conn = item_conn
+                    else:
+                        stale.append(item_conn)
                 else:
                     kept.append((item_key, item_conn, last_used))
             self._idle = kept
@@ -131,8 +162,11 @@ def request(path, body=None, timeout=12):
     if body is not None:
         headers.update({'Content-Type': 'application/json', 'Origin': BASE})
         data = json.dumps(body).encode()
+    # Never reuse an idle pooled socket for non-idempotent POST requests, which could fail with
+    # RemoteDisconnected if the hub closed the keep-alive socket right before the write.
+    allow_reuse = method == 'GET'
     for attempt in range(2):
-        conn, reused = _HTTP_POOL.acquire(key, timeout)
+        conn, reused = _HTTP_POOL.acquire(key, timeout, allow_reuse=allow_reuse)
         keep = False
         try:
             conn.request(method, target, body=data, headers=headers)
