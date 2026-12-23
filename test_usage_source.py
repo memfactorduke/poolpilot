@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -74,3 +75,14 @@ class HTTPTest(unittest.TestCase):
     def test_without_a_configured_key_nothing_is_served(self):
         del self.app.config["usage_source_key_file"]
         self.assertEqual(self.request("GET", "/t3/v0/management/auth-files")[0], 401)
+
+    def test_key_file_atomic_replace_same_size_same_mtime_invalidates_via_inode(self):
+        key_path = Path(self.app.config["usage_source_key_file"])
+        self.assertEqual(self.request("GET", "/t3/v0/management/auth-files", key="sekret")[0], 200)
+        st = key_path.stat()
+        tmp_key = key_path.with_name("k.new")
+        tmp_key.write_text("newkey\n")  # exact same 7-byte length
+        os.utime(tmp_key, ns=(st.st_atime_ns, st.st_mtime_ns))
+        tmp_key.replace(key_path)
+        self.assertEqual(self.request("GET", "/t3/v0/management/auth-files", key="sekret")[0], 401)
+        self.assertEqual(self.request("GET", "/t3/v0/management/auth-files", key="newkey")[0], 200)

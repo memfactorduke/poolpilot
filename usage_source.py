@@ -60,7 +60,7 @@ def _cached_bearer(key_file):
         with _KEY_CACHE_LOCK:
             _KEY_CACHE.pop(path, None)
         return None
-    sig = (st.st_mtime_ns, st.st_size)
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
     with _KEY_CACHE_LOCK:
         cached = _KEY_CACHE.get(path)
         if cached is not None and cached[0] == sig:

@@ -276,17 +276,43 @@ class InventoryTest(unittest.TestCase):
             speed_check.measure = orig
         self.assertEqual([(idx, m) for idx, m, _ in probed], [('m', 'gpt-6.3-astra'), ('o', 'gpt-6.3-astra')])
 
-    def test_collect_prunes_removed_credentials_from_secondary_stores(self):
+    def test_collect_prunes_only_transient_caches_and_preserves_operator_state(self):
         f1, f2 = acct('keep.json', 'k'), acct('gone.json', 'g')
         app, rows = collect_once([f1, f2], labels={'keep.json': {'label': 'Keep'}, 'gone.json': {'label': 'Gone'}})
-        gone_id = rows['Gone']['id']
+        keep_id, gone_id = rows['Keep']['id'], rows['Gone']['id']
+        app.paid_reads[keep_id] = (1.0, {'enabled': True, 'used': 0.0, 'limit': 100.0})
         app.paid_reads[gone_id] = (1.0, {'enabled': True, 'used': 0.0, 'limit': 100.0})
         app.billing_seen['gone.json'] = (1.0, 0.5)
         app.weekly_seen['gone.json'] = (10.0, datetime(2099, 1, 1, tzinfo=timezone.utc))
         app.reserve_flags.set('gone.json', True)
         app.held_out.set('gone.json', True)
+        app.speed_checks.store('gone.json', speed_check.NOT_DELIVERING,
+                               [{'status': 200, 'tokens': 500, 'seconds': 10.0}] * 2, 'gpt-6.2-sol')
+        # Non-empty active_ids prunes transient caches only, NEVER wiping persisted ReserveFlags / HeldOut / UltrafastChecks.
         app.proxy.files = [f1]
         run_pass(app)
         self.assertEqual((gone_id in app.paid_reads, 'gone.json' in app.billing_seen, 'gone.json' in app.weekly_seen,
-                          'gone.json' in app.reserve_flags.flags, 'gone.json' in app.held_out),
-                         (False, False, False, False, False))
+                          'gone.json' in app.reserve_flags.flags, 'gone.json' in app.held_out,
+                          app.speed_checks.view('gone.json') is not None),
+                         (False, False, False, True, True, True))
+        # Empty /credentials response (proxy reload) never prunes even transient caches.
+        app.proxy.files = []
+        run_pass(app)
+        self.assertIn(keep_id, app.paid_reads)
+
+    def test_snapshot_accounts_are_copy_on_write_across_mutations(self):
+        app, rows = collect_once([acct('a.json', 'a')], labels={'a.json': {'label': 'A'}})
+        aid = rows['A']['id']
+        old_list = app.snapshot['accounts']
+        old_row = old_list[0]
+        self.assertFalse(old_row['paused'])
+        app.pause(aid, True)
+        self.assertIsNot(app.snapshot['accounts'], old_list)
+        self.assertIsNot(app.snapshot['accounts'][0], old_row)
+        self.assertFalse(old_row['paused'])
+        self.assertTrue(app.snapshot['accounts'][0]['paused'])
+        mid_row = app.snapshot['accounts'][0]
+        app.reserve(aid, True)
+        self.assertIsNot(app.snapshot['accounts'][0], mid_row)
+        self.assertFalse(mid_row['reserve'])
+        self.assertTrue(app.snapshot['accounts'][0]['reserve'])
