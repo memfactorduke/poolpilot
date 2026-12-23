@@ -142,3 +142,97 @@ class EventsTest(unittest.TestCase):
             self.assertEqual(len(app.error_reasons), mod.ERROR_REASONS_KEPT)
             self.assertNotIn(f"{0:064d}", app.error_reasons)
             self.assertIn(f"{mod.ERROR_REASONS_KEPT + 49:064d}", app.error_reasons)
+
+    def test_sqlite_device_store_and_error_reason_store_preserve_history_past_lru_caps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            # Legacy devices.json with > MAX_TAILNET_DEVICES entries migrates losslessly without dropping lowest IPs.
+            legacy = {f"100.64.{i // 256}.{i % 256}": {"name": f"dev-{i}", "os": "linux"} for i in range(600)}
+            legacy_path = state / "devices.json"
+            legacy_path.write_text(json.dumps(legacy))
+
+            app = dashboard(
+                device_store=mod.DeviceStore(state, legacy_json_path=legacy_path),
+                error_reason_store=mod.ErrorReasonStore(state),
+                _error_reason_lock=Lock(),
+            )
+            app.tailnet_names = app.device_store.recent(mod.MAX_TAILNET_DEVICES)
+            self.assertEqual(len(app.tailnet_names), mod.MAX_TAILNET_DEVICES)
+            # Device 0 (alphabetically lowest IP) is recalled from SQLite even when evicted from hot RAM LRU.
+            self.assertEqual(app.device("100.64.0.0", "codex")["name"], "dev-0")
+            self.assertEqual(app.device("100.64.2.87", "codex")["name"], "dev-599")
+            self.assertLessEqual(len(app.tailnet_names), mod.MAX_TAILNET_DEVICES)
+
+            # Error reasons survive >256 burst eviction and restarts without consuming ClickHouse budget.
+            for i in range(mod.ERROR_REASONS_KEPT + 40):
+                app.remember_reason(f"{i:064d}", f"provider said {i}")
+            self.assertEqual(len(app.error_reasons), mod.ERROR_REASONS_KEPT)
+            budget = [0]
+            self.assertEqual(app.error_reason(f"{0:064d}", budget), "provider said 0")
+            # Fresh instance (simulated restart) still recalls from error-reasons.sqlite3.
+            restarted = dashboard(error_reason_store=mod.ErrorReasonStore(state), _error_reason_lock=Lock())
+            self.assertEqual(restarted.error_reason(f"{0:064d}", [0]), "provider said 0")
+
+    def test_events_cached_handles_since_zero_and_invalidates_on_state_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy_path = Path(tmp) / "policy.json"
+            policy_path.write_text(json.dumps({"ultrafast_auth_ids": ["a.json"], "ultrafast_fallback": True}))
+            auth = SimpleNamespace(_version=1, alerts=lambda since: [], summary=lambda: ({}, None))
+            builds = [0]
+            app = dashboard(
+                config={"public_url": "https://hub.example:8319", "inference_url": "http://hub:8317",
+                        "tier_policy_path": str(policy_path)},
+                auth_history=auth, last_import=1, deferred_oversize_traces=0, last_catalog_refresh=1,
+            )
+            orig_events = app.events
+            def counted_events(since=0.0, limit=100):
+                builds[0] += 1
+                return orig_events(since, limit)
+            app.events = counted_events
+            # since=0 normalizes to sentinel bucket so repeat calls within 2s hit cache.
+            e1 = app.events_cached(0.0, 100)
+            e2 = app.events_cached(0.0, 100)
+            self.assertIs(e1, e2)
+            self.assertEqual(builds[0], 1)
+            # AuthHistory._version change immediately invalidates events_cached.
+            auth._version = 2
+            self.assertIsNot(app.events_cached(0.0, 100), e1)
+            self.assertEqual(builds[0], 2)
+            # speed_policy toggle immediately invalidates events_cached.
+            app.set_ultrafast_fallback(False)
+            self.assertEqual(builds[0], 2)
+            app.events_cached(0.0, 100)
+            self.assertEqual(builds[0], 3)
+            # storage_space and trace_health staleness immediately invalidate events_cached.
+            app.storage_space = (1, 100)
+            app.events_cached(0.0, 100)
+            self.assertEqual(builds[0], 4)
+            app.ingest_passes = [True]
+            app.last_ingest_success = 0.0
+            app.events_cached(0.0, 100)
+            self.assertEqual(builds[0], 5)
+
+    def test_ingest_skips_sleep_when_full_batch_imported(self):
+        sleeps = []
+        batches = [(500, 0), (12, 0)]
+        app = dashboard(db_ready=True, speeds_ready=True, logs=Path("/tmp"), state=Path("/tmp"),
+                        chunk_index=None, disk_checked=float("inf"))
+        orig_ingest_logs = mod.traces.ingest_logs
+        orig_sleep = mod.time.sleep
+        class Done(BaseException): pass
+        def fake_ingest(*_):
+            if not batches:
+                raise Done
+            return batches.pop(0)
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            raise Done
+        mod.traces.ingest_logs = fake_ingest
+        mod.time.sleep = fake_sleep
+        try:
+            with self.assertRaises(Done):
+                app.ingest()
+        finally:
+            mod.traces.ingest_logs = orig_ingest_logs
+            mod.time.sleep = orig_sleep
+        self.assertEqual(sleeps, [3])  # skipped sleep after 500-file batch, slept once after 12-file tail

@@ -66,7 +66,7 @@ class ModelPolicy:
             return None
         try:
             st = os.stat(path)
-            return (st.st_mtime_ns, st.st_size)
+            return (st.st_ino, st.st_mtime_ns, st.st_size)
         except OSError:
             return None
 
@@ -74,17 +74,27 @@ class ModelPolicy:
         with self._cache_lock:
             self._cached = None
 
+    def peek(self):
+        """Return cached (rules, revision) if still within TTL and config stat is unchanged, else None."""
+        stat_key = self._config_stat()
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._cached
+            if cached is not None:
+                cached_stat, expires_at, rules, revision = cached
+                if cached_stat == stat_key and now < expires_at:
+                    return rules, revision
+        return None
+
     def read(self, bypass_cache=False):
         stat_key = self._config_stat()
         if not bypass_cache:
+            now = time.monotonic()
             with self._cache_lock:
                 cached = self._cached
                 if cached is not None:
                     cached_stat, expires_at, rules, revision = cached
-                    if stat_key is not None:
-                        if cached_stat == stat_key:
-                            return rules, revision
-                    elif time.monotonic() < expires_at:
+                    if cached_stat == stat_key and now < expires_at:
                         return rules, revision
         config, revision = self.proxy.configuration()
         raw_rules = (config.get('oauth') or {}).get('excluded-models') or {}

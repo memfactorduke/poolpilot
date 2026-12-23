@@ -1,6 +1,8 @@
+import os
 from pathlib import Path
 import tempfile
 from threading import Lock
+import time
 import unittest
 
 from dashboard import Dashboard, codex_picker_model
@@ -88,9 +90,24 @@ class ModelPolicyTest(unittest.TestCase):
             policy.read()
             policy.read()
             self.assertEqual(calls['config'], 1)
-            cfg.write_text('v2-changed-size')
+            self.assertIsNotNone(policy.peek())
+            # Atomic replace with identical size & mtime still invalidates via st_ino.
+            st = cfg.stat()
+            replacement = Path(tmp) / 'active.conf.tmp'
+            replacement.write_text('v9')  # exact same 2-byte size as 'v1'
+            os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+            replacement.replace(cfg)
+            self.assertIsNone(policy.peek())
             policy.read()
             self.assertEqual(calls['config'], 2)
+            # TTL expiration still invalidates even when stat_key is unchanged.
+            short_policy = ModelPolicy(proxy, Path(tmp), config_path=cfg, cache_ttl=0.02)
+            short_policy.read()
+            before = calls['config']
+            time.sleep(0.03)
+            self.assertIsNone(short_policy.peek())
+            short_policy.read()
+            self.assertEqual(calls['config'], before + 1)
 
             app = Dashboard.__new__(Dashboard)
             app.__dict__.update(lock=Lock(), catalog_lock=Lock(), catalogs={}, catalog_file=Path(tmp) / 'cat.json',
@@ -102,3 +119,13 @@ class ModelPolicyTest(unittest.TestCase):
             self.assertIs(first, second)
             self.assertEqual(calls['models'], 1)
             self.assertIsInstance(app.catalogs['0.177.4'], bytes)
+
+            # _publish_tier_policy clears _speed_policy_cache immediately.
+            tier_path = Path(tmp) / 'tier.json'
+            app.config = {'tier_policy_path': str(tier_path)}
+            app.speed_lock = Lock()
+            app.ultrafast_auth_ids = None
+            app.ultrafast_model_map = None
+            self.assertFalse(app.speed_policy()['configured'])
+            app.publish_tier_policy(['u1.json'], {'u1.json': ['gpt-6.3-astra']})
+            self.assertTrue(app.speed_policy()['configured'])
