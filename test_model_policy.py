@@ -68,3 +68,37 @@ class ModelPolicyTest(unittest.TestCase):
             original = {**model, **changed}
             with self.subTest(changed=changed):
                 self.assertEqual(codex_picker_model(original, '0.177.4'), original)
+
+    def test_model_policy_caches_by_mtime_size_and_codex_catalog_cached_reuses_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / 'active.conf'
+            cfg.write_text('v1')
+            calls = {'config': 0, 'models': 0}
+
+            class CountingProxy(ConfigProxy):
+                def configuration(self):
+                    calls['config'] += 1
+                    return super().configuration()
+                def get_models(self, provider, version):
+                    calls['models'] += 1
+                    return super().get_models(provider, version)
+
+            proxy = CountingProxy()
+            policy = ModelPolicy(proxy, Path(tmp), config_path=cfg, cache_ttl=60.0)
+            policy.read()
+            policy.read()
+            self.assertEqual(calls['config'], 1)
+            cfg.write_text('v2-changed-size')
+            policy.read()
+            self.assertEqual(calls['config'], 2)
+
+            app = Dashboard.__new__(Dashboard)
+            app.__dict__.update(lock=Lock(), catalog_lock=Lock(), catalogs={}, catalog_file=Path(tmp) / 'cat.json',
+                                proxy=proxy, policy=policy,
+                                snapshot={'updated_at': 1, 'accounts': [{'provider': 'codex', 'enabled': True,
+                                                                        'models': ['gpt-6.1-sol', 'gpt-6-sol']}]})
+            first = app.codex_catalog_cached('0.177.4')
+            second = app.codex_catalog_cached('0.177.4')
+            self.assertIs(first, second)
+            self.assertEqual(calls['models'], 1)
+            self.assertIsInstance(app.catalogs['0.177.4'], bytes)

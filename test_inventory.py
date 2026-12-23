@@ -275,3 +275,18 @@ class InventoryTest(unittest.TestCase):
         finally:
             speed_check.measure = orig
         self.assertEqual([(idx, m) for idx, m, _ in probed], [('m', 'gpt-6.3-astra'), ('o', 'gpt-6.3-astra')])
+
+    def test_collect_prunes_removed_credentials_from_secondary_stores(self):
+        f1, f2 = acct('keep.json', 'k'), acct('gone.json', 'g')
+        app, rows = collect_once([f1, f2], labels={'keep.json': {'label': 'Keep'}, 'gone.json': {'label': 'Gone'}})
+        gone_id = rows['Gone']['id']
+        app.paid_reads[gone_id] = (1.0, {'enabled': True, 'used': 0.0, 'limit': 100.0})
+        app.billing_seen['gone.json'] = (1.0, 0.5)
+        app.weekly_seen['gone.json'] = (10.0, datetime(2099, 1, 1, tzinfo=timezone.utc))
+        app.reserve_flags.set('gone.json', True)
+        app.held_out.set('gone.json', True)
+        app.proxy.files = [f1]
+        run_pass(app)
+        self.assertEqual((gone_id in app.paid_reads, 'gone.json' in app.billing_seen, 'gone.json' in app.weekly_seen,
+                          'gone.json' in app.reserve_flags.flags, 'gone.json' in app.held_out),
+                         (False, False, False, False, False))

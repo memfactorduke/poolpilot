@@ -11,10 +11,13 @@ In T3 Code, add a CLI Proxy usage source with the URL `<public_url>/t3` and the 
 so keep it apart from the inference key that every client carries.
 """
 import datetime as dt
+import gzip
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
+from threading import Lock
 from urllib.parse import parse_qs
 
 from reauth import ReauthError
@@ -25,6 +28,53 @@ CODEX_CREDITS = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
 CODEX_CONSUME = CODEX_CREDITS + "/consume"
 CLAUDE_USAGE = "https://api.anthropic.com/api/oauth/usage"
 WINDOW_SECONDS = {"Session": 18000, "Weekly": 604800}
+_MAX_MODEL_CACHE = 256
+_MAX_APICALL_CACHE = 512
+_KEY_CACHE_LOCK = Lock()
+_KEY_CACHE = {}
+
+
+class CachedPayload:
+    """Immutable pre-serialized JSON response bytes + lazily compressed gzip bytes."""
+    __slots__ = ("raw", "_gz")
+
+    def __init__(self, payload):
+        self.raw = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._gz = None
+
+    def bytes_for(self, gzip_ok):
+        if not gzip_ok:
+            return self.raw, False
+        gz = self._gz
+        if gz is None:
+            gz = gzip.compress(self.raw, compresslevel=5)
+            self._gz = gz
+        return gz, True
+
+
+def _cached_bearer(key_file):
+    path = str(key_file)
+    try:
+        st = os.stat(path)
+    except OSError:
+        with _KEY_CACHE_LOCK:
+            _KEY_CACHE.pop(path, None)
+        return None
+    sig = (st.st_mtime_ns, st.st_size)
+    with _KEY_CACHE_LOCK:
+        cached = _KEY_CACHE.get(path)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    try:
+        key = Path(path).read_text().strip()
+    except OSError:
+        return None
+    expected = f"Bearer {key}".encode() if key else b""
+    with _KEY_CACHE_LOCK:
+        if len(_KEY_CACHE) >= 16:
+            _KEY_CACHE.clear()
+        _KEY_CACHE[path] = (sig, expected)
+    return expected
 
 
 def key_ok(config, client_ip, authorization):
@@ -32,11 +82,8 @@ def key_ok(config, client_ip, authorization):
     key_file = config.get("usage_source_key_file")
     if not key_file or client_ip != "127.0.0.1":
         return False
-    try:
-        key = Path(key_file).read_text().strip()
-    except OSError:
-        return False
-    return bool(key) and hmac.compare_digest(authorization.encode(), f"Bearer {key}".encode())
+    expected = _cached_bearer(key_file)
+    return bool(expected) and hmac.compare_digest(authorization.encode(), expected)
 
 
 def pool_accounts(rows):
@@ -194,11 +241,92 @@ def api_call(rows, body, use_reset):
     return {"status_code": status, "body": json.dumps(payload)}
 
 
+def _snapshot_cache(app):
+    """Per-snapshot immutable cache of pre-serialized /t3/* responses, invalidated on snapshot change."""
+    with app.lock:
+        accounts = app.snapshot["accounts"]
+        key = (getattr(app, "_snapshot_version", 0), id(accounts), len(accounts))
+        cache = getattr(app, "_t3_cache", None)
+        if cache is not None and cache["key"] == key:
+            return cache
+        rows = tuple(accounts)
+    by_name = pool_accounts(rows)
+    by_id = {row["id"]: row for row in rows if row.get("provider") in ("codex", "claude") and "id" in row}
+    cache = {
+        "key": key,
+        "rows": rows,
+        "by_name": by_name,
+        "by_id": by_id,
+        "auth_files": CachedPayload(auth_files(rows)),
+        "models": {},
+        "api_calls": {},
+        "lock": Lock(),
+    }
+    try:
+        setattr(app, "_t3_cache", cache)
+    except AttributeError:
+        pass
+    return cache
+
+
+_NOT_FOUND_PAYLOAD = CachedPayload({"error": "Not found."})
+_NO_ACCOUNT_PAYLOAD = CachedPayload({"error": "PoolPilot has no such account."})
+_RESET_OK_PAYLOAD = CachedPayload({"status": "ok"})
+
+
+def handle_cached(app, method, path, read_body, query=""):
+    """Route one request under PREFIX. Returns (HTTP status, CachedPayload | dict)."""
+    name = path[len(PREFIX):] if path.startswith(PREFIX) else None
+    if method == "POST" and name == "reset-quota":
+        read_body()
+        return 200, _RESET_OK_PAYLOAD  # use_reset already cleared the proxy's cooldown for the account
+    if name not in ("auth-files", "auth-files/models", "api-call"):
+        return 404, _NOT_FOUND_PAYLOAD
+    cache = _snapshot_cache(app)
+    if method == "GET" and name == "auth-files":
+        return 200, cache["auth_files"]
+    if method == "GET" and name == "auth-files/models":
+        account_name = (parse_qs(query).get("name") or [""])[0]
+        with cache["lock"]:
+            cached = cache["models"].get(account_name)
+        if cached is not None:
+            return cached
+        row = cache["by_name"].get(account_name)
+        if row is None:
+            return 404, _NO_ACCOUNT_PAYLOAD
+        result = (200, CachedPayload({"models": [{"id": model} for model in row.get("models") or []]}))
+        with cache["lock"]:
+            if len(cache["models"]) >= _MAX_MODEL_CACHE:
+                cache["models"].pop(next(iter(cache["models"])))
+            cache["models"][account_name] = result
+        return result
+    if method == "POST" and name == "api-call":
+        body = read_body()
+        req_method = str(body.get("method") or "GET").upper()
+        url = body.get("url")
+        auth_index = body.get("auth_index")
+        if req_method == "GET" and isinstance(auth_index, str) and isinstance(url, str):
+            call_key = (auth_index, url)
+            with cache["lock"]:
+                cached = cache["api_calls"].get(call_key)
+            if cached is not None:
+                return 200, cached
+            row = cache["by_id"].get(auth_index)
+            payload = CachedPayload(api_call((row,) if row is not None else (), body, app.use_reset))
+            with cache["lock"]:
+                if len(cache["api_calls"]) >= _MAX_APICALL_CACHE:
+                    cache["api_calls"].pop(next(iter(cache["api_calls"])))
+                cache["api_calls"][call_key] = payload
+            return 200, payload
+        return 200, api_call(cache["rows"], body, app.use_reset)
+    return 404, _NOT_FOUND_PAYLOAD
+
+
 def handle(app, method, path, read_body, query=""):
     """Route one request under PREFIX. Returns (HTTP status, JSON payload)."""
     name = path[len(PREFIX):] if path.startswith(PREFIX) else None
     with app.lock:
-        rows = [dict(row) for row in app.snapshot["accounts"]]
+        rows = tuple(app.snapshot["accounts"])
     if method == "GET" and name == "auth-files":
         return 200, auth_files(rows)
     if method == "GET" and name == "auth-files/models":
