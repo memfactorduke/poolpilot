@@ -37,7 +37,6 @@ def refresh_cause(error):
 ROUTINE_RETENTION_SECONDS = 90 * 86400
 ROUTINE_EVENTS = ('token_refreshed', 'token_expiry_updated', 'access_token_expired')
 SUMMARY_CACHE_TTL = 300.0
-PRUNE_INTERVAL_SECONDS = 3600.0
 PRUNE_BATCH_LIMIT = 5000
 
 
@@ -46,9 +45,9 @@ class AuthHistory:
         self.path = state / 'auth-history.sqlite3'
         self.lock = Lock()
         self._db = None
+        self._version = 0
         self._summary_cache = None
         self._summary_cached_at = 0.0
-        self._last_prune = 0.0
         descriptor = os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600)
         os.close(descriptor)
         os.chmod(self.path, 0o600)
@@ -64,6 +63,12 @@ class AuthHistory:
                 CREATE INDEX IF NOT EXISTS events_account ON events(account_id, id);
                 CREATE INDEX IF NOT EXISTS events_attempt ON events(attempt);
                 CREATE INDEX IF NOT EXISTS events_observed_at ON events(observed_at);
+                CREATE INDEX IF NOT EXISTS events_lifecycle
+                    ON events(account_id, event, action, observed_at, occurred_at)
+                    WHERE account_id IS NOT NULL AND event IN ('completed', 'sign_in_required');
+                CREATE INDEX IF NOT EXISTS events_alerts
+                    ON events(observed_at, id)
+                    WHERE event IN ('sign_in_required', 'sign_in_restored', 'failed');
                 CREATE TABLE IF NOT EXISTS observations (account_id TEXT PRIMARY KEY, data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value REAL NOT NULL);
             ''')
@@ -79,8 +84,6 @@ class AuthHistory:
             for row in pending:
                 self.insert(db, 'attempt:' + row['attempt'] + ':interrupted', time.time(), row['account_id'],
                             row['provider'], row['label'], 'interrupted', row['action'], row['source'], row['attempt'])
-            self._prune_db(db, time.time(), ROUTINE_RETENTION_SECONDS, batch_limit=PRUNE_BATCH_LIMIT)
-            self._last_prune = time.monotonic()
 
     def _open(self):
         if self._db is None:
@@ -122,6 +125,7 @@ class AuthHistory:
                 with db:
                     yield db
                 if db.total_changes != before:
+                    self._version += 1
                     self._summary_cache = None
             except sqlite3.Error as error:
                 if db is not None:
@@ -158,12 +162,10 @@ class AuthHistory:
                 return deleted
 
     def prune(self, now=None, max_age_seconds=ROUTINE_RETENTION_SECONDS, batch_limit=None):
-        """Delete old routine token-refresh events while keeping sign-in lifecycle history."""
+        """Explicitly delete old routine token-refresh events while keeping sign-in lifecycle history."""
         now = time.time() if now is None else now
         with self.connect() as db:
-            deleted = self._prune_db(db, now, max_age_seconds, batch_limit=batch_limit)
-            self._last_prune = time.monotonic()
-            return deleted
+            return self._prune_db(db, now, max_age_seconds, batch_limit=batch_limit)
 
     @staticmethod
     def insert(db, key, occurred, account, provider, label, event, action='observation', source='proxy', attempt=None, expires=None):
@@ -232,9 +234,6 @@ class AuthHistory:
                                (json.dumps(detail), f'observation:{identifier}:sign_in_required:{since}'))
                 if previous is None or current != old:
                     db.execute('INSERT OR REPLACE INTO observations VALUES (?, ?)', (identifier, json.dumps(current)))
-            if time.monotonic() - self._last_prune >= PRUNE_INTERVAL_SECONDS:
-                self._prune_db(db, now, ROUTINE_RETENTION_SECONDS, batch_limit=PRUNE_BATCH_LIMIT)
-                self._last_prune = time.monotonic()
 
     def summary(self):
         with self.lock:
@@ -249,11 +248,21 @@ class AuthHistory:
                 max(CASE WHEN event = 'completed' THEN occurred_at END) AS last_sign_in_at,
                 max(CASE WHEN event = 'completed' AND action = 'reauth' THEN occurred_at END) AS last_reauthenticated_at,
                 sum(event = 'sign_in_required' AND observed_at >= ?) AS sign_in_required_count_30d
-                FROM events WHERE account_id IS NOT NULL GROUP BY account_id''',
+                FROM events
+                WHERE account_id IS NOT NULL AND event IN ('completed', 'sign_in_required')
+                GROUP BY account_id''',
                               (cutoff, cutoff)).fetchall()
             summary = {row['account_id']: dict(row) for row in rows}
             for row in db.execute('SELECT * FROM observations'):
-                summary.setdefault(row['account_id'], {}).update(json.loads(row['data']))
+                account_id = row['account_id']
+                entry = summary.setdefault(account_id, {
+                    'account_id': account_id,
+                    'reauth_count_30d': 0,
+                    'last_sign_in_at': None,
+                    'last_reauthenticated_at': None,
+                    'sign_in_required_count_30d': 0,
+                })
+                entry.update(json.loads(row['data']))
             started = db.execute("SELECT value FROM metadata WHERE key = 'tracking_started_at'").fetchone()[0]
             self._summary_cache = (summary, started)
             self._summary_cached_at = time.monotonic()

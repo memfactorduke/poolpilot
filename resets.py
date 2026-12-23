@@ -5,10 +5,14 @@ ChatGPT gives some plans free "reset my usage limit" credits, and Anthropic give
 resets on a slow cadence and redeems one when an operator asks. It only ever uses a reset the account already has;
 it never buys one.
 """
+from collections.abc import Sequence
 import datetime as dt
 import json
 import math
+import os
+from pathlib import Path
 import re
+import sqlite3
 from threading import Lock
 import sys
 import time
@@ -27,8 +31,6 @@ CLAUDE_PROGRAM = "cedar_ember"
 CLAUDE_GRANT_ID = re.compile(r"^[a-z0-9_-]{1,40}$")
 POLL_SECONDS = 600
 RETRY_SECONDS = 120  # a failed read is tried again this much sooner than a regular poll
-MAX_RESETS_PER_GRANT = 64
-MAX_TOTAL_GRANTS = 256
 MAX_CACHED_ACCOUNTS = 2048
 OUTCOMES = {
     "already_redeemed": "That reset was already used. Refresh and try again.",
@@ -63,8 +65,84 @@ def available_credits(data):
     return credits
 
 
+class GrantList(Sequence):
+    """Lossless O(grants) sequence of reset uses with exact integer counts."""
+    __slots__ = ("_entries", "_total")
+
+    def __init__(self, entries=()):
+        items = []
+        total = 0
+        for grant, count in entries:
+            if count > 0:
+                items.append((grant, count))
+                total += count
+        self._entries = tuple(items)
+        self._total = total
+
+    @property
+    def grants(self):
+        return self._entries
+
+    def __len__(self):
+        return self._total
+
+    def __bool__(self):
+        return self._total > 0
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            start, stop, step = index.indices(self._total)
+            if step == 1:
+                if start >= stop:
+                    return GrantList()
+                return self._slice_contiguous(start, stop)
+            return [self[i] for i in range(start, stop, step)]
+        if index < 0:
+            index += self._total
+        if index < 0 or index >= self._total:
+            raise IndexError("GrantList index out of range")
+        offset = index
+        for grant, count in self._entries:
+            if offset < count:
+                return dict(grant)
+            offset -= count
+        raise IndexError("GrantList index out of range")
+
+    def _slice_contiguous(self, start, stop):
+        out = []
+        pos = 0
+        for grant, count in self._entries:
+            end = pos + count
+            if end > start and pos < stop:
+                lo = max(pos, start)
+                hi = min(end, stop)
+                if hi > lo:
+                    out.append((grant, hi - lo))
+            pos = end
+            if pos >= stop:
+                break
+        return GrantList(out)
+
+    def __iter__(self):
+        for grant, count in self._entries:
+            for _ in range(count):
+                yield dict(grant)
+
+    def __eq__(self, other):
+        if isinstance(other, GrantList):
+            return self._entries == other._entries
+        if isinstance(other, list):
+            if len(other) != self._total:
+                return False
+            return all(a == b for a, b in zip(self, other))
+        return NotImplemented
+
+    def __repr__(self):
+        return f"GrantList(total={self._total}, grants={len(self._entries)})"
+
+
 def claude_grants(data):
-    """The Claude resets the account holds that clear its weekly limit, one entry per use, Anthropic's next pick first.
+    """The Claude resets the account holds that clear its weekly limit, Anthropic's next pick first.
 
     Full resets clear the 5-hour and weekly limits; weekly resets clear only the weekly one, which is the limit that
     keeps an account out for days. Fable resets (gives_back_weekly) only return what Fable used; fable_grants counts
@@ -72,7 +150,7 @@ def claude_grants(data):
     """
     status = (data or {}).get("cedar_ember")
     if not isinstance(status, dict) or not status.get("eligible"):
-        return []
+        return GrantList()
     grants = [grant for grant in status.get("grants") or [] if isinstance(grant, dict)
               and isinstance(grant.get("id"), str) and CLAUDE_GRANT_ID.match(grant["id"])
               and not grant.get("paused") and not grant.get("gives_back_weekly")
@@ -81,21 +159,17 @@ def claude_grants(data):
               and grant["resets_left"] > 0]
     first = status.get("next_grant_id")
     grants.sort(key=lambda grant: (grant["id"] != first, expiry_key(grant.get("ends_at"))))
-    result = []
+    entries = []
     for grant in grants:
-        count = min(grant["resets_left"], MAX_RESETS_PER_GRANT, MAX_TOTAL_GRANTS - len(result))
-        if count <= 0:
-            break
         clears = list(grant["clears"])
         template = {"id": grant["id"], "title": grant.get("label") or "Limit reset",
                     "expires_at": grant.get("ends_at"), "clears": clears}
-        for _ in range(count):
-            result.append(dict(template))
-    return result
+        entries.append((template, grant["resets_left"]))
+    return GrantList(entries)
 
 
 def fable_grants(data):
-    """The Claude Fable resets the account holds, one entry per use, Anthropic's next pick first.
+    """The Claude Fable resets the account holds, Anthropic's next pick first.
 
     A Fable reset (gives_back_weekly) refills the Fable weekly cap (seven_day_overage_included) and returns what Fable
     used to the weekly limit, without moving the weekly reset day. On Team seats it also clears the 5-hour window;
@@ -104,7 +178,7 @@ def fable_grants(data):
     """
     status = (data or {}).get("cedar_ember")
     if not isinstance(status, dict) or not status.get("eligible"):
-        return []
+        return GrantList()
     grants = [grant for grant in status.get("grants") or [] if isinstance(grant, dict)
               and isinstance(grant.get("id"), str) and CLAUDE_GRANT_ID.match(grant["id"])
               and not grant.get("paused") and grant.get("gives_back_weekly") is True
@@ -112,19 +186,15 @@ def fable_grants(data):
               and grant["resets_left"] > 0]
     first = status.get("next_grant_id")
     grants.sort(key=lambda grant: (grant["id"] != first, expiry_key(grant.get("ends_at"))))
-    result = []
+    entries = []
     for grant in grants:
-        count = min(grant["resets_left"], MAX_RESETS_PER_GRANT, MAX_TOTAL_GRANTS - len(result))
-        if count <= 0:
-            break
         clears = [item for item in grant.get("clears") or [] if isinstance(item, str)]
         percent_used = grant["percent_used"] if isinstance(grant.get("percent_used"), dict) else {}
         template = {"id": grant["id"], "title": grant.get("label") or "Fable reset",
                     "expires_at": grant.get("ends_at"), "clears": clears, "fable": True,
                     "usable_now": grant.get("usable_now") is not False, "percent_used": percent_used}
-        for _ in range(count):
-            result.append(dict(template))
-    return result
+        entries.append((template, grant["resets_left"]))
+    return GrantList(entries)
 
 
 def fable_refills(credit):
@@ -144,53 +214,152 @@ def fable_refills(credit):
 
 def fable_summary(credits):
     """A Fable reset count for the row: how many, the soonest expiry, and whether they also clear the 5-hour window."""
-    return {**summary(credits), "clears_session": any("five_hour" in credit["clears"] for credit in credits)}
+    if isinstance(credits, GrantList):
+        clears = any("five_hour" in grant["clears"] for grant, _ in credits._entries)
+    else:
+        clears = any("five_hour" in credit["clears"] for credit in credits)
+    return {**summary(credits), "clears_session": clears}
 
 
 def summary(credits):
     """What leaves the hub: a count and the soonest expiry. Credit IDs stay on the hub."""
-    expiries = sorted((credit["expires_at"] for credit in credits), key=expiry_key)
-    return {"available": len(credits), "next_expiry": expiries[0] if expiries else None}
+    if isinstance(credits, GrantList):
+        if not credits:
+            return {"available": 0, "next_expiry": None}
+        soonest = min((grant["expires_at"] for grant, _ in credits._entries), key=expiry_key)
+        return {"available": len(credits), "next_expiry": soonest}
+    if not credits:
+        return {"available": 0, "next_expiry": None}
+    available = sum(credit.get("count", 1) for credit in credits)
+    soonest = min((credit["expires_at"] for credit in credits), key=expiry_key)
+    return {"available": available, "next_expiry": soonest}
 
 
 class BankedResets:
-    def __init__(self, proxy, state_dir):
+    def __init__(self, proxy, state_dir, hot_limit=MAX_CACHED_ACCOUNTS):
         self.proxy = proxy
-        self.log = state_dir / "resets.jsonl"
+        self.state_dir = Path(state_dir)
+        self.log = self.state_dir / "resets.jsonl"
+        self._spill_path = self.state_dir / "resets-cache.sqlite3"
+        self._hot_limit = max(1, int(hot_limit))
         self.lock = Lock()
         self.redeem_lock = Lock()  # one redemption at a time, so two clicks can't spend two credits
-        self.cache = {}  # account handle -> (monotonic time read, summary)
-        self.fable = {}  # Claude account handle -> Fable reset summary, kept apart so a count never mixes kinds
+        self.cache = {}  # hot LRU: account handle -> (monotonic time read, summary)
+        self.fable = {}  # hot LRU: Claude account handle -> Fable reset summary
+        self._db = None
+
+    def _ensure_spill_locked(self):
+        if self._db is None:
+            os.close(os.open(self._spill_path, os.O_CREAT | os.O_WRONLY, 0o600))
+            os.chmod(self._spill_path, 0o600)
+            db = sqlite3.connect(self._spill_path, timeout=10, check_same_thread=False)
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA cache_size = -128")
+            db.execute("PRAGMA journal_size_limit = 4194304")
+            db.execute("PRAGMA busy_timeout = 10000")
+            # Monotonic timestamps are process-local, so start fresh on each new BankedResets instance.
+            with db:
+                db.executescript("""
+                    DROP TABLE IF EXISTS reset_cache;
+                    DROP TABLE IF EXISTS fable_cache;
+                    CREATE TABLE reset_cache (id TEXT PRIMARY KEY, polled_at REAL NOT NULL, data TEXT);
+                    CREATE TABLE fable_cache (id TEXT PRIMARY KEY, data TEXT);
+                """)
+            self._db = db
+        return self._db
+
+    def close(self):
+        with self.lock:
+            if self._db is not None:
+                try:
+                    self._db.close()
+                except sqlite3.Error:
+                    pass
+                self._db = None
+
+    def __del__(self):
+        db = getattr(self, "_db", None)
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+            self._db = None
+
+    def _get_cache_locked(self, identifier):
+        hit = self.cache.get(identifier)
+        if hit is not None:
+            return hit
+        if self._db is not None:
+            row = self._db.execute("SELECT polled_at, data FROM reset_cache WHERE id = ?", (identifier,)).fetchone()
+            if row is not None:
+                return (row[0], json.loads(row[1]) if row[1] is not None else None)
+        return None
+
+    def _get_fable_locked(self, identifier):
+        if identifier in self.fable:
+            return self.fable[identifier]
+        if self._db is not None:
+            row = self._db.execute("SELECT data FROM fable_cache WHERE id = ?", (identifier,)).fetchone()
+            if row is not None:
+                return json.loads(row[0]) if row[0] is not None else None
+        return None
 
     def due(self, identifier, now):
         with self.lock:
-            return now - self.cache.get(identifier, (-math.inf, None))[0] >= POLL_SECONDS
+            entry = self._get_cache_locked(identifier)
+            polled_at = entry[0] if entry is not None else -math.inf
+            return now - polled_at >= POLL_SECONDS
 
     def summary_for(self, identifier):
         with self.lock:
-            return self.cache.get(identifier, (0, None))[1]
+            entry = self._get_cache_locked(identifier)
+            return entry[1] if entry is not None else None
 
     def remember(self, identifier, value, now=None):
+        ts = time.monotonic() if now is None else now
         with self.lock:
             self.cache.pop(identifier, None)
-            self.cache[identifier] = (time.monotonic() if now is None else now, value)
-            while len(self.cache) > MAX_CACHED_ACCOUNTS:
-                self.cache.pop(next(iter(self.cache)))
+            self.cache[identifier] = (ts, value)
+            if self._db is not None:
+                with self._db:
+                    self._db.execute("DELETE FROM reset_cache WHERE id = ?", (identifier,))
+            if len(self.cache) > self._hot_limit:
+                db = self._ensure_spill_locked()
+                spilled = []
+                while len(self.cache) > self._hot_limit:
+                    evicted_id = next(iter(self.cache))
+                    evicted_ts, evicted_val = self.cache.pop(evicted_id)
+                    spilled.append((evicted_id, evicted_ts, None if evicted_val is None else json.dumps(evicted_val)))
+                with db:
+                    db.executemany("INSERT OR REPLACE INTO reset_cache (id, polled_at, data) VALUES (?, ?, ?)", spilled)
 
     def fable_for(self, identifier):
         with self.lock:
-            return self.fable.get(identifier)
+            return self._get_fable_locked(identifier)
 
     def remember_fable(self, identifier, value):
         with self.lock:
             self.fable.pop(identifier, None)
             self.fable[identifier] = value
-            while len(self.fable) > MAX_CACHED_ACCOUNTS:
-                self.fable.pop(next(iter(self.fable)))
+            if self._db is not None:
+                with self._db:
+                    self._db.execute("DELETE FROM fable_cache WHERE id = ?", (identifier,))
+            if len(self.fable) > self._hot_limit:
+                db = self._ensure_spill_locked()
+                spilled = []
+                while len(self.fable) > self._hot_limit:
+                    evicted_id = next(iter(self.fable))
+                    evicted_val = self.fable.pop(evicted_id)
+                    spilled.append((evicted_id, None if evicted_val is None else json.dumps(evicted_val)))
+                with db:
+                    db.executemany("INSERT OR REPLACE INTO fable_cache (id, data) VALUES (?, ?)", spilled)
 
     def prune(self, active_ids):
         """Drop cached entries for credentials no longer present in the pool."""
         keep = set(active_ids)
+        if not keep:
+            return 0
         with self.lock:
             removed = 0
             for store in (self.cache, self.fable):
@@ -198,6 +367,13 @@ class BankedResets:
                 for key in stale:
                     del store[key]
                 removed += len(stale)
+            if self._db is not None:
+                with self._db:
+                    for table in ("reset_cache", "fable_cache"):
+                        stale = [(row[0],) for row in self._db.execute(f"SELECT id FROM {table}") if row[0] not in keep]
+                        if stale:
+                            self._db.executemany(f"DELETE FROM {table} WHERE id = ?", stale)
+                            removed += len(stale)
             return removed
 
     def remember_kind(self, identifier, credits, fable):
