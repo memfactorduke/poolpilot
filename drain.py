@@ -85,6 +85,8 @@ def paid_usage(body):
 
 
 _RESPONSE = b"\n=== API RESPONSE "
+_RESPONSE_STR = "\n=== API RESPONSE "
+_HEADER_CAP = 16384
 _OVERAGE_IN_USE = re.compile(rb"^Anthropic-Ratelimit-Unified-Overage-In-Use:\s*true\s*$", re.I | re.M)
 _OVERAGE_SHARE = re.compile(rb"^Anthropic-Ratelimit-Unified-Overage-Utilization:\s*([0-9.]+)\s*$", re.I | re.M)
 
@@ -93,20 +95,72 @@ _WEEK_SHARE = re.compile(rb"^Anthropic-Ratelimit-Unified-7d-Utilization:\s*([0-9
 _WEEK_RESET = re.compile(rb"^Anthropic-Ratelimit-Unified-7d-Reset:\s*([0-9]+)\s*$", re.I | re.M)
 
 
+class ReplyHeadersCollector:
+    """Single-pass streaming collector for the last `=== API RESPONSE ...` header block (<= 16 KiB)."""
+    __slots__ = ("_buf", "_capturing", "_saw")
+
+    def __init__(self):
+        self._buf = bytearray()
+        self._capturing = False
+        self._saw = False
+
+    def feed_line(self, line, normalized=None):
+        """Consume one trace line during streaming ingestion."""
+        if normalized is None:
+            normalized = line.rstrip(b"\r\n")
+        if normalized.startswith(b"=== "):
+            if normalized.startswith(b"=== API RESPONSE "):
+                self._buf.clear()
+                self._buf.extend(line[:_HEADER_CAP])
+                self._capturing = len(self._buf) < _HEADER_CAP
+                self._saw = True
+            else:
+                self._capturing = False
+            return
+        if not self._capturing:
+            return
+        if normalized == b"Body:":
+            self._capturing = False
+            return
+        remaining = _HEADER_CAP - len(self._buf)
+        if remaining <= 0:
+            self._capturing = False
+            return
+        if len(line) <= remaining:
+            self._buf.extend(line)
+        else:
+            self._buf.extend(line[:remaining])
+            self._capturing = False
+
+    @property
+    def result(self):
+        return bytes(self._buf) if self._saw else None
+
+
 def reply_headers(raw):
     """The headers of a Claude trace's last upstream reply, never a body that might quote them; None without one."""
-    raw = raw.encode("utf-8", "replace") if isinstance(raw, str) else raw
+    if raw is None:
+        return None
+    if hasattr(raw, "reply_headers"):
+        return raw.reply_headers
+    if isinstance(raw, str):
+        start = raw.rfind(_RESPONSE_STR)
+        if start < 0 and not raw.startswith(_RESPONSE_STR[1:]):
+            return None
+        start = max(start, 0)
+        end = raw.find("\nBody:", start)
+        return raw[start:end if end >= 0 else start + _HEADER_CAP].encode("utf-8", "replace")
+    if isinstance(raw, memoryview):
+        raw = raw.tobytes()
     start = raw.rfind(_RESPONSE)
     if start < 0 and not raw.startswith(_RESPONSE[1:]):
         return None
     start = max(start, 0)
     end = raw.find(b"\nBody:", start)
-    return raw[start:end if end >= 0 else start + 16384]
+    return bytes(raw[start:end if end >= 0 else start + _HEADER_CAP])
 
 
-def weekly_seen(raw):
-    """The weekly usage a Claude trace's reply reported, as (percent used, reset time), or None."""
-    headers = reply_headers(raw)
+def _weekly_from_headers(headers):
     share = _WEEK_SHARE.search(headers) if headers else None
     reset = _WEEK_RESET.search(headers) if share else None
     if not reset:
@@ -117,10 +171,7 @@ def weekly_seen(raw):
         return None
 
 
-def billed(raw):
-    """Whether a Claude trace's upstream reply was billed as extra usage, and Anthropic's share of the monthly limit
-    used (0-1, None when not given)."""
-    headers = reply_headers(raw)
+def _billed_from_headers(headers):
     if headers is None or not _OVERAGE_IN_USE.search(headers):
         return False, None
     share = _OVERAGE_SHARE.search(headers)
@@ -128,6 +179,23 @@ def billed(raw):
         return True, float(share.group(1)) if share else None
     except ValueError:
         return True, None
+
+
+def reply_signals(raw):
+    """Extract both `(was_billed, share)` and `weekly_seen` in a single pass over the reply headers."""
+    headers = reply_headers(raw)
+    return _billed_from_headers(headers), _weekly_from_headers(headers)
+
+
+def weekly_seen(raw):
+    """The weekly usage a Claude trace's reply reported, as (percent used, reset time), or None."""
+    return _weekly_from_headers(reply_headers(raw))
+
+
+def billed(raw):
+    """Whether a Claude trace's upstream reply was billed as extra usage, and Anthropic's share of the monthly limit
+    used (0-1, None when not given)."""
+    return _billed_from_headers(reply_headers(raw))
 
 
 def cooling(account, now):
@@ -292,6 +360,18 @@ class ReserveFlags:
             self.flags[name] = reserve
             self._save()
 
+    def prune(self, active_names):
+        """Drop saved reserve choices for credentials that no longer exist."""
+        keep = set(active_names)
+        with self.lock:
+            stale = [name for name in self.flags if name not in keep]
+            if not stale:
+                return 0
+            for name in stale:
+                del self.flags[name]
+            self._save()
+            return len(stale)
+
     def _save(self):
         temporary = self.path.with_name(self.path.name + ".tmp")
         with open(temporary, "w", opener=lambda name, flags: os.open(name, flags, 0o600)) as output:
@@ -331,3 +411,19 @@ class HeldOut:
                 output.flush()
                 os.fsync(output.fileno())
             temporary.replace(self.path)
+
+    def prune(self, active_names):
+        """Drop held-out markers for credentials that no longer exist."""
+        keep = set(active_names)
+        with self.lock:
+            stale = self.names - keep
+            if not stale:
+                return 0
+            self.names -= stale
+            temporary = self.path.with_name(self.path.name + ".tmp")
+            with open(temporary, "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
+                json.dump(sorted(self.names), output, indent=2)
+                output.flush()
+                os.fsync(output.fileno())
+            temporary.replace(self.path)
+            return len(stale)

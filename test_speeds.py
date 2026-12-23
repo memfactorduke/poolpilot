@@ -91,3 +91,90 @@ class SpeedsTest(unittest.TestCase):
             running.unlink()
             speeds.open_turns(Path(root), since, cache)
             self.assertNotIn(running, cache)
+
+    def test_open_turns_incremental_seek_handles_partial_writes_huge_lines_and_lru_cap(self):
+        create_big = {"type": "response.create", "model": "gpt-6.1-sol", "input": "A" * 300000}
+        t1_part1 = event("23.000", "request", create_big)
+        t1_done_line = f'Timestamp: 2026-11-04T21:44:36.000-05:00\nEvent: websocket.response\n{json.dumps(completed(300, 100, "default", 10000, 8000), separators=(",", ":"))}\n'
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "request-log-parts-websocket-timeline-inc"
+            folder.mkdir()
+            f = folder / "request-1.tmp"
+            # Write request + half of the completion line (no newline yet).
+            f.write_text(t1_part1 + t1_done_line[:-15])
+            since, cache = ts(30), speeds.OpenTurnCache(max_entries=2)
+            self.assertEqual(speeds.open_turns(Path(root), since, cache), [])
+            off1 = cache[f].offset
+            self.assertGreater(off1, 250000)
+            # Finish the completion line and append a second turn; only new bytes past off1 are read.
+            with open(f, "a") as fh:
+                fh.write(t1_done_line[-15:] + event("37.000", "request", {"type": "response.create"})
+                         + event("40.000", "response", completed(400, 50, "default", 12000, 9000)))
+            turns = speeds.open_turns(Path(root), since, cache)
+            self.assertEqual([(t["input_tokens"], t["output_tokens"]) for t in turns], [(10000, 300), (12000, 400)])
+            self.assertEqual(cache[f].offset, f.stat().st_size)
+            # LRU cache enforces max_entries across more active files.
+            for idx in (2, 3, 4):
+                (folder / f"request-{idx}.tmp").write_text(event("38.000", "request", {"type": "response.create"}))
+            speeds.open_turns(Path(root), since, cache)
+            self.assertLessEqual(len(cache), 2)
+
+    def test_live_burn_ring_and_open_turns_summary_subtract_closed_sessions(self):
+        ring = speeds.LiveBurnRing(slots=300)
+        ring.add(1000, 100, 80, 20, 5)
+        ring.add(1000, 200, 100, 30, 10)
+        ring.add(1300, 50, 0, 10, 0)  # wraps slot 1000 % 300 -> replaces old second 1000
+        self.assertEqual(ring.totals(1100), {"turns": 1, "input_tokens": 50, "cached_input_tokens": 0,
+                                             "output_tokens": 10, "reasoning_tokens": 0})
+        now = int(datetime.now(timezone.utc).timestamp())
+        t_ask = datetime.fromtimestamp(now - 5, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        t_done = datetime.fromtimestamp(now - 2, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        ev = (f'Timestamp: {t_ask}\nEvent: websocket.request\n{{"type":"response.create"}}\n'
+              f'Timestamp: {t_done}\nEvent: websocket.response\n'
+              f'{json.dumps(completed(300, 50, "default", 5000, 4000), separators=(",", ":"))}\n')
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "request-log-parts-websocket-timeline-sum"
+            folder.mkdir()
+            f = folder / "request-1.tmp"
+            f.write_text(ev)
+            oc = speeds.OpenTurnCache()
+            s1 = speeds.open_turns_summary(Path(root), now - 300, oc, overlap_seconds=15)
+            self.assertEqual((s1["turns"], s1["input_tokens"], s1["output_tokens"], len(s1["recent_turns"])),
+                             (1, 5000, 300, 1))
+            # Unchanged file does not double-count on second poll.
+            s2 = speeds.open_turns_summary(Path(root), now - 300, oc, overlap_seconds=15)
+            self.assertEqual((s2["turns"], s2["input_tokens"], s2["output_tokens"]), (1, 5000, 300))
+            # When the session closes and its spool vanishes, its turns are subtracted from the ring.
+            f.unlink()
+            s3 = speeds.open_turns_summary(Path(root), now - 300, oc, overlap_seconds=15)
+            self.assertEqual((s3["turns"], s3["input_tokens"], s3["output_tokens"], s3["recent_turns"]),
+                             (0, 0, 0, []))
+
+    def test_backfill_keyset_pagination_scopes_turn_speeds_per_page(self):
+        aa, bb = "a" * 64, "b" * 64
+        pages = [
+            [{"trace_id": aa, "started_at": "2026-11-04 00:00:01.000", "size_bytes": "10"}],
+            [{"trace_id": bb, "started_at": "2026-11-04 00:00:02.000", "size_bytes": "10"}],
+        ]
+        speed_queries, trace_cursors = [], []
+
+        class IterDB:
+            def iter_rows(self, sql, params=None):
+                if "FROM turn_speeds" in sql:
+                    speed_queries.append(params["ids"])
+                    return iter([])
+                trace_cursors.append(params)
+                idx = len(trace_cursors) - 1
+                return iter(pages[idx] if idx < len(pages) else [])
+
+            def query(self, sql, params=None, data=None):
+                if data is not None or "base64Encode(trace)" not in sql:
+                    return b""
+                return b"\n".join(tid.encode() + b"\t" + base64.b64encode(b"x")
+                                  for tid in (aa, bb) if tid in params["ids"])
+
+        with patch.object(speeds, "_KEYSET_LIMIT", 1), \
+             patch.object(speeds, "turn_rows", lambda tr, raw, m, untimed=False: [{"trace_id": tr["trace_id"]}]):
+            self.assertEqual(speeds.backfill(IterDB(), lambda _: {"ok": 1}), 2)
+        self.assertEqual(speed_queries, [f"['{aa}']", f"['{bb}']"])
+        self.assertEqual(trace_cursors[1], {"after_at": "2026-11-04 00:00:01.000", "after_id": aa})
