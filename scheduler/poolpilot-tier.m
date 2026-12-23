@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <ctype.h>
+#import <dispatch/dispatch.h>
+#import <fcntl.h>
 #import <os/lock.h>
 #import <stdatomic.h>
 #import <stdbool.h>
@@ -8,6 +10,7 @@
 #import <string.h>
 #import <sys/stat.h>
 #import <time.h>
+#import <unistd.h>
 
 typedef struct { void *ptr; size_t len; } cliproxy_buffer;
 typedef struct {
@@ -24,8 +27,126 @@ typedef struct {
 } cliproxy_plugin_api;
 
 // ---------------------------------------------------------------------------
+// Inline-256B + dynamic-heap string buffer: zero heap allocations on normal
+// strings (< 256 bytes) and zero silent truncation on arbitrarily long IDs.
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    char inline_buf[256];
+    char *data;
+    size_t len;
+    size_t cap;
+} pp_strbuf;
+
+static void pp_strbuf_init(pp_strbuf *sb) {
+    sb->inline_buf[0] = '\0';
+    sb->data = sb->inline_buf;
+    sb->len = 0;
+    sb->cap = sizeof(sb->inline_buf);
+}
+
+static void pp_strbuf_reset(pp_strbuf *sb) {
+    sb->len = 0;
+    if (sb->data != NULL) {
+        sb->data[0] = '\0';
+    }
+}
+
+static void pp_strbuf_free(pp_strbuf *sb) {
+    if (sb->data != NULL && sb->data != sb->inline_buf) {
+        free(sb->data);
+    }
+    sb->data = sb->inline_buf;
+    sb->inline_buf[0] = '\0';
+    sb->len = 0;
+    sb->cap = sizeof(sb->inline_buf);
+}
+
+static bool pp_strbuf_reserve(pp_strbuf *sb, size_t extra) {
+    if (extra > SIZE_MAX - sb->len - 1) {
+        return false;
+    }
+    size_t needed = sb->len + extra + 1;
+    if (needed <= sb->cap) {
+        return true;
+    }
+    size_t newCap = sb->cap > 0 ? sb->cap : sizeof(sb->inline_buf);
+    while (newCap < needed) {
+        if (newCap > SIZE_MAX / 2) {
+            newCap = needed;
+            break;
+        }
+        newCap *= 2;
+    }
+    char *next;
+    if (sb->data == sb->inline_buf) {
+        next = malloc(newCap);
+        if (next == NULL) {
+            return false;
+        }
+        memcpy(next, sb->inline_buf, sb->len + 1);
+    } else {
+        next = realloc(sb->data, newCap);
+        if (next == NULL) {
+            return false;
+        }
+    }
+    sb->data = next;
+    sb->cap = newCap;
+    return true;
+}
+
+static void pp_strbuf_append_char(pp_strbuf *sb, char ch) {
+    if (pp_strbuf_reserve(sb, 1)) {
+        sb->data[sb->len++] = ch;
+        sb->data[sb->len] = '\0';
+    }
+}
+
+static void pp_strbuf_append_bytes(pp_strbuf *sb, const char *src, size_t n) {
+    if (n == 0) {
+        return;
+    }
+    if (pp_strbuf_reserve(sb, n)) {
+        memcpy(sb->data + sb->len, src, n);
+        sb->len += n;
+        sb->data[sb->len] = '\0';
+    }
+}
+
+static size_t pp_encode_utf8(uint32_t cp, char out[4]) {
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    if (cp <= 0x10FFFF) {
+        out[0] = (char)(0xF0 | (cp >> 18));
+        out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = (char)(0x80 | (cp & 0x3F));
+        return 4;
+    }
+    out[0] = (char)0xEF;
+    out[1] = (char)0xBF;
+    out[2] = (char)0xBD;
+    return 3;
+}
+
+// ---------------------------------------------------------------------------
 // Immutable, ref-counted pure-C policy snapshot cached behind os_unfair_lock.
-// Refreshed on (mtime, ino, size) at most every 1s once stable for >= 2s.
+// Watched via DISPATCH_SOURCE_TYPE_VNODE (parent directory + file) for <1ms
+// live reload with 0 hot-path syscalls once steady-state is reached.
 // ---------------------------------------------------------------------------
 
 typedef struct {
@@ -55,14 +176,28 @@ static time_t g_cache_mtime_sec = 0;
 static long g_cache_mtime_nsec = 0;
 static ino_t g_cache_ino = 0;
 static off_t g_cache_size = 0;
-static uint64_t g_cache_last_stat_ns = 0;
 static uint64_t g_cache_last_change_ns = 0;
 
-static const uint64_t kStatThrottleNS = 1000000000ULL;      // 1s
+static dispatch_queue_t g_watch_queue = NULL;
+static dispatch_source_t g_dir_source = nil;
+static dispatch_source_t g_file_source = nil;
+static ino_t g_watched_file_ino = 0;
+static bool g_watched_file_set = false;
+static bool g_watcher_active = false;
+static uint64_t g_watch_generation = 0;
+
 static const uint64_t kChangeBurstWindowNS = 2000000000ULL; // 2s
 
 static uint64_t monotonicNowNS(void) {
     return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+}
+
+static dispatch_queue_t watchQueue(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        g_watch_queue = dispatch_queue_create("com.poolpilot.tier.policywatch", DISPATCH_QUEUE_SERIAL);
+    });
+    return g_watch_queue;
 }
 
 static char *pp_strdup_n(const char *s, size_t n) {
@@ -75,6 +210,20 @@ static char *pp_strdup_n(const char *s, size_t n) {
     }
     copy[n] = '\0';
     return copy;
+}
+
+static char *pp_parent_dir(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return NULL;
+    }
+    const char *slash = strrchr(path, '/');
+    if (slash == NULL) {
+        return pp_strdup_n(".", 1);
+    }
+    if (slash == path) {
+        return pp_strdup_n("/", 1);
+    }
+    return pp_strdup_n(path, (size_t)(slash - path));
 }
 
 static pp_policy *policyCreateEmpty(void) {
@@ -178,7 +327,8 @@ static NSString *pathFromConfig(NSDictionary *request) {
     return [path isAbsolutePath] ? path : nil;
 }
 
-static void normalizeBaseModelCStr(const char *src, size_t len, char *dst, size_t dstCap) {
+static void normalizeBaseModelBuf(const char *src, size_t len, pp_strbuf *dst) {
+    pp_strbuf_reset(dst);
     while (len > 0 && isspace((unsigned char)src[0])) {
         src++;
         len--;
@@ -186,14 +336,21 @@ static void normalizeBaseModelCStr(const char *src, size_t len, char *dst, size_
     while (len > 0 && isspace((unsigned char)src[len - 1])) {
         len--;
     }
-    size_t out = 0;
-    for (size_t i = 0; i < len && out + 1 < dstCap; i++) {
+    size_t cut = len;
+    for (size_t i = 0; i < len; i++) {
         if (src[i] == '(') {
+            cut = i;
             break;
         }
-        dst[out++] = (char)tolower((unsigned char)src[i]);
     }
-    dst[out] = '\0';
+    if (!pp_strbuf_reserve(dst, cut)) {
+        return;
+    }
+    for (size_t i = 0; i < cut; i++) {
+        dst->data[i] = (char)tolower((unsigned char)src[i]);
+    }
+    dst->len = cut;
+    dst->data[cut] = '\0';
 }
 
 static void normalizeTierCStr(const char *src, size_t len, char *dst, size_t dstCap) {
@@ -298,6 +455,8 @@ static pp_policy *parsePolicyFromFile(const char *path) {
         if (modelsMap.count > 0) {
             p->model_rules = calloc(modelsMap.count, sizeof(pp_model_rule));
             if (p->model_rules != NULL) {
+                pp_strbuf norm;
+                pp_strbuf_init(&norm);
                 for (id key in modelsMap) {
                     NSString *credKey = string(key);
                     id rawModels = modelsMap[key];
@@ -315,10 +474,10 @@ static pp_policy *parsePolicyFromFile(const char *path) {
                         if (rule->models != NULL) {
                             for (id m in arr) {
                                 NSString *ms = string(m);
-                                char norm[256];
-                                normalizeBaseModelCStr(ms.UTF8String, strlen(ms.UTF8String), norm, sizeof(norm));
-                                if (norm[0] != '\0') {
-                                    char *dup = pp_strdup_n(norm, strlen(norm));
+                                const char *mUTF8 = ms.UTF8String;
+                                normalizeBaseModelBuf(mUTF8, strlen(mUTF8), &norm);
+                                if (norm.len > 0) {
+                                    char *dup = pp_strdup_n(norm.data, norm.len);
                                     if (dup != NULL) {
                                         rule->models[rule->model_count++] = dup;
                                     }
@@ -328,10 +487,191 @@ static pp_policy *parsePolicyFromFile(const char *path) {
                     }
                     p->model_rule_count++;
                 }
+                pp_strbuf_free(&norm);
             }
         }
     }
     return p;
+}
+
+static void refreshPolicyFromWatcher(NSString *nsPath, uint64_t gen);
+
+static dispatch_source_t createVnodeSource(const char *path, dispatch_source_vnode_flags_t flags, NSString *policyNSPath, uint64_t gen) {
+    int fd = open(path, O_EVTONLY);
+    if (fd < 0) {
+        return nil;
+    }
+    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd, flags, watchQueue());
+    if (src == nil) {
+        close(fd);
+        return nil;
+    }
+    dispatch_source_set_event_handler(src, ^{
+        refreshPolicyFromWatcher(policyNSPath, gen);
+    });
+    dispatch_source_set_cancel_handler(src, ^{
+        close(fd);
+    });
+    dispatch_resume(src);
+    return src;
+}
+
+static void armWatchersForPath(const char *path, uint64_t gen) {
+    if (path == NULL || path[0] == '\0') {
+        return;
+    }
+    char *dirPath = pp_parent_dir(path);
+    if (dirPath == NULL) {
+        return;
+    }
+    NSString *policyNSPath = [NSString stringWithUTF8String:path];
+    dispatch_source_vnode_flags_t dirFlags = DISPATCH_VNODE_WRITE | DISPATCH_VNODE_RENAME |
+        DISPATCH_VNODE_DELETE | DISPATCH_VNODE_EXTEND | DISPATCH_VNODE_ATTRIB | DISPATCH_VNODE_LINK;
+    dispatch_source_t dirSrc = createVnodeSource(dirPath, dirFlags, policyNSPath, gen);
+    free(dirPath);
+    if (dirSrc == nil) {
+        return;
+    }
+
+    dispatch_source_t fileSrc = nil;
+    ino_t fileIno = 0;
+    bool fileSet = false;
+    struct stat st;
+    if (stat(path, &st) == 0 && !S_ISDIR(st.st_mode)) {
+        dispatch_source_vnode_flags_t fileFlags = DISPATCH_VNODE_WRITE | DISPATCH_VNODE_DELETE |
+            DISPATCH_VNODE_RENAME | DISPATCH_VNODE_EXTEND | DISPATCH_VNODE_ATTRIB | DISPATCH_VNODE_REVOKE;
+        fileSrc = createVnodeSource(path, fileFlags, policyNSPath, gen);
+        if (fileSrc != nil) {
+            fileIno = st.st_ino;
+            fileSet = true;
+        }
+    }
+
+    dispatch_source_t oldDir = nil;
+    dispatch_source_t oldFile = nil;
+    bool stale = false;
+    os_unfair_lock_lock(&g_policy_lock);
+    if (g_watch_generation == gen && g_policy_path != NULL && strcmp(g_policy_path, path) == 0) {
+        oldDir = g_dir_source;
+        oldFile = g_file_source;
+        g_dir_source = dirSrc;
+        g_file_source = fileSrc;
+        g_watched_file_ino = fileIno;
+        g_watched_file_set = fileSet;
+        g_watcher_active = true;
+    } else {
+        stale = true;
+    }
+    os_unfair_lock_unlock(&g_policy_lock);
+
+    if (stale) {
+        dispatch_source_cancel(dirSrc);
+        if (fileSrc != nil) {
+            dispatch_source_cancel(fileSrc);
+        }
+    } else {
+        if (oldDir != nil) dispatch_source_cancel(oldDir);
+        if (oldFile != nil) dispatch_source_cancel(oldFile);
+    }
+}
+
+static void refreshPolicyFromWatcher(NSString *nsPath, uint64_t gen) {
+    const char *path = nsPath.UTF8String;
+    if (path == NULL || path[0] == '\0') {
+        return;
+    }
+
+    os_unfair_lock_lock(&g_policy_lock);
+    bool active = (g_watch_generation == gen && g_policy_path != NULL && strcmp(g_policy_path, path) == 0);
+    os_unfair_lock_unlock(&g_policy_lock);
+    if (!active) {
+        return;
+    }
+
+    uint64_t nowNS = monotonicNowNS();
+    struct stat st;
+    bool exists = (stat(path, &st) == 0 && !S_ISDIR(st.st_mode));
+
+    bool needsParse = true;
+    bool needsFileRearm = false;
+    dispatch_source_t cancelFile = nil;
+
+    os_unfair_lock_lock(&g_policy_lock);
+    if (g_watch_generation != gen || g_policy_path == NULL || strcmp(g_policy_path, path) != 0) {
+        os_unfair_lock_unlock(&g_policy_lock);
+        return;
+    }
+    if (g_cache_loaded && g_cached_policy != NULL) {
+        bool unchanged = (!exists && !g_cache_exists) ||
+            (exists && g_cache_exists &&
+             st.st_mtimespec.tv_sec == g_cache_mtime_sec &&
+             st.st_mtimespec.tv_nsec == g_cache_mtime_nsec &&
+             st.st_ino == g_cache_ino &&
+             st.st_size == g_cache_size);
+        if (unchanged) {
+            needsParse = false;
+        }
+    }
+    if (exists) {
+        if (!g_watched_file_set || g_watched_file_ino != st.st_ino) {
+            needsFileRearm = true;
+        }
+    } else if (g_file_source != nil) {
+        cancelFile = g_file_source;
+        g_file_source = nil;
+        g_watched_file_ino = 0;
+        g_watched_file_set = false;
+    }
+    os_unfair_lock_unlock(&g_policy_lock);
+
+    if (cancelFile != nil) {
+        dispatch_source_cancel(cancelFile);
+    }
+
+    if (needsParse) {
+        pp_policy *fresh = exists ? parsePolicyFromFile(path) : policyCreateEmpty();
+        if (fresh != NULL) {
+            os_unfair_lock_lock(&g_policy_lock);
+            if (g_watch_generation == gen && g_policy_path != NULL && strcmp(g_policy_path, path) == 0) {
+                policyRelease(g_cached_policy);
+                g_cached_policy = fresh;
+                g_cache_loaded = true;
+                g_cache_exists = exists;
+                g_cache_mtime_sec = exists ? st.st_mtimespec.tv_sec : 0;
+                g_cache_mtime_nsec = exists ? st.st_mtimespec.tv_nsec : 0;
+                g_cache_ino = exists ? st.st_ino : 0;
+                g_cache_size = exists ? st.st_size : 0;
+                g_cache_last_change_ns = nowNS;
+            } else {
+                policyRelease(fresh);
+            }
+            os_unfair_lock_unlock(&g_policy_lock);
+        }
+    }
+
+    if (needsFileRearm) {
+        dispatch_source_vnode_flags_t fileFlags = DISPATCH_VNODE_WRITE | DISPATCH_VNODE_DELETE |
+            DISPATCH_VNODE_RENAME | DISPATCH_VNODE_EXTEND | DISPATCH_VNODE_ATTRIB | DISPATCH_VNODE_REVOKE;
+        dispatch_source_t newFileSrc = createVnodeSource(path, fileFlags, nsPath, gen);
+        dispatch_source_t oldFileSrc = nil;
+        bool stale = false;
+        os_unfair_lock_lock(&g_policy_lock);
+        if (g_watch_generation == gen && g_policy_path != NULL && strcmp(g_policy_path, path) == 0) {
+            oldFileSrc = g_file_source;
+            g_file_source = newFileSrc;
+            g_watched_file_set = (newFileSrc != nil);
+            g_watched_file_ino = (newFileSrc != nil) ? st.st_ino : 0;
+        } else {
+            stale = true;
+        }
+        os_unfair_lock_unlock(&g_policy_lock);
+        if (stale && newFileSrc != nil) {
+            dispatch_source_cancel(newFileSrc);
+        }
+        if (oldFileSrc != nil) {
+            dispatch_source_cancel(oldFileSrc);
+        }
+    }
 }
 
 static pp_policy *acquirePolicy(void) {
@@ -347,22 +687,29 @@ static pp_policy *acquirePolicy(void) {
         return empty;
     }
 
-    if (g_cache_loaded && g_cached_policy != NULL &&
-        (nowNS - g_cache_last_change_ns) >= kChangeBurstWindowNS &&
-        (nowNS - g_cache_last_stat_ns) < kStatThrottleNS) {
+    // Steady-state hot path: 0 syscalls. DISPATCH_SOURCE_TYPE_VNODE updates
+    // g_cached_policy asynchronously in <1ms on any write/rename/create/unlink.
+    if (g_cache_loaded && g_cached_policy != NULL && g_watcher_active &&
+        (nowNS - g_cache_last_change_ns) >= kChangeBurstWindowNS) {
         pp_policy *hit = policyRetain(g_cached_policy);
         os_unfair_lock_unlock(&g_policy_lock);
         return hit;
     }
 
     char *pathCopy = pp_strdup_n(g_policy_path, strlen(g_policy_path));
+    bool watcherActive = g_watcher_active;
+    uint64_t gen = g_watch_generation;
     os_unfair_lock_unlock(&g_policy_lock);
     if (pathCopy == NULL) {
         return policyCreateEmpty();
     }
 
+    if (!watcherActive) {
+        armWatchersForPath(pathCopy, gen);
+    }
+
     struct stat st;
-    bool exists = (stat(pathCopy, &st) == 0);
+    bool exists = (stat(pathCopy, &st) == 0 && !S_ISDIR(st.st_mode));
 
     os_unfair_lock_lock(&g_policy_lock);
     bool samePath = (g_policy_path != NULL && strcmp(g_policy_path, pathCopy) == 0);
@@ -374,7 +721,6 @@ static pp_policy *acquirePolicy(void) {
              st.st_ino == g_cache_ino &&
              st.st_size == g_cache_size);
         if (unchanged) {
-            g_cache_last_stat_ns = nowNS;
             pp_policy *hit = policyRetain(g_cached_policy);
             os_unfair_lock_unlock(&g_policy_lock);
             free(pathCopy);
@@ -399,7 +745,6 @@ static pp_policy *acquirePolicy(void) {
         g_cache_mtime_nsec = exists ? st.st_mtimespec.tv_nsec : 0;
         g_cache_ino = exists ? st.st_ino : 0;
         g_cache_size = exists ? st.st_size : 0;
-        g_cache_last_stat_ns = nowNS;
         g_cache_last_change_ns = nowNS;
     }
     os_unfair_lock_unlock(&g_policy_lock);
@@ -409,9 +754,26 @@ static pp_policy *acquirePolicy(void) {
 
 static void setPolicyPath(const char *path) {
     uint64_t nowNS = monotonicNowNS();
+    dispatch_source_t oldDir = nil;
+    dispatch_source_t oldFile = nil;
+    uint64_t gen = 0;
+    char *pathCopy = NULL;
+
     os_unfair_lock_lock(&g_policy_lock);
+    gen = ++g_watch_generation;
+    oldDir = g_dir_source;
+    oldFile = g_file_source;
+    g_dir_source = nil;
+    g_file_source = nil;
+    g_watched_file_ino = 0;
+    g_watched_file_set = false;
+    g_watcher_active = false;
+
     free(g_policy_path);
     g_policy_path = (path != NULL && path[0] != '\0') ? pp_strdup_n(path, strlen(path)) : NULL;
+    if (g_policy_path != NULL) {
+        pathCopy = pp_strdup_n(g_policy_path, strlen(g_policy_path));
+    }
     policyRelease(g_cached_policy);
     g_cached_policy = NULL;
     g_cache_loaded = false;
@@ -420,9 +782,18 @@ static void setPolicyPath(const char *path) {
     g_cache_mtime_nsec = 0;
     g_cache_ino = 0;
     g_cache_size = 0;
-    g_cache_last_stat_ns = 0;
     g_cache_last_change_ns = nowNS;
     os_unfair_lock_unlock(&g_policy_lock);
+
+    if (oldDir != nil) dispatch_source_cancel(oldDir);
+    if (oldFile != nil) dispatch_source_cancel(oldFile);
+
+    if (pathCopy != NULL) {
+        armWatchersForPath(pathCopy, gen);
+        free(pathCopy);
+        pp_policy *initial = acquirePolicy();
+        policyRelease(initial);
+    }
 }
 
 static bool policyServesUltrafast(const pp_policy *p, const char *credID, const char *model) {
@@ -493,24 +864,26 @@ static size_t skipWS(const uint8_t *buf, size_t len, size_t pos) {
 }
 
 // Parses a JSON string starting at buf[pos] == '"'.
-// Writes decoded UTF-8 (truncated to outCap-1) into out if non-NULL.
-// Sets *rawStart/*rawEnd to the inner bytes between quotes if non-NULL.
+// Writes full decoded UTF-8 (including surrogate pairs) into outBuf if non-NULL,
+// or fixed-cap out/outCap if non-NULL. Sets *rawStart/*rawEnd if non-NULL.
 // Returns index right after closing '"', or len+1 on syntax error.
-static size_t scanJSONString(const uint8_t *buf, size_t len, size_t pos,
-                             char *out, size_t outCap, size_t *outLen,
-                             size_t *rawStart, size_t *rawEnd) {
+static size_t scanJSONStringCore(const uint8_t *buf, size_t len, size_t pos,
+                                 char *out, size_t outCap, size_t *outLen,
+                                 pp_strbuf *outBuf,
+                                 size_t *rawStart, size_t *rawEnd) {
     if (pos >= len || buf[pos] != '"') {
         return len + 1;
     }
     pos++;
     if (rawStart != NULL) *rawStart = pos;
+    if (outBuf != NULL) pp_strbuf_reset(outBuf);
     size_t w = 0;
     while (pos < len) {
         uint8_t c = buf[pos];
         if (c == '"') {
             if (rawEnd != NULL) *rawEnd = pos;
             if (out != NULL && outCap > 0) out[w] = '\0';
-            if (outLen != NULL) *outLen = w;
+            if (outLen != NULL) *outLen = (outBuf != NULL) ? outBuf->len : w;
             return pos + 1;
         }
         if (c == '\\') {
@@ -532,22 +905,29 @@ static size_t scanJSONString(const uint8_t *buf, size_t len, size_t pos,
                     int h0 = hexVal(buf[pos]), h1 = hexVal(buf[pos+1]),
                         h2 = hexVal(buf[pos+2]), h3 = hexVal(buf[pos+3]);
                     if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) return len + 1;
-                    unsigned int cp = (unsigned int)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                    uint32_t cp = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
                     pos += 4;
-                    if (out != NULL && outCap > 0) {
-                        if (cp < 0x80) {
-                            if (w + 1 < outCap) out[w++] = (char)cp;
-                        } else if (cp < 0x800) {
-                            if (w + 2 < outCap) {
-                                out[w++] = (char)(0xC0 | (cp >> 6));
-                                out[w++] = (char)(0x80 | (cp & 0x3F));
+                    // Combine UTF-16 surrogate pair when present.
+                    if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= len &&
+                        buf[pos] == '\\' && buf[pos + 1] == 'u') {
+                        int l0 = hexVal(buf[pos+2]), l1 = hexVal(buf[pos+3]),
+                            l2 = hexVal(buf[pos+4]), l3 = hexVal(buf[pos+5]);
+                        if (l0 >= 0 && l1 >= 0 && l2 >= 0 && l3 >= 0) {
+                            uint32_t lo = (uint32_t)((l0 << 12) | (l1 << 8) | (l2 << 4) | l3);
+                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000U + ((cp - 0xD800U) << 10) + (lo - 0xDC00U);
+                                pos += 6;
                             }
-                        } else {
-                            if (w + 3 < outCap) {
-                                out[w++] = (char)(0xE0 | (cp >> 12));
-                                out[w++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                                out[w++] = (char)(0x80 | (cp & 0x3F));
-                            }
+                        }
+                    }
+                    if (outBuf != NULL || (out != NULL && outCap > 0)) {
+                        char u8[4];
+                        size_t u8Len = pp_encode_utf8(cp, u8);
+                        if (outBuf != NULL) {
+                            pp_strbuf_append_bytes(outBuf, u8, u8Len);
+                        } else if (w + u8Len < outCap) {
+                            memcpy(out + w, u8, u8Len);
+                            w += u8Len;
                         }
                     }
                     continue;
@@ -556,17 +936,31 @@ static size_t scanJSONString(const uint8_t *buf, size_t len, size_t pos,
                     decoded = esc;
                     break;
             }
-            if (out != NULL && w + 1 < outCap) {
+            if (outBuf != NULL) {
+                pp_strbuf_append_char(outBuf, (char)decoded);
+            } else if (out != NULL && w + 1 < outCap) {
                 out[w++] = (char)decoded;
             }
             continue;
         }
-        if (out != NULL && w + 1 < outCap) {
+        if (outBuf != NULL) {
+            pp_strbuf_append_char(outBuf, (char)c);
+        } else if (out != NULL && w + 1 < outCap) {
             out[w++] = (char)c;
         }
         pos++;
     }
     return len + 1;
+}
+
+static size_t scanJSONString(const uint8_t *buf, size_t len, size_t pos,
+                             char *out, size_t outCap, size_t *outLen,
+                             size_t *rawStart, size_t *rawEnd) {
+    return scanJSONStringCore(buf, len, pos, out, outCap, outLen, NULL, rawStart, rawEnd);
+}
+
+static size_t scanJSONStringBuf(const uint8_t *buf, size_t len, size_t pos, pp_strbuf *outBuf) {
+    return scanJSONStringCore(buf, len, pos, NULL, 0, NULL, outBuf, NULL, NULL);
 }
 
 static size_t skipJSONValue(const uint8_t *buf, size_t len, size_t pos) {
@@ -607,13 +1001,24 @@ static size_t skipJSONValue(const uint8_t *buf, size_t len, size_t pos) {
 
 typedef struct {
     char to_format[64];
-    char req_model[256];
+    pp_strbuf req_model;
     char meta_tier[64];
-    char selected_auth_id[256];
+    pp_strbuf selected_auth_id;
     bool has_body;
     size_t body_raw_start;
     size_t body_raw_end;
 } pp_intercept_outer;
+
+static void interceptOuterInit(pp_intercept_outer *out) {
+    memset(out, 0, sizeof(*out));
+    pp_strbuf_init(&out->req_model);
+    pp_strbuf_init(&out->selected_auth_id);
+}
+
+static void interceptOuterFree(pp_intercept_outer *out) {
+    pp_strbuf_free(&out->req_model);
+    pp_strbuf_free(&out->selected_auth_id);
+}
 
 static void parseMetadataObject(const uint8_t *buf, size_t len, size_t pos, pp_intercept_outer *out) {
     pos = skipWS(buf, len, pos);
@@ -633,7 +1038,7 @@ static void parseMetadataObject(const uint8_t *buf, size_t len, size_t pos, pp_i
         if (buf[pos] == '"' && strcmp(key, "service_tier") == 0) {
             pos = scanJSONString(buf, len, pos, out->meta_tier, sizeof(out->meta_tier), NULL, NULL, NULL);
         } else if (buf[pos] == '"' && strcmp(key, "selected_auth_id") == 0) {
-            pos = scanJSONString(buf, len, pos, out->selected_auth_id, sizeof(out->selected_auth_id), NULL, NULL, NULL);
+            pos = scanJSONStringBuf(buf, len, pos, &out->selected_auth_id);
         } else {
             pos = skipJSONValue(buf, len, pos);
         }
@@ -644,7 +1049,7 @@ static void parseMetadataObject(const uint8_t *buf, size_t len, size_t pos, pp_i
 }
 
 static void parseInterceptOuter(const uint8_t *buf, size_t len, pp_intercept_outer *out) {
-    memset(out, 0, sizeof(*out));
+    interceptOuterInit(out);
     if (buf == NULL || len == 0) return;
     size_t pos = skipWS(buf, len, 0);
     if (pos >= len || buf[pos] != '{') return;
@@ -664,7 +1069,7 @@ static void parseInterceptOuter(const uint8_t *buf, size_t len, pp_intercept_out
         if ((strcmp(key, "ToFormat") == 0 || strcmp(key, "to_format") == 0) && buf[pos] == '"') {
             pos = scanJSONString(buf, len, pos, out->to_format, sizeof(out->to_format), NULL, NULL, NULL);
         } else if ((strcmp(key, "Model") == 0 || strcmp(key, "model") == 0) && buf[pos] == '"') {
-            pos = scanJSONString(buf, len, pos, out->req_model, sizeof(out->req_model), NULL, NULL, NULL);
+            pos = scanJSONStringBuf(buf, len, pos, &out->req_model);
         } else if ((strcmp(key, "Metadata") == 0 || strcmp(key, "metadata") == 0) && buf[pos] == '{') {
             size_t objStart = pos;
             pos = skipJSONValue(buf, len, pos);
@@ -715,6 +1120,7 @@ typedef enum {
     JST_EXPECT_KEY_OR_END,
     JST_IN_KEY,
     JST_IN_KEY_ESC,
+    JST_IN_KEY_U,
     JST_EXPECT_COLON,
     JST_EXPECT_VALUE,
     JST_IN_VAL_STR,
@@ -734,14 +1140,17 @@ typedef struct {
     size_t offset;
     size_t depth;
     size_t key_count;
+    bool has_non_ws;
     bool is_object;
     bool valid;
     bool duplicate_tier;
+    bool tier_key_escaped;
 
     // Current top-level key capture
     char cur_key[32];
     size_t cur_key_len;
     bool cur_key_overflow;
+    bool cur_key_escaped;
     int cur_field; // 0 = other, 1 = service_tier, 2 = model
 
     // Current member/value spans for exact splicing on downgrade
@@ -765,31 +1174,68 @@ typedef struct {
     bool tier_has_next_comma;
     bool awaiting_tier_comma;
 
-    char model_val[256];
-    size_t model_len;
+    pp_strbuf model_val;
     bool has_model;
 
-    // \uXXXX escape accumulator for captured string values
-    unsigned int u_val;
+    // \uXXXX escape accumulator (with UTF-16 surrogate pair support)
+    uint32_t u_val;
+    uint32_t u_high_surrogate;
     int u_rem;
 } pp_top_scanner;
 
 static void topScannerInit(pp_top_scanner *sc) {
     memset(sc, 0, sizeof(*sc));
+    pp_strbuf_init(&sc->model_val);
     sc->state = JST_INIT;
 }
 
-static void topScannerAppendValChar(pp_top_scanner *sc, char ch) {
+static void topScannerFree(pp_top_scanner *sc) {
+    pp_strbuf_free(&sc->model_val);
+}
+
+static void topScannerAppendKeyBytes(pp_top_scanner *sc, const char *bytes, size_t n) {
+    if (sc->cur_key_len + n < sizeof(sc->cur_key)) {
+        memcpy(sc->cur_key + sc->cur_key_len, bytes, n);
+        sc->cur_key_len += n;
+        sc->cur_key[sc->cur_key_len] = '\0';
+    } else {
+        sc->cur_key_overflow = true;
+    }
+}
+
+static void topScannerFlushKeyHighSurrogate(pp_top_scanner *sc) {
+    if (sc->u_high_surrogate != 0) {
+        char u8[4];
+        size_t u8Len = pp_encode_utf8(0xFFFD, u8);
+        topScannerAppendKeyBytes(sc, u8, u8Len);
+        sc->u_high_surrogate = 0;
+    }
+}
+
+static void topScannerAppendValBytes(pp_top_scanner *sc, const char *bytes, size_t n) {
     if (sc->cur_field == 1) {
-        if (sc->tier_len + 1 < sizeof(sc->tier_val)) {
-            sc->tier_val[sc->tier_len++] = ch;
+        if (sc->tier_len + n < sizeof(sc->tier_val)) {
+            memcpy(sc->tier_val + sc->tier_len, bytes, n);
+            sc->tier_len += n;
             sc->tier_val[sc->tier_len] = '\0';
         }
     } else if (sc->cur_field == 2) {
-        if (sc->model_len + 1 < sizeof(sc->model_val)) {
-            sc->model_val[sc->model_len++] = ch;
-            sc->model_val[sc->model_len] = '\0';
+        pp_strbuf_append_bytes(&sc->model_val, bytes, n);
+    }
+}
+
+static void topScannerAppendValChar(pp_top_scanner *sc, char ch) {
+    topScannerAppendValBytes(sc, &ch, 1);
+}
+
+static void topScannerFlushValHighSurrogate(pp_top_scanner *sc) {
+    if (sc->u_high_surrogate != 0) {
+        if (sc->cur_field != 0) {
+            char u8[4];
+            size_t u8Len = pp_encode_utf8(0xFFFD, u8);
+            topScannerAppendValBytes(sc, u8, u8Len);
         }
+        sc->u_high_surrogate = 0;
     }
 }
 
@@ -808,8 +1254,8 @@ static void topScannerFinishValue(pp_top_scanner *sc, size_t endOffset, bool isS
         sc->tier_prev_comma = sc->prev_comma_pos;
         sc->tier_has_next_comma = false;
         sc->awaiting_tier_comma = true;
-    } else if (sc->cur_field == 2 && isString) {
-        sc->has_model = true;
+    } else if (sc->cur_field == 2) {
+        sc->has_model = isString;
     }
     sc->cur_field = 0;
 }
@@ -850,6 +1296,7 @@ static void topScannerFeed(pp_top_scanner *sc, const uint8_t *data, size_t n) {
         switch (sc->state) {
             case JST_INIT:
                 if (c == ' ' || c == '\t' || c == '\r' || c == '\n') break;
+                sc->has_non_ws = true;
                 if (c == '{') {
                     sc->is_object = true;
                     sc->state = JST_EXPECT_KEY_OR_END;
@@ -868,6 +1315,8 @@ static void topScannerFeed(pp_top_scanner *sc, const uint8_t *data, size_t n) {
                     sc->member_start = pos;
                     sc->cur_key_len = 0;
                     sc->cur_key_overflow = false;
+                    sc->cur_key_escaped = false;
+                    sc->u_high_surrogate = 0;
                     sc->cur_key[0] = '\0';
                     sc->key_count++;
                     sc->state = JST_IN_KEY;
@@ -878,36 +1327,89 @@ static void topScannerFeed(pp_top_scanner *sc, const uint8_t *data, size_t n) {
 
             case JST_IN_KEY:
                 if (c == '"') {
+                    topScannerFlushKeyHighSurrogate(sc);
                     sc->cur_key[sc->cur_key_len] = '\0';
                     if (!sc->cur_key_overflow && strcmp(sc->cur_key, "service_tier") == 0) {
                         sc->cur_field = 1;
+                        if (sc->cur_key_escaped) {
+                            sc->tier_key_escaped = true;
+                        }
                         sc->tier_len = 0;
                         sc->tier_val[0] = '\0';
                     } else if (!sc->cur_key_overflow && strcmp(sc->cur_key, "model") == 0) {
                         sc->cur_field = 2;
-                        sc->model_len = 0;
-                        sc->model_val[0] = '\0';
+                        pp_strbuf_reset(&sc->model_val);
                     } else {
                         sc->cur_field = 0;
                     }
                     sc->state = JST_EXPECT_COLON;
                 } else if (c == '\\') {
                     sc->state = JST_IN_KEY_ESC;
-                } else if (sc->cur_key_len + 1 < sizeof(sc->cur_key)) {
-                    sc->cur_key[sc->cur_key_len++] = (char)c;
                 } else {
-                    sc->cur_key_overflow = true;
+                    topScannerFlushKeyHighSurrogate(sc);
+                    char ch = (char)c;
+                    topScannerAppendKeyBytes(sc, &ch, 1);
                 }
                 break;
 
             case JST_IN_KEY_ESC:
-                if (sc->cur_key_len + 1 < sizeof(sc->cur_key)) {
-                    sc->cur_key[sc->cur_key_len++] = (char)c;
+                sc->cur_key_escaped = true;
+                if (c == 'u') {
+                    sc->u_val = 0;
+                    sc->u_rem = 4;
+                    sc->state = JST_IN_KEY_U;
                 } else {
-                    sc->cur_key_overflow = true;
+                    topScannerFlushKeyHighSurrogate(sc);
+                    char dec = (char)c;
+                    switch (c) {
+                        case '"':  dec = '"';  break;
+                        case '\\': dec = '\\'; break;
+                        case '/':  dec = '/';  break;
+                        case 'b':  dec = '\b'; break;
+                        case 'f':  dec = '\f'; break;
+                        case 'n':  dec = '\n'; break;
+                        case 'r':  dec = '\r'; break;
+                        case 't':  dec = '\t'; break;
+                        default: break;
+                    }
+                    topScannerAppendKeyBytes(sc, &dec, 1);
+                    sc->state = JST_IN_KEY;
                 }
-                sc->state = JST_IN_KEY;
                 break;
+
+            case JST_IN_KEY_U: {
+                int hv = hexVal(c);
+                if (hv < 0) {
+                    sc->state = JST_ERROR;
+                    break;
+                }
+                sc->u_val = (sc->u_val << 4) | (uint32_t)hv;
+                sc->u_rem--;
+                if (sc->u_rem == 0) {
+                    uint32_t cp = sc->u_val;
+                    if (sc->u_high_surrogate != 0) {
+                        if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            uint32_t combined = 0x10000U + ((sc->u_high_surrogate - 0xD800U) << 10) + (cp - 0xDC00U);
+                            sc->u_high_surrogate = 0;
+                            char u8[4];
+                            size_t u8Len = pp_encode_utf8(combined, u8);
+                            topScannerAppendKeyBytes(sc, u8, u8Len);
+                            sc->state = JST_IN_KEY;
+                            break;
+                        }
+                        topScannerFlushKeyHighSurrogate(sc);
+                    }
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        sc->u_high_surrogate = cp;
+                    } else {
+                        char u8[4];
+                        size_t u8Len = pp_encode_utf8(cp, u8);
+                        topScannerAppendKeyBytes(sc, u8, u8Len);
+                    }
+                    sc->state = JST_IN_KEY;
+                }
+                break;
+            }
 
             case JST_EXPECT_COLON:
                 if (c == ' ' || c == '\t' || c == '\r' || c == '\n') break;
@@ -921,6 +1423,7 @@ static void topScannerFeed(pp_top_scanner *sc, const uint8_t *data, size_t n) {
             case JST_EXPECT_VALUE:
                 if (c == ' ' || c == '\t' || c == '\r' || c == '\n') break;
                 sc->val_start = pos;
+                sc->u_high_surrogate = 0;
                 if (c == '"') {
                     sc->state = JST_IN_VAL_STR;
                 } else if (c == '{' || c == '[') {
@@ -935,12 +1438,16 @@ static void topScannerFeed(pp_top_scanner *sc, const uint8_t *data, size_t n) {
 
             case JST_IN_VAL_STR:
                 if (c == '"') {
+                    topScannerFlushValHighSurrogate(sc);
                     topScannerFinishValue(sc, pos + 1, true);
                     sc->state = JST_EXPECT_COMMA_OR_END;
                 } else if (c == '\\') {
                     sc->state = JST_IN_VAL_STR_ESC;
-                } else if (sc->cur_field != 0) {
-                    topScannerAppendValChar(sc, (char)c);
+                } else {
+                    topScannerFlushValHighSurrogate(sc);
+                    if (sc->cur_field != 0) {
+                        topScannerAppendValChar(sc, (char)c);
+                    }
                 }
                 break;
 
@@ -950,13 +1457,17 @@ static void topScannerFeed(pp_top_scanner *sc, const uint8_t *data, size_t n) {
                     sc->u_rem = 4;
                     sc->state = JST_IN_VAL_STR_U;
                 } else {
+                    topScannerFlushValHighSurrogate(sc);
                     char dec = (char)c;
                     switch (c) {
-                        case 'b': dec = '\b'; break;
-                        case 'f': dec = '\f'; break;
-                        case 'n': dec = '\n'; break;
-                        case 'r': dec = '\r'; break;
-                        case 't': dec = '\t'; break;
+                        case '"':  dec = '"';  break;
+                        case '\\': dec = '\\'; break;
+                        case '/':  dec = '/';  break;
+                        case 'b':  dec = '\b'; break;
+                        case 'f':  dec = '\f'; break;
+                        case 'n':  dec = '\n'; break;
+                        case 'r':  dec = '\r'; break;
+                        case 't':  dec = '\t'; break;
                         default: break;
                     }
                     if (sc->cur_field != 0) topScannerAppendValChar(sc, dec);
@@ -970,11 +1481,30 @@ static void topScannerFeed(pp_top_scanner *sc, const uint8_t *data, size_t n) {
                     sc->state = JST_ERROR;
                     break;
                 }
-                sc->u_val = (sc->u_val << 4) | (unsigned int)hv;
+                sc->u_val = (sc->u_val << 4) | (uint32_t)hv;
                 sc->u_rem--;
                 if (sc->u_rem == 0) {
-                    if (sc->cur_field != 0 && sc->u_val < 0x80) {
-                        topScannerAppendValChar(sc, (char)sc->u_val);
+                    uint32_t cp = sc->u_val;
+                    if (sc->u_high_surrogate != 0) {
+                        if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            uint32_t combined = 0x10000U + ((sc->u_high_surrogate - 0xD800U) << 10) + (cp - 0xDC00U);
+                            sc->u_high_surrogate = 0;
+                            if (sc->cur_field != 0) {
+                                char u8[4];
+                                size_t u8Len = pp_encode_utf8(combined, u8);
+                                topScannerAppendValBytes(sc, u8, u8Len);
+                            }
+                            sc->state = JST_IN_VAL_STR;
+                            break;
+                        }
+                        topScannerFlushValHighSurrogate(sc);
+                    }
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        sc->u_high_surrogate = cp;
+                    } else if (sc->cur_field != 0) {
+                        char u8[4];
+                        size_t u8Len = pp_encode_utf8(cp, u8);
+                        topScannerAppendValBytes(sc, u8, u8Len);
                     }
                     sc->state = JST_IN_VAL_STR;
                 }
@@ -1162,7 +1692,7 @@ static int downgradePureC(const uint8_t *rpcBytes, const pp_intercept_outer *out
                           const char *selected, cliproxy_buffer *response) {
     bool allowFast = (!pol->has_fast_ids) || listContainsCStr(pol->fast_ids, pol->fast_count, selected);
 
-    if (!outer->has_body) {
+    if (!outer->has_body || !sc->has_non_ws) {
         const char *lit = allowFast ? "{\"service_tier\":\"priority\"}" : "{}";
         return setResponseBodyBase64(response, (const uint8_t *)lit, strlen(lit));
     }
@@ -1176,9 +1706,9 @@ static int downgradePureC(const uint8_t *rpcBytes, const pp_intercept_outer *out
         return -1;
     }
 
-    // Rare case: duplicate service_tier keys in the same JSON object — fall back
-    // to Foundation mutable rewrite inside an autoreleasepool.
-    if (sc->duplicate_tier) {
+    // Rare case: duplicate or unicode-escaped service_tier keys in the same JSON object —
+    // fall back to Foundation mutable rewrite inside an autoreleasepool.
+    if (sc->duplicate_tier || sc->tier_key_escaped) {
         int rc = -1;
         @autoreleasepool {
             NSData *raw = [NSData dataWithBytesNoCopy:decoded length:decodedLen freeWhenDone:NO];
@@ -1283,15 +1813,18 @@ static int guardPureC(const uint8_t *bytes, size_t length, cliproxy_buffer *resp
         normalizeTierCStr(outer.meta_tier, strlen(outer.meta_tier), tier, sizeof(tier));
     }
     if (!isPremiumTierCStr(tier)) {
+        topScannerFree(&sc);
+        interceptOuterFree(&outer);
         return setResponseLiteral(response, "{\"ok\":true,\"result\":{}}");
     }
 
-    char model[256] = {0};
+    pp_strbuf model;
+    pp_strbuf_init(&model);
     if (sc.has_model) {
-        normalizeBaseModelCStr(sc.model_val, sc.model_len, model, sizeof(model));
+        normalizeBaseModelBuf(sc.model_val.data, sc.model_val.len, &model);
     }
-    if (model[0] == '\0') {
-        normalizeBaseModelCStr(outer.req_model, strlen(outer.req_model), model, sizeof(model));
+    if (model.len == 0) {
+        normalizeBaseModelBuf(outer.req_model.data, outer.req_model.len, &model);
     }
 
     char format[64] = {0};
@@ -1307,38 +1840,54 @@ static int guardPureC(const uint8_t *bytes, size_t length, cliproxy_buffer *resp
         format[o] = '\0';
     }
 
-    char selected[256] = {0};
+    pp_strbuf selected;
+    pp_strbuf_init(&selected);
     {
-        const char *s = outer.selected_auth_id;
-        size_t sl = strlen(s);
+        const char *s = outer.selected_auth_id.data;
+        size_t sl = outer.selected_auth_id.len;
         while (sl > 0 && isspace((unsigned char)s[0])) { s++; sl--; }
         while (sl > 0 && isspace((unsigned char)s[sl - 1])) { sl--; }
-        if (sl >= sizeof(selected)) sl = sizeof(selected) - 1;
-        memcpy(selected, s, sl);
-        selected[sl] = '\0';
+        pp_strbuf_append_bytes(&selected, s, sl);
     }
 
     pp_policy *pol = acquirePolicy();
     bool isManaged = false;
-    bool allowed = policyTierCheck(pol, tier, model, selected, &isManaged);
+    bool allowed = policyTierCheck(pol, tier, model.data, selected.data, &isManaged);
     if (!isManaged) {
         policyRelease(pol);
+        pp_strbuf_free(&selected);
+        pp_strbuf_free(&model);
+        topScannerFree(&sc);
+        interceptOuterFree(&outer);
         return setResponseLiteral(response, "{\"ok\":true,\"result\":{}}");
     }
     if (strcmp(format, "codex") == 0 && allowed) {
         policyRelease(pol);
+        pp_strbuf_free(&selected);
+        pp_strbuf_free(&model);
+        topScannerFree(&sc);
+        interceptOuterFree(&outer);
         return setResponseLiteral(response, "{\"ok\":true,\"result\":{}}");
     }
     if (strcmp(format, "codex") == 0 && strcmp(tier, "ultrafast") == 0 && policyAllowsUltrafastFallback(pol)) {
-        int rc = downgradePureC(bytes, &outer, &sc, pol, selected, response);
+        int rc = downgradePureC(bytes, &outer, &sc, pol, selected.data, response);
         policyRelease(pol);
         if (rc == 0) {
+            pp_strbuf_free(&selected);
+            pp_strbuf_free(&model);
+            topScannerFree(&sc);
+            interceptOuterFree(&outer);
             return 0;
         }
         // Fall through to 409 terminate if body couldn't be rewritten safely.
     } else {
         policyRelease(pol);
     }
+
+    pp_strbuf_free(&selected);
+    pp_strbuf_free(&model);
+    topScannerFree(&sc);
+    interceptOuterFree(&outer);
 
     static const char kRejectBody[] =
         "{\"error\":{\"message\":\"This request is pinned to a credential that cannot serve the requested Codex speed. Start a new chat or reconnect with full context.\",\"type\":\"invalid_request_error\",\"code\":\"poolpilot_tier_unavailable\"}}";
@@ -1417,14 +1966,16 @@ static NSDictionary *pick(NSDictionary *request) {
     }
 
     NSString *rawModel = string(request[@"Model"] ?: request[@"model"]);
-    char model[256];
-    normalizeBaseModelCStr(rawModel.UTF8String, strlen(rawModel.UTF8String), model, sizeof(model));
+    pp_strbuf model;
+    pp_strbuf_init(&model);
+    const char *rawModelUTF8 = rawModel.UTF8String;
+    normalizeBaseModelBuf(rawModelUTF8, strlen(rawModelUTF8), &model);
 
     pp_policy *pol = acquirePolicy();
     NSDictionary *result = nil;
 
     if (strcmp(tier, "ultrafast") == 0) {
-        NSString *winner = bestCandidateFromList(pol->ultrafast_ids, pol->ultrafast_count, pol, model, true, request);
+        NSString *winner = bestCandidateFromList(pol->ultrafast_ids, pol->ultrafast_count, pol, model.data, true, request);
         if (winner != nil) {
             result = @{@"handled": @YES, @"auth_id": winner};
         } else if (policyAllowsUltrafastFallback(pol)) {
@@ -1449,6 +2000,7 @@ static NSDictionary *pick(NSDictionary *request) {
     }
 
     policyRelease(pol);
+    pp_strbuf_free(&model);
     return result;
 }
 

@@ -1,5 +1,5 @@
 diff --git a/internal/pluginhost/adapters_interceptors.go b/internal/pluginhost/adapters_interceptors.go
-index a415118..f075c64 100644
+index a415118e..e34e586f 100644
 --- a/internal/pluginhost/adapters_interceptors.go
 +++ b/internal/pluginhost/adapters_interceptors.go
 @@ -141,6 +141,11 @@ func (h *Host) interceptRequest(ctx context.Context, req pluginapi.RequestInterc
@@ -14,7 +14,7 @@ index a415118..f075c64 100644
  	for _, record := range h.activeRecords() {
  		if h.isPluginFused(record.id) || record.id == skipPluginID {
  			continue
-@@ -170,35 +175,47 @@ func (h *Host) interceptRequest(ctx context.Context, req pluginapi.RequestInterc
+@@ -170,35 +175,69 @@ func (h *Host) interceptRequest(ctx context.Context, req pluginapi.RequestInterc
  			}
  		}
  		nextReq := req
@@ -31,6 +31,28 @@ index a415118..f075c64 100644
 +				nextReq.Body = currentBase
 +			}
 +			nextReq.Metadata = req.Metadata
++			if nextReq.CallerScope == "" {
++				if scope, ok := nextReq.Metadata[coreexecutor.CallerScopeMetadataKey].(string); ok {
++					nextReq.CallerScope = strings.TrimSpace(scope)
++				}
++			} else if _, ok := nextReq.Metadata[coreexecutor.CallerScopeMetadataKey]; !ok {
++				clonedMeta := cloneInterceptorMetadata(req.Metadata)
++				if clonedMeta == nil {
++					clonedMeta = make(map[string]any, 1)
++				}
++				clonedMeta[coreexecutor.CallerScopeMetadataKey] = strings.TrimSpace(nextReq.CallerScope)
++				nextReq.Metadata = clonedMeta
++			}
++			if current.Path != "" {
++				if existingPath, ok := nextReq.Metadata[coreexecutor.RequestPathMetadataKey].(string); !ok || existingPath != current.Path {
++					clonedMeta := cloneInterceptorMetadata(nextReq.Metadata)
++					if clonedMeta == nil {
++						clonedMeta = make(map[string]any, 1)
++					}
++					clonedMeta[coreexecutor.RequestPathMetadataKey] = current.Path
++					nextReq.Metadata = clonedMeta
++				}
++			}
  		} else {
 -			nextReq.Body = nil
 -		}
@@ -83,7 +105,7 @@ index a415118..f075c64 100644
  			if len(resp.ClearHeaders) > 0 {
  				current.ClearHeaders = append(current.ClearHeaders, resp.ClearHeaders...)
  			}
-@@ -557,6 +574,9 @@ func requestInterceptorOutputBody(interceptor pluginapi.RequestInterceptor, body
+@@ -557,6 +596,9 @@ func requestInterceptorOutputBody(interceptor pluginapi.RequestInterceptor, body
  	if _, isRPC := interceptor.(*rpcPluginAdapter); isRPC {
  		return body
  	}
@@ -94,7 +116,7 @@ index a415118..f075c64 100644
  }
  
 diff --git a/internal/pluginhost/host.go b/internal/pluginhost/host.go
-index f95b69b..5bced1e 100644
+index f95b69b5..55d99f0a 100644
 --- a/internal/pluginhost/host.go
 +++ b/internal/pluginhost/host.go
 @@ -68,6 +68,7 @@ type Host struct {
@@ -105,7 +127,27 @@ index f95b69b..5bced1e 100644
  	fused                    map[string]string
  	pluginFileVersions       map[string]string
  	activePluginVersions     map[string]string
-@@ -239,13 +240,41 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
+@@ -194,6 +195,9 @@ func (h *Host) PluginLoaded(id string) bool {
+ 	if ok {
+ 		return true
+ 	}
++	if id == poolPilotTierPluginID && h.nativeTierPlugin != nil {
++		return true
++	}
+ 	return len(h.retired[id]) > 0
+ }
+ 
+@@ -211,6 +215,9 @@ func (h *Host) PluginBusy(id string) bool {
+ 	if _, ok := h.loaded[id]; ok {
+ 		return true
+ 	}
++	if id == poolPilotTierPluginID && h.nativeTierPlugin != nil {
++		return true
++	}
+ 	if len(h.retired[id]) > 0 {
+ 		return true
+ 	}
+@@ -239,13 +246,49 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
  	h.runtimeConfig = cfg
  	h.mu.Unlock()
  
@@ -129,6 +171,14 @@ index f95b69b..5bced1e 100644
 +			plugin:   nativePlugin,
 +		}
 +		nativeTierRecord = &rec
++	} else {
++		h.mu.Lock()
++		oldNative := h.nativeTierPlugin
++		h.nativeTierPlugin = nil
++		h.mu.Unlock()
++		if oldNative != nil {
++			oldNative.Close()
++		}
 +	}
 +
  	if !rc.Enabled {
@@ -149,7 +199,7 @@ index f95b69b..5bced1e 100644
  		h.mu.Unlock()
  		h.refreshThinkingProviders(nil)
  		return
-@@ -258,12 +287,28 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
+@@ -258,12 +301,28 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
  		h.mu.Lock()
  		h.managementRoutes = make(map[string]managementRouteRecord)
  		h.resourceRoutes = make(map[string]resourceRouteRecord)
@@ -180,7 +230,7 @@ index f95b69b..5bced1e 100644
  	files = h.withLoadedPluginFallbacks(files, rc.Items, desiredVersions)
  	h.detachUnselectedPlugins(ctx, enabledPluginIDs(files, rc.Items))
  
-@@ -448,6 +493,10 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
+@@ -448,6 +507,10 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
  		loadedFiles = append(loadedFiles, file)
  	}
  
@@ -191,20 +241,97 @@ index f95b69b..5bced1e 100644
  	sortRecords(records)
  	h.mu.Lock()
  	cleanupFiles := h.cleanupFilesPending
-@@ -893,6 +942,7 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
+@@ -721,6 +784,10 @@ func (h *Host) UnloadPluginContext(ctx context.Context, id string) bool {
+ 
+ // detachPlugin shuts down one loaded plugin. Caller must hold the apply lock.
+ func (h *Host) detachPlugin(ctx context.Context, id string) bool {
++	return h.detachPluginInternal(ctx, id, true)
++}
++
++func (h *Host) detachPluginInternal(ctx context.Context, id string, includeNative bool) bool {
+ 	if h == nil {
+ 		return false
+ 	}
+@@ -733,6 +800,7 @@ func (h *Host) detachPlugin(ctx context.Context, id string) bool {
+ 	}
+ 
+ 	targets := make([]pluginUnloadTarget, 0)
++	var detachedNative *poolPilotTierPlugin
+ 	h.mu.Lock()
+ 	lp := h.loaded[id]
+ 	if lp != nil {
+@@ -744,9 +812,13 @@ func (h *Host) detachPlugin(ctx context.Context, id string) bool {
+ 		}
+ 		targets = append(targets, pluginUnloadTarget{id: retired.id, name: retired.name, path: retired.path, version: retired.version, client: retired.client, callbackInstance: retired.callbackInstance})
+ 	}
++	if includeNative && id == poolPilotTierPluginID && h.nativeTierPlugin != nil {
++		detachedNative = h.nativeTierPlugin
++		h.nativeTierPlugin = nil
++	}
+ 	request := h.loading[id]
+ 	instances := markPluginLoadClosedLocked(request)
+-	if len(targets) == 0 && request == nil {
++	if len(targets) == 0 && request == nil && detachedNative == nil {
+ 		h.mu.Unlock()
+ 		return false
+ 	}
+@@ -755,6 +827,9 @@ func (h *Host) detachPlugin(ctx context.Context, id string) bool {
+ 	delete(h.fused, id)
+ 	delete(h.activePluginVersions, id)
+ 	delete(h.activePluginPaths, id)
++	if detachedNative != nil {
++		delete(h.pluginFileVersions, cleanPluginPath(poolPilotTierPluginPath))
++	}
+ 	for _, target := range targets {
+ 		delete(h.pluginFileVersions, cleanPluginPath(target.path))
+ 	}
+@@ -763,6 +838,11 @@ func (h *Host) detachPlugin(ctx context.Context, id string) bool {
+ 	h.snapshot.Store(&Snapshot{enabled: enabled, records: records})
+ 	h.mu.Unlock()
+ 
++	if detachedNative != nil {
++		detachedNative.Close()
++		log.WithFields(pluginLogFields(poolPilotTierPluginID, poolPilotTierPluginID, poolPilotTierPluginVersion, poolPilotTierPluginPath)).Info("pluginhost: plugin unloaded")
++	}
++
+ 	h.clearUsageReplacement(id)
+ 	h.closeHostHTTPCallbackInstances(id, instances)
+ 	if len(targets) == 0 {
+@@ -817,7 +897,7 @@ func (h *Host) detachUnselectedPlugins(ctx context.Context, selected map[string]
+ 		if _, ok := selected[id]; ok {
+ 			continue
+ 		}
+-		h.detachPlugin(ctx, id)
++		h.detachPluginInternal(ctx, id, false)
+ 	}
+ }
+ 
+@@ -893,6 +973,8 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
  	}
  	h.loaded = make(map[string]*loadedPlugin)
  	h.retired = make(map[string][]*loadedPlugin)
++	oldNative := h.nativeTierPlugin
 +	h.nativeTierPlugin = nil
  	h.modelClientIDs = make(map[string]struct{})
  	h.executorModelClientIDs = make(map[string]struct{})
  	h.modelProviders = make(map[string]string)
+@@ -912,6 +994,10 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
+ 	h.snapshot.Store(emptySnapshot())
+ 	h.mu.Unlock()
+ 
++	if oldNative != nil {
++		oldNative.Close()
++	}
++
+ 	h.clearAllUsageReplacements()
+ 	for id, instances := range loadingInstances {
+ 		h.closeHostHTTPCallbackInstances(id, instances)
 diff --git a/internal/pluginhost/poolpilot_tier.go b/internal/pluginhost/poolpilot_tier.go
 new file mode 100644
-index 0000000..5c49fef
+index 00000000..8d75d18e
 --- /dev/null
 +++ b/internal/pluginhost/poolpilot_tier.go
-@@ -0,0 +1,546 @@
+@@ -0,0 +1,1062 @@
 +package pluginhost
 +
 +import (
@@ -220,8 +347,11 @@ index 0000000..5c49fef
 +	"sync/atomic"
 +	"syscall"
 +	"time"
++	"unicode/utf16"
++	"unicode/utf8"
 +
 +	"github.com/MoeForge/moego/ojson"
++	"github.com/fsnotify/fsnotify"
 +	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 +	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 +	"gopkg.in/yaml.v3"
@@ -233,12 +363,12 @@ index 0000000..5c49fef
 +	poolPilotTierPluginVersion    = "0.3.1-go"
 +	poolPilotTierUnavailableCode  = "poolpilot_tier_unavailable"
 +	poolPilotTierUnavailableMsg   = "No eligible credential can serve the requested Codex speed. If you changed speed in a WebSocket chat, start a new chat or reconnect with full context."
-+	poolPilotTierPolicyStatTTL    = time.Second
 +	poolPilotTierChangeBurstDelay = 2 * time.Second
 +)
 +
 +var (
 +	poolPilotServiceTierKeyBytes = []byte(`"service_tier"`)
++	poolPilotBackslashUBytes     = []byte(`\u`)
 +	poolPilotTierRejectHeaders   = http.Header{"Content-Type": []string{"application/json"}}
 +	poolPilotTierRejectBody      = []byte(`{"error":{"message":"This request is pinned to a credential that cannot serve the requested Codex speed. Start a new chat or reconnect with full context.","type":"invalid_request_error","code":"poolpilot_tier_unavailable"}}`)
 +)
@@ -290,15 +420,148 @@ index 0000000..5c49fef
 +type poolPilotTierPlugin struct {
 +	path           atomic.Pointer[string]
 +	policy         atomic.Pointer[poolPilotTierPolicy]
-+	lastStatNano   atomic.Int64
++	watcherActive  atomic.Bool
 +	lastChangeNano atomic.Int64
 +	reloadMu       sync.Mutex
++
++	watcher      *fsnotify.Watcher
++	watchStop    chan struct{}
++	watchDone    chan struct{}
++	watchFileIno uint64
++	watchFileSet bool
 +}
 +
 +func newPoolPilotTierPlugin(policyPath string) *poolPilotTierPlugin {
 +	p := &poolPilotTierPlugin{}
 +	p.SetPolicyPath(policyPath)
 +	return p
++}
++
++func (p *poolPilotTierPlugin) stopWatcherLocked() {
++	w := p.watcher
++	stop := p.watchStop
++	done := p.watchDone
++	p.watcher = nil
++	p.watchStop = nil
++	p.watchDone = nil
++	p.watchFileIno = 0
++	p.watchFileSet = false
++	p.watcherActive.Store(false)
++	if stop != nil {
++		close(stop)
++	}
++	if w != nil {
++		_ = w.Close()
++	}
++	if done != nil {
++		// Release reloadMu while waiting for the watcher goroutine so a pending
++		// watcher reload cannot deadlock on reloadMu.
++		p.reloadMu.Unlock()
++		<-done
++		p.reloadMu.Lock()
++	}
++}
++
++func (p *poolPilotTierPlugin) Close() {
++	if p == nil {
++		return
++	}
++	p.reloadMu.Lock()
++	p.stopWatcherLocked()
++	p.reloadMu.Unlock()
++}
++
++func (p *poolPilotTierPlugin) startWatcherLocked(path string) {
++	if path == "" || p.watcher != nil {
++		return
++	}
++	dir := filepath.Dir(path)
++	w, err := fsnotify.NewWatcher()
++	if err != nil {
++		return
++	}
++	if errAddDir := w.Add(dir); errAddDir != nil {
++		_ = w.Close()
++		return
++	}
++	// On macOS kqueue, directory events fire on create/unlink/rename but NOT on
++	// in-place O_TRUNC writes to an existing file. Watch the file directly too
++	// when it exists, and re-arm whenever its inode changes or it is recreated.
++	p.watchFileSet = false
++	p.watchFileIno = 0
++	if fi, errStat := os.Stat(path); errStat == nil && !fi.IsDir() {
++		if w.Add(path) == nil {
++			p.watchFileSet = true
++			if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
++				p.watchFileIno = st.Ino
++			}
++		}
++	}
++
++	stop := make(chan struct{})
++	done := make(chan struct{})
++	p.watcher = w
++	p.watchStop = stop
++	p.watchDone = done
++	p.watcherActive.Store(true)
++
++	go p.watchLoop(w, path, dir, stop, done)
++}
++
++func (p *poolPilotTierPlugin) watchLoop(w *fsnotify.Watcher, policyPath, dir string, stop <-chan struct{}, done chan<- struct{}) {
++	defer close(done)
++	targetClean := filepath.Clean(policyPath)
++	dirClean := filepath.Clean(dir)
++	for {
++		select {
++		case <-stop:
++			return
++		case ev, ok := <-w.Events:
++			if !ok {
++				return
++			}
++			evClean := filepath.Clean(ev.Name)
++			if evClean != targetClean && evClean != dirClean && filepath.Dir(evClean) != dirClean {
++				continue
++			}
++			p.reloadFromWatcher(w, policyPath)
++		case _, ok := <-w.Errors:
++			if !ok {
++				return
++			}
++			p.reloadFromWatcher(w, policyPath)
++		}
++	}
++}
++
++func (p *poolPilotTierPlugin) reloadFromWatcher(w *fsnotify.Watcher, expectedPath string) {
++	p.reloadMu.Lock()
++	defer p.reloadMu.Unlock()
++	if p.watcher != w {
++		return
++	}
++	pathPtr := p.path.Load()
++	if pathPtr == nil || *pathPtr != expectedPath {
++		return
++	}
++	pol := p.reloadLocked(expectedPath, time.Now().UnixNano())
++	// Re-arm direct file watch whenever the file is created or replaced with a new inode.
++	if pol.exists {
++		if !p.watchFileSet || pol.ino != p.watchFileIno {
++			_ = w.Remove(expectedPath)
++			if w.Add(expectedPath) == nil {
++				p.watchFileSet = true
++				p.watchFileIno = pol.ino
++			} else {
++				p.watchFileSet = false
++				p.watchFileIno = 0
++			}
++		}
++	} else if p.watchFileSet {
++		_ = w.Remove(expectedPath)
++		p.watchFileSet = false
++		p.watchFileIno = 0
++	}
 +}
 +
 +func (p *poolPilotTierPlugin) SetPolicyPath(policyPath string) {
@@ -315,10 +578,17 @@ index 0000000..5c49fef
 +	if prev == trimmed && p.policy.Load() != nil {
 +		return
 +	}
++	p.stopWatcherLocked()
 +	p.path.Store(&trimmed)
 +	p.policy.Store(nil)
-+	p.lastStatNano.Store(0)
-+	p.lastChangeNano.Store(time.Now().UnixNano())
++	now := time.Now().UnixNano()
++	p.lastChangeNano.Store(now)
++	if trimmed != "" {
++		p.reloadLocked(trimmed, now)
++		p.startWatcherLocked(trimmed)
++	} else {
++		p.policy.Store(emptyPoolPilotTierPolicy(false, 0, 0, 0))
++	}
 +}
 +
 +func (p *poolPilotTierPlugin) pluginDescriptor() pluginapi.Plugin {
@@ -350,37 +620,13 @@ index 0000000..5c49fef
 +	return true
 +}
 +
-+func (p *poolPilotTierPlugin) currentPolicy() *poolPilotTierPolicy {
-+	now := time.Now().UnixNano()
-+	if cached := p.policy.Load(); cached != nil {
-+		if (now-p.lastChangeNano.Load()) >= int64(poolPilotTierChangeBurstDelay) &&
-+			(now-p.lastStatNano.Load()) < int64(poolPilotTierPolicyStatTTL) {
-+			return cached
-+		}
-+	}
-+
-+	p.reloadMu.Lock()
-+	defer p.reloadMu.Unlock()
-+
-+	now = time.Now().UnixNano()
++func (p *poolPilotTierPlugin) reloadLocked(path string, now int64) *poolPilotTierPolicy {
 +	cached := p.policy.Load()
-+	if cached != nil &&
-+		(now-p.lastChangeNano.Load()) >= int64(poolPilotTierChangeBurstDelay) &&
-+		(now-p.lastStatNano.Load()) < int64(poolPilotTierPolicyStatTTL) {
-+		return cached
-+	}
-+
-+	pathPtr := p.path.Load()
-+	path := ""
-+	if pathPtr != nil {
-+		path = *pathPtr
-+	}
 +	if path == "" {
 +		if cached == nil {
 +			cached = emptyPoolPilotTierPolicy(false, 0, 0, 0)
 +			p.policy.Store(cached)
 +		}
-+		p.lastStatNano.Store(now)
 +		return cached
 +	}
 +
@@ -402,15 +648,47 @@ index 0000000..5c49fef
 +		cached.mtimeUnixNano == mtimeNano &&
 +		cached.ino == ino &&
 +		cached.size == size {
-+		p.lastStatNano.Store(now)
 +		return cached
 +	}
 +
 +	fresh := loadPoolPilotTierPolicy(path, exists, mtimeNano, ino, size)
 +	p.policy.Store(fresh)
-+	p.lastStatNano.Store(now)
 +	p.lastChangeNano.Store(now)
 +	return fresh
++}
++
++func (p *poolPilotTierPlugin) currentPolicy() *poolPilotTierPolicy {
++	now := time.Now().UnixNano()
++	if cached := p.policy.Load(); cached != nil {
++		// Steady-state hot path: 0 syscalls. The background kqueue/inotify watcher
++		// swaps p.policy atomically in <1ms on any write, rename, create, or unlink.
++		// During the short burst window immediately after SetPolicyPath or a change,
++		// stat() runs inline so zero-sleep synchronous callers never race with async
++		// watcher delivery.
++		if p.watcherActive.Load() && (now-p.lastChangeNano.Load()) >= int64(poolPilotTierChangeBurstDelay) {
++			return cached
++		}
++	}
++
++	p.reloadMu.Lock()
++	defer p.reloadMu.Unlock()
++
++	now = time.Now().UnixNano()
++	cached := p.policy.Load()
++	if cached != nil && p.watcherActive.Load() && (now-p.lastChangeNano.Load()) >= int64(poolPilotTierChangeBurstDelay) {
++		return cached
++	}
++
++	pathPtr := p.path.Load()
++	path := ""
++	if pathPtr != nil {
++		path = *pathPtr
++	}
++	pol := p.reloadLocked(path, now)
++	if path != "" && !p.watcherActive.Load() {
++		p.startWatcherLocked(path)
++	}
++	return pol
 +}
 +
 +func loadPoolPilotTierPolicy(path string, exists bool, mtimeNano int64, ino uint64, size int64) *poolPilotTierPolicy {
@@ -457,7 +735,9 @@ index 0000000..5c49fef
 +		}
 +	}
 +
-+	if rawFast, ok := doc["fast_auth_ids"]; ok && string(bytes.TrimSpace(rawFast)) != "null" {
++	// Presence of "fast_auth_ids" (including null or []) marks Fast as policy-managed,
++	// matching origin/main and poolpilot-tier.m.
++	if rawFast, ok := doc["fast_auth_ids"]; ok {
 +		pol.hasFastIDs = true
 +		var ids []string
 +		if json.Unmarshal(rawFast, &ids) == nil {
@@ -617,21 +897,354 @@ index 0000000..5c49fef
 +	return i < n && raw[i] == '"'
 +}
 +
++type poolPilotTopScanResult struct {
++	tier             string
++	modelStart       int
++	modelEnd         int
++	tierKeyCount     int
++	hasEscapedTier   bool
++	hasTopLevelModel bool
++}
++
++func poolPilotSkipWS(b []byte, i int) int {
++	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
++		i++
++	}
++	return i
++}
++
++func poolPilotHexNibble(c byte) int {
++	switch {
++	case c >= '0' && c <= '9':
++		return int(c - '0')
++	case c >= 'a' && c <= 'f':
++		return int(c-'a') + 10
++	case c >= 'A' && c <= 'F':
++		return int(c-'A') + 10
++	default:
++		return -1
++	}
++}
++
++func poolPilotParseHex4(b []byte, pos int) (rune, bool) {
++	if pos+4 > len(b) {
++		return 0, false
++	}
++	h0, h1, h2, h3 := poolPilotHexNibble(b[pos]), poolPilotHexNibble(b[pos+1]), poolPilotHexNibble(b[pos+2]), poolPilotHexNibble(b[pos+3])
++	if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
++		return 0, false
++	}
++	return rune((h0 << 12) | (h1 << 8) | (h2 << 4) | h3), true
++}
++
++// poolPilotScanJSONString scans a JSON string starting at b[pos] == '"'.
++// If dst != nil, decoded UTF-8 bytes are appended to dst[:0] (up to cap(dst) unless grow is true).
++// Returns next position after closing '"', decoded slice, whether escapes occurred, whether output was truncated, and ok.
++func poolPilotScanJSONString(b []byte, pos int, dst []byte, grow bool) (int, []byte, bool, bool, bool) {
++	n := len(b)
++	if pos >= n || b[pos] != '"' {
++		return n, dst[:0], false, false, false
++	}
++	pos++
++	start := pos
++	escaped := false
++	truncated := false
++	out := dst[:0]
++	for pos < n {
++		c := b[pos]
++		if c == '"' {
++			if !escaped {
++				if dst != nil {
++					if grow || len(b[start:pos]) <= cap(out) {
++						out = append(out, b[start:pos]...)
++					} else {
++						out = append(out, b[start:start+cap(out)]...)
++						truncated = true
++					}
++				}
++				return pos + 1, out, false, truncated, true
++			}
++			return pos + 1, out, true, truncated, true
++		}
++		if c == '\\' {
++			if !escaped && dst != nil {
++				chunk := b[start:pos]
++				if grow || len(chunk) <= cap(out)-len(out) {
++					out = append(out, chunk...)
++				} else {
++					out = append(out, chunk[:cap(out)-len(out)]...)
++					truncated = true
++				}
++			}
++			escaped = true
++			pos++
++			if pos >= n {
++				return n, out, true, truncated, false
++			}
++			esc := b[pos]
++			pos++
++			var single byte
++			hasSingle := true
++			switch esc {
++			case '"', '\\', '/':
++				single = esc
++			case 'b':
++				single = '\b'
++			case 'f':
++				single = '\f'
++			case 'n':
++				single = '\n'
++			case 'r':
++				single = '\r'
++			case 't':
++				single = '\t'
++			case 'u':
++				hasSingle = false
++				r1, ok := poolPilotParseHex4(b, pos)
++				if !ok {
++					return n, out, true, truncated, false
++				}
++				pos += 4
++				if utf16.IsSurrogate(r1) && pos+6 <= n && b[pos] == '\\' && b[pos+1] == 'u' {
++					if r2, ok2 := poolPilotParseHex4(b, pos+2); ok2 {
++						combined := utf16.DecodeRune(r1, r2)
++						if combined != utf8.RuneError {
++							r1 = combined
++							pos += 6
++						}
++					}
++				}
++				if dst != nil {
++					var enc [utf8.UTFMax]byte
++					k := utf8.EncodeRune(enc[:], r1)
++					if grow || len(out)+k <= cap(out) {
++						out = append(out, enc[:k]...)
++					} else {
++						truncated = true
++					}
++				}
++			default:
++				return n, out, true, truncated, false
++			}
++			if hasSingle && dst != nil {
++				if grow || len(out)+1 <= cap(out) {
++					out = append(out, single)
++				} else {
++					truncated = true
++				}
++			}
++			continue
++		}
++		if escaped && dst != nil {
++			if grow || len(out)+1 <= cap(out) {
++				out = append(out, c)
++			} else {
++				truncated = true
++			}
++		}
++		pos++
++	}
++	return n, out, escaped, truncated, false
++}
++
++func poolPilotSkipJSONValue(b []byte, pos int) (int, bool) {
++	n := len(b)
++	pos = poolPilotSkipWS(b, pos)
++	if pos >= n {
++		return n, false
++	}
++	switch b[pos] {
++	case '"':
++		next, _, _, _, ok := poolPilotScanJSONString(b, pos, nil, false)
++		return next, ok
++	case '{', '[':
++		depth := 1
++		pos++
++		for pos < n && depth > 0 {
++			c := b[pos]
++			if c == '"' {
++				pos++
++				for pos < n {
++					sc := b[pos]
++					if sc == '"' {
++						pos++
++						break
++					}
++					if sc == '\\' {
++						pos += 2
++						continue
++					}
++					pos++
++				}
++				continue
++			}
++			if c == '{' || c == '[' {
++				depth++
++			} else if c == '}' || c == ']' {
++				depth--
++			}
++			pos++
++		}
++		return pos, depth == 0
++	default:
++		start := pos
++		for pos < n {
++			c := b[pos]
++			if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
++				break
++			}
++			pos++
++		}
++		return pos, pos > start
++	}
++}
++
++// scanTopLevelPoolPilotFields scans only top-level keys of a JSON object with zero
++// heap allocations for normal bodies, decoding \uXXXX escapes in keys and values,
++// and following JSON last-key-wins semantics for duplicate keys.
++func scanTopLevelPoolPilotFields(body []byte) (res poolPilotTopScanResult, okObj bool) {
++	n := len(body)
++	pos := poolPilotSkipWS(body, 0)
++	if pos >= n || body[pos] != '{' {
++		return res, false
++	}
++	pos = poolPilotSkipWS(body, pos+1)
++	if pos >= n {
++		return res, false
++	}
++	if body[pos] == '}' {
++		return res, true
++	}
++
++	var keyBuf [32]byte
++	var tierBuf [64]byte
++	for pos < n {
++		pos = poolPilotSkipWS(body, pos)
++		if pos >= n || body[pos] != '"' {
++			return res, false
++		}
++		nextPos, keyBytes, keyEscaped, keyOverflow, okKey := poolPilotScanJSONString(body, pos, keyBuf[:0], false)
++		if !okKey {
++			return res, false
++		}
++		pos = poolPilotSkipWS(body, nextPos)
++		if pos >= n || body[pos] != ':' {
++			return res, false
++		}
++		pos = poolPilotSkipWS(body, pos+1)
++		if pos >= n {
++			return res, false
++		}
++
++		isTier := !keyOverflow && len(keyBytes) == len("service_tier") && string(keyBytes) == "service_tier"
++		isModel := !keyOverflow && len(keyBytes) == len("model") && string(keyBytes) == "model"
++
++		if isTier {
++			res.tierKeyCount++
++			if keyEscaped {
++				res.hasEscapedTier = true
++			}
++			if body[pos] == '"' {
++				var valBytes []byte
++				var okVal bool
++				pos, valBytes, _, _, okVal = poolPilotScanJSONString(body, pos, tierBuf[:0], false)
++				if !okVal {
++					return res, false
++				}
++				res.tier = poolPilotNormalizeTier(string(valBytes))
++			} else {
++				var okVal bool
++				pos, okVal = poolPilotSkipJSONValue(body, pos)
++				if !okVal {
++					return res, false
++				}
++				res.tier = ""
++			}
++		} else if isModel {
++			if body[pos] == '"' {
++				valStart := pos
++				var okVal bool
++				pos, _, _, _, okVal = poolPilotScanJSONString(body, pos, nil, false)
++				if !okVal {
++					return res, false
++				}
++				res.modelStart = valStart
++				res.modelEnd = pos
++				res.hasTopLevelModel = true
++			} else {
++				var okVal bool
++				pos, okVal = poolPilotSkipJSONValue(body, pos)
++				if !okVal {
++					return res, false
++				}
++				res.modelStart = 0
++				res.modelEnd = 0
++				res.hasTopLevelModel = false
++			}
++		} else {
++			var okVal bool
++			pos, okVal = poolPilotSkipJSONValue(body, pos)
++			if !okVal {
++				return res, false
++			}
++		}
++
++		pos = poolPilotSkipWS(body, pos)
++		if pos >= n {
++			return res, false
++		}
++		if body[pos] == ',' {
++			pos++
++			continue
++		}
++		if body[pos] == '}' {
++			return res, true
++		}
++		return res, false
++	}
++	return res, false
++}
++
 +func (p *poolPilotTierPlugin) InterceptRequestAfterAuth(_ context.Context, req pluginapi.RequestInterceptRequest) (pluginapi.RequestInterceptResponse, error) {
 +	body := req.Body
 +	tier := ""
-+	hasNonEmptyObj := isNonEmptyJSONObject(body)
++	var scanRes poolPilotTopScanResult
++	scannedBody := false
++	bodyValidated := false
++	bodyIsValidJSON := false
 +
-+	// Fast SIMD substring pre-check avoids scanning 40 MB bodies that never
-+	// mention "service_tier" (100% of Claude /v1/messages & Standard turns).
-+	if len(body) > 0 && bytes.Index(body, poolPilotServiceTierKeyBytes) >= 0 {
-+		if res := ojson.GetBytesNoCopy(body, "service_tier"); res.Type == ojson.String {
-+			tier = poolPilotNormalizeTier(res.String())
++	// Fast SIMD substring pre-check avoids scanning 40 MB bodies that contain
++	// neither literal "service_tier" nor any \u key escape (100% of standard
++	// Claude /v1/messages & Standard Codex turns).
++	if len(body) > 0 && (bytes.Index(body, poolPilotServiceTierKeyBytes) >= 0 || bytes.Index(body, poolPilotBackslashUBytes) >= 0) {
++		var okObj bool
++		scanRes, okObj = scanTopLevelPoolPilotFields(body)
++		scannedBody = true
++		if okObj && scanRes.tier != "" {
++			bodyValidated = true
++			bodyIsValidJSON = json.Valid(body)
++			if bodyIsValidJSON {
++				tier = scanRes.tier
++			}
 +		}
 +	}
-+	if tier == "" && !hasNonEmptyObj {
-+		if metaTier, ok := req.Metadata["service_tier"].(string); ok {
-+			tier = poolPilotNormalizeTier(metaTier)
++
++	if tier == "" {
++		if metaRaw, ok := req.Metadata["service_tier"].(string); ok {
++			if metaTier := poolPilotNormalizeTier(metaRaw); poolPilotIsPremiumTier(metaTier) {
++				// Only suppress metadata fallback when body is a valid non-empty JSON object.
++				suppressFallback := false
++				if isNonEmptyJSONObject(body) {
++					if !bodyValidated {
++						bodyValidated = true
++						bodyIsValidJSON = json.Valid(body)
++					}
++					suppressFallback = bodyIsValidJSON
++				}
++				if !suppressFallback {
++					tier = metaTier
++				}
++			}
 +		}
 +	}
 +	if !poolPilotIsPremiumTier(tier) {
@@ -640,7 +1253,12 @@ index 0000000..5c49fef
 +
 +	pol := p.currentPolicy()
 +	model := ""
-+	if len(body) > 0 {
++	if scannedBody && scanRes.hasTopLevelModel && scanRes.modelStart < scanRes.modelEnd && scanRes.modelEnd <= len(body) {
++		var modelBuf [256]byte
++		if _, decoded, _, _, okModel := poolPilotScanJSONString(body, scanRes.modelStart, modelBuf[:0], true); okModel {
++			model = poolPilotBaseModel(string(decoded))
++		}
++	} else if len(body) > 0 {
 +		if res := ojson.GetBytesNoCopy(body, "model"); res.Type == ojson.String {
 +			model = poolPilotBaseModel(res.String())
 +		}
@@ -673,7 +1291,7 @@ index 0000000..5c49fef
 +			return pluginapi.RequestInterceptResponse{}, nil
 +		}
 +		if pol.allowsUltrafastFallback() {
-+			if rewritten, ok := poolPilotDowngradeBody(body, pol, selected); ok {
++			if rewritten, ok := poolPilotDowngradeBody(body, pol, selected, scanRes.tierKeyCount > 1 || scanRes.hasEscapedTier); ok {
 +				return pluginapi.RequestInterceptResponse{Body: rewritten}, nil
 +			}
 +		}
@@ -681,7 +1299,7 @@ index 0000000..5c49fef
 +	return poolPilotTierRejectResponse(), nil
 +}
 +
-+func poolPilotDowngradeBody(body []byte, pol *poolPilotTierPolicy, selected string) ([]byte, bool) {
++func poolPilotDowngradeBody(body []byte, pol *poolPilotTierPolicy, selected string, needsCanonicalRewrite bool) ([]byte, bool) {
 +	allowFast := !pol.hasFastIDs
 +	if !allowFast {
 +		_, allowFast = pol.fastSet[selected]
@@ -695,6 +1313,28 @@ index 0000000..5c49fef
 +	}
 +	if trimmed[0] != '{' || !json.Valid(trimmed) {
 +		return nil, false
++	}
++	if !needsCanonicalRewrite {
++		// Double-check in case caller didn't pre-scan (e.g. direct tests or metadata fallback).
++		if scanRes, okObj := scanTopLevelPoolPilotFields(trimmed); okObj && (scanRes.tierKeyCount > 1 || scanRes.hasEscapedTier) {
++			needsCanonicalRewrite = true
++		}
++	}
++	if needsCanonicalRewrite {
++		var doc map[string]json.RawMessage
++		if err := json.Unmarshal(trimmed, &doc); err != nil || doc == nil {
++			return nil, false
++		}
++		if allowFast {
++			doc["service_tier"] = json.RawMessage(`"priority"`)
++		} else {
++			delete(doc, "service_tier")
++		}
++		rewritten, errMarshal := json.Marshal(doc)
++		if errMarshal != nil {
++			return nil, false
++		}
++		return rewritten, true
 +	}
 +	if allowFast {
 +		rewritten, errSet := ojson.SetBytes(bytes.Clone(trimmed), "service_tier", "priority")
@@ -737,11 +1377,14 @@ index 0000000..5c49fef
 +}
 +
 +func resolveNativePoolPilotTierConfig(rc runtimeConfig) (enabled bool, priority int, policyPath string) {
++	if !rc.Enabled {
++		return false, 0, ""
++	}
 +	if strings.TrimSpace(os.Getenv("POOLPILOT_USE_CGO_TIER_PLUGIN")) == "1" {
 +		return false, 0, ""
 +	}
 +	if item, configured := rc.Items[poolPilotTierPluginID]; configured {
-+		if !rc.Enabled || !item.Enabled {
++		if !item.Enabled {
 +			return false, 0, ""
 +		}
 +		return true, item.Priority, extractPoolPilotPolicyPathFromYAML(item.ConfigYAML)
@@ -753,10 +1396,10 @@ index 0000000..5c49fef
 +}
 diff --git a/internal/pluginhost/poolpilot_tier_test.go b/internal/pluginhost/poolpilot_tier_test.go
 new file mode 100644
-index 0000000..3d8406d
+index 00000000..db1806e9
 --- /dev/null
 +++ b/internal/pluginhost/poolpilot_tier_test.go
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,408 @@
 +package pluginhost
 +
 +import (
@@ -768,7 +1411,10 @@ index 0000000..3d8406d
 +	"os"
 +	"path/filepath"
 +	"testing"
++	"time"
 +
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 +	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 +	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 +)
@@ -789,6 +1435,7 @@ index 0000000..3d8406d
 +
 +	writePolicy(map[string]any{"ultrafast_auth_id": "reserve-special"})
 +	plugin := newPoolPilotTierPlugin(policyPath)
++	t.Cleanup(plugin.Close)
 +	ctx := context.Background()
 +
 +	candidates := func(entries ...pluginapi.SchedulerAuthCandidate) []pluginapi.SchedulerAuthCandidate {
@@ -901,6 +1548,231 @@ index 0000000..3d8406d
 +	}
 +}
 +
++func TestNativePoolPilotTierLosslessEdgeCases(t *testing.T) {
++	dir := t.TempDir()
++	policyPath := filepath.Join(dir, "tier-policy.json")
++	ctx := context.Background()
++
++	// 1. "fast_auth_ids": null is managed-empty (rejects fast/priority, matching origin/main & ObjC).
++	if err := os.WriteFile(policyPath, []byte(`{"ultrafast_auth_id":"reserve-special","fast_auth_ids":null}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	plugin := newPoolPilotTierPlugin(policyPath)
++	t.Cleanup(plugin.Close)
++
++	both := []pluginapi.SchedulerAuthCandidate{
++		{ID: "ordinary", Provider: "codex", Priority: 0, Status: "active"},
++		{ID: "reserve-special", Provider: "codex", Priority: -100, Status: "active"},
++	}
++	_, err := plugin.Pick(ctx, pluginapi.SchedulerPickRequest{
++		Model:      "gpt-6.2-sol",
++		Options:    pluginapi.SchedulerOptions{Metadata: map[string]any{"service_tier": "fast"}},
++		Candidates: both,
++	})
++	var abiErr *pluginabi.Error
++	if !errors.As(err, &abiErr) || abiErr.HTTPStatus != http.StatusConflict {
++		t.Fatalf("fast_auth_ids:null pick err = %v, want 409", err)
++	}
++
++	// 2. Unicode-escaped key "service\u005ftier" is detected and cleanly downgraded (both Fast and Standard).
++	respStd, err := plugin.InterceptRequestAfterAuth(ctx, pluginapi.RequestInterceptRequest{
++		ToFormat: "codex",
++		Body:     []byte(`{"model":"gpt-6.2-sol","service\u005ftier":"ultrafast"}`),
++		Metadata: map[string]any{"selected_auth_id": "ordinary"},
++	})
++	if err != nil || respStd.Terminate || len(respStd.Body) == 0 {
++		t.Fatalf("escaped service_tier standard downgrade = (%+v, %v)", respStd, err)
++	}
++	var decoded map[string]any
++	if err := json.Unmarshal(respStd.Body, &decoded); err != nil {
++		t.Fatalf("unmarshal downgraded escaped body: %v (%s)", err, string(respStd.Body))
++	}
++	if _, exists := decoded["service_tier"]; exists {
++		t.Fatalf("escaped service_tier was not removed: %s", string(respStd.Body))
++	}
++
++	// 3. Duplicate top-level "service_tier" keys are ALL removed / collapsed cleanly.
++	dupResp, err := plugin.InterceptRequestAfterAuth(ctx, pluginapi.RequestInterceptRequest{
++		ToFormat: "codex",
++		Body:     []byte(`{"service_tier":"ultrafast","model":"gpt-6.2-sol","service_tier":"ultrafast"}`),
++		Metadata: map[string]any{"selected_auth_id": "ordinary"},
++	})
++	if err != nil || dupResp.Terminate || bytes.Contains(dupResp.Body, []byte("service_tier")) {
++		t.Fatalf("duplicate service_tier standard downgrade = (%+v, %v), body=%s", dupResp, err, string(dupResp.Body))
++	}
++
++	// Switch to unmanaged Fast and check duplicate downgrade sets exactly one "priority".
++	if err := os.WriteFile(policyPath, []byte(`{"ultrafast_auth_id":"reserve-special"}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	dupFastResp, err := plugin.InterceptRequestAfterAuth(ctx, pluginapi.RequestInterceptRequest{
++		ToFormat: "codex",
++		Body:     []byte(`{"service_tier":"ultrafast","model":"gpt-6.2-sol","service_tier":"ultrafast"}`),
++		Metadata: map[string]any{"selected_auth_id": "ordinary"},
++	})
++	if err != nil || dupFastResp.Terminate {
++		t.Fatalf("duplicate service_tier fast downgrade = (%+v, %v)", dupFastResp, err)
++	}
++	if bytes.Count(dupFastResp.Body, []byte(`"service_tier"`)) != 1 || !bytes.Contains(dupFastResp.Body, []byte(`"priority"`)) {
++		t.Fatalf("duplicate fast downgrade body = %s, want single priority", string(dupFastResp.Body))
++	}
++
++	// 4. Malformed JSON starting with {" falls back to metadata["service_tier"] instead of suppressing it.
++	if err := os.WriteFile(policyPath, []byte(`{"ultrafast_auth_id":"reserve-special","ultrafast_fallback":false}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	malformedResp, err := plugin.InterceptRequestAfterAuth(ctx, pluginapi.RequestInterceptRequest{
++		ToFormat: "codex",
++		Body:     []byte(`{"broken`),
++		Metadata: map[string]any{"service_tier": "ultrafast", "selected_auth_id": "ordinary"},
++	})
++	if err != nil || !malformedResp.Terminate || malformedResp.StatusCode != http.StatusConflict {
++		t.Fatalf("malformed body with premium metadata = (%+v, %v), want 409 Terminate", malformedResp, err)
++	}
++}
++
++func TestNativePoolPilotTierLiveWatcherReloadInSteadyState(t *testing.T) {
++	dir := t.TempDir()
++	policyPath := filepath.Join(dir, "tier-policy.json")
++	if err := os.WriteFile(policyPath, []byte(`{"ultrafast_auth_id":"seat-a"}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	plugin := newPoolPilotTierPlugin(policyPath)
++	t.Cleanup(plugin.Close)
++
++	// Force steady-state (past 2s burst window) so currentPolicy() performs 0 syscalls
++	// and relies exclusively on the background kqueue/inotify watcher.
++	plugin.lastChangeNano.Store(time.Now().Add(-10 * time.Second).UnixNano())
++	if !plugin.watcherActive.Load() {
++		t.Fatal("expected fsnotify watcher to be active")
++	}
++
++	// Atomic rename replacement (how dashboard.py updates tier-policy.json).
++	tmp := filepath.Join(dir, "tier-policy.json.tmp")
++	if err := os.WriteFile(tmp, []byte(`{"ultrafast_auth_id":"seat-b"}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Rename(tmp, policyPath); err != nil {
++		t.Fatal(err)
++	}
++
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		pol := plugin.policy.Load()
++		if pol != nil {
++			if _, ok := pol.ultrafastSet["seat-b"]; ok {
++				break
++			}
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("watcher did not reload renamed policy in steady state; current=%+v", pol)
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++
++	// Force steady-state again and verify in-place O_TRUNC write also triggers live reload.
++	plugin.lastChangeNano.Store(time.Now().Add(-10 * time.Second).UnixNano())
++	if err := os.WriteFile(policyPath, []byte(`{"ultrafast_auth_id":"seat-c"}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	deadline = time.Now().Add(2 * time.Second)
++	for {
++		pol := plugin.policy.Load()
++		if pol != nil {
++			if _, ok := pol.ultrafastSet["seat-c"]; ok {
++				break
++			}
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("watcher did not reload in-place overwritten policy in steady state; current=%+v", pol)
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++}
++
++func TestNativePoolPilotTierHostLifecycleAndEnabledFlag(t *testing.T) {
++	dir := t.TempDir()
++	policyPath := filepath.Join(dir, "tier-policy.json")
++	if err := os.WriteFile(policyPath, []byte(`{"ultrafast_auth_id":"seat-a"}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("POOLPILOT_TIER_POLICY", policyPath)
++	t.Setenv("POOLPILOT_USE_CGO_TIER_PLUGIN", "")
++
++	// When plugins.enabled is false, POOLPILOT_TIER_POLICY env fallback must NOT activate native plugin.
++	host := New()
++	t.Cleanup(host.ShutdownAll)
++	host.ApplyConfig(context.Background(), &config.Config{
++		Plugins: config.PluginsConfig{Enabled: false, Dir: dir},
++	})
++	if host.PluginLoaded(poolPilotTierPluginID) || host.PluginBusy(poolPilotTierPluginID) || host.PluginRegistered(poolPilotTierPluginID) {
++		t.Fatalf("native plugin activated despite plugins.enabled=false")
++	}
++
++	// When plugins.enabled is true, native plugin loads and integrates with PluginLoaded/PluginBusy/UnloadPlugin.
++	host.ApplyConfig(context.Background(), &config.Config{
++		Plugins: config.PluginsConfig{Enabled: true, Dir: dir},
++	})
++	if !host.PluginLoaded(poolPilotTierPluginID) || !host.PluginBusy(poolPilotTierPluginID) || !host.PluginRegistered(poolPilotTierPluginID) {
++		t.Fatalf("expected native plugin loaded, busy, and registered when plugins.enabled=true")
++	}
++	if !host.UnloadPlugin(poolPilotTierPluginID) {
++		t.Fatalf("UnloadPlugin(%s) = false, want true", poolPilotTierPluginID)
++	}
++	if host.PluginLoaded(poolPilotTierPluginID) || host.PluginBusy(poolPilotTierPluginID) || host.PluginRegistered(poolPilotTierPluginID) {
++		t.Fatalf("expected native plugin unloaded after UnloadPlugin")
++	}
++}
++
++type zeroCopyScopeProbeInterceptor struct {
++	gotCallerScope string
++	gotMetaScope   any
++	gotMetaPath    any
++}
++
++func (*zeroCopyScopeProbeInterceptor) RequestInterceptorZeroCopyBody() bool { return true }
++func (p *zeroCopyScopeProbeInterceptor) InterceptRequestBeforeAuth(_ context.Context, req pluginapi.RequestInterceptRequest) (pluginapi.RequestInterceptResponse, error) {
++	p.gotCallerScope = req.CallerScope
++	p.gotMetaScope = req.Metadata[coreexecutor.CallerScopeMetadataKey]
++	p.gotMetaPath = req.Metadata[coreexecutor.RequestPathMetadataKey]
++	return pluginapi.RequestInterceptResponse{}, nil
++}
++func (*zeroCopyScopeProbeInterceptor) InterceptRequestAfterAuth(_ context.Context, _ pluginapi.RequestInterceptRequest) (pluginapi.RequestInterceptResponse, error) {
++	return pluginapi.RequestInterceptResponse{}, nil
++}
++
++func TestZeroCopyInterceptorPopulatesCallerScope(t *testing.T) {
++	probe := &zeroCopyScopeProbeInterceptor{}
++	host := New()
++	setHostSnapshotForTest(host, true, capabilityRecord{
++		id:      "zc-probe",
++		path:    "/builtin/zc-probe",
++		version: "1.0.0",
++		plugin: pluginapi.Plugin{
++			Capabilities: pluginapi.Capabilities{RequestInterceptor: probe},
++		},
++	})
++
++	host.InterceptRequestBeforeAuth(context.Background(), pluginapi.RequestInterceptRequest{
++		Metadata: map[string]any{coreexecutor.CallerScopeMetadataKey: "  caller-42  "},
++	})
++	if probe.gotCallerScope != "caller-42" {
++		t.Fatalf("CallerScope from metadata = %q, want %q", probe.gotCallerScope, "caller-42")
++	}
++
++	origMeta := map[string]any{"k": "v"}
++	host.InterceptRequestBeforeAuth(context.Background(), pluginapi.RequestInterceptRequest{
++		CallerScope: "scope-from-field",
++		Metadata:    origMeta,
++	})
++	if probe.gotMetaScope != "scope-from-field" {
++		t.Fatalf("Metadata[CallerScope] = %v, want scope-from-field", probe.gotMetaScope)
++	}
++	if _, mutated := origMeta[coreexecutor.CallerScopeMetadataKey]; mutated {
++		t.Fatalf("zero-copy interceptor mutated caller's Metadata map")
++	}
++}
++
 +func TestNativePoolPilotTierZeroAllocOnLargeClaudeBody(t *testing.T) {
 +	dir := t.TempDir()
 +	policyPath := filepath.Join(dir, "tier-policy.json")
@@ -908,6 +1780,7 @@ index 0000000..3d8406d
 +		t.Fatal(err)
 +	}
 +	plugin := newPoolPilotTierPlugin(policyPath)
++	t.Cleanup(plugin.Close)
 +	host := New()
 +	setHostSnapshotForTest(host, true, capabilityRecord{
 +		id:      poolPilotTierPluginID,

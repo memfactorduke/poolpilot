@@ -2,8 +2,10 @@
 import base64
 import ctypes as c
 import json
+import os
 import pathlib
 import tempfile
+import time
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -202,6 +204,91 @@ class RoutingTest(unittest.TestCase):
             if body_extra:
                 for k, v in body_extra.items():
                     self.assertEqual(decoded[k], v)
+
+    def test_whitespace_only_body_downgrades_like_missing_body(self):
+        self.policy.write_text(json.dumps({"ultrafast_auth_id": "reserve-special"}))
+        res = self.call("request.intercept_after", {
+            "ToFormat": "codex",
+            "Metadata": {"service_tier": "ultrafast", "selected_auth_id": "ordinary"},
+            "Body": base64.b64encode(b"   \t\n").decode(),
+        })
+        self.assertEqual(self.body(res), {"service_tier": "priority"})
+
+        self.policy.write_text(json.dumps({"ultrafast_auth_id": "reserve-special", "fast_auth_ids": ["fast-only"]}))
+        res_std = self.call("request.intercept_after", {
+            "ToFormat": "codex",
+            "Metadata": {"service_tier": "ultrafast", "selected_auth_id": "ordinary"},
+            "Body": base64.b64encode(b"   ").decode(),
+        })
+        self.assertEqual(self.body(res_std), {})
+
+    def test_unicode_escaped_service_tier_key_and_non_ascii_model(self):
+        long_model = "gpt-6.2-sol-日本語-" + ("x" * 300)
+        long_auth = "seat-" + ("a" * 300)
+        self.policy.write_text(json.dumps({
+            "ultrafast_auth_ids": [long_auth],
+            "ultrafast_models": {long_auth: [long_model]},
+        }))
+        # Exact long auth & non-ASCII unicode-escaped model matches without truncation.
+        raw_body = ('{"model":"gpt-6.2-sol-\\u65e5\\u672c\\u8a9e-' + ("x" * 300) + '","service\\u005ftier":"ultrafast"}').encode()
+        res_ok = self.call("request.intercept_after", {
+            "ToFormat": "codex",
+            "Metadata": {"service_tier": "auto", "selected_auth_id": long_auth},
+            "Body": base64.b64encode(raw_body).decode(),
+        })
+        self.assertEqual(res_ok, {})
+
+        # Unentitled seat with unicode-escaped service\u005ftier downgrades cleanly to priority.
+        res_down = self.call("request.intercept_after", {
+            "ToFormat": "codex",
+            "Metadata": {"service_tier": "auto", "selected_auth_id": "ordinary"},
+            "Body": base64.b64encode(raw_body).decode(),
+        })
+        decoded = self.body(res_down)
+        self.assertEqual(decoded["service_tier"], "priority")
+        self.assertEqual(decoded["model"], long_model)
+
+        # Long auth & long model also work in scheduler.pick without 256-byte truncation.
+        self.assertEqual(
+            self.select("ultrafast", [(long_auth, "codex", -100)], long_model),
+            {"handled": True, "auth_id": long_auth},
+        )
+
+    def test_fast_auth_ids_null_is_managed_empty(self):
+        self.policy.write_text('{"ultrafast_auth_id":"reserve-special","fast_auth_ids":null}')
+        candidates = [("ordinary", "codex", 0), ("reserve-special", "codex", -100)]
+        self.assertTrue(self.select("fast", candidates)["reject"])
+
+    def test_vnode_live_reload_in_steady_state(self):
+        # Wait past the 2s burst window so acquirePolicy() runs with 0 syscalls and
+        # relies exclusively on DISPATCH_SOURCE_TYPE_VNODE live reload.
+        self.policy.write_text('{"ultrafast_auth_id":"seat-a"}')
+        cands = [("seat-a", "codex", -100), ("seat-b", "codex", -100), ("seat-c", "codex", -100)]
+        self.assertEqual(self.select("ultrafast", cands)["auth_id"], "seat-a")
+        time.sleep(2.15)
+
+        # Atomic rename (as used by dashboard.py).
+        tmp = self.policy.with_name("policy.json.tmp")
+        tmp.write_text('{"ultrafast_auth_id":"seat-b"}')
+        os.replace(tmp, self.policy)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            res = self.select("ultrafast", cands)
+            if res.get("auth_id") == "seat-b":
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.select("ultrafast", cands)["auth_id"], "seat-b")
+
+        # In-place O_TRUNC overwrite after waiting past burst window again.
+        time.sleep(2.15)
+        self.policy.write_text('{"ultrafast_auth_id":"seat-c"}')
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            res = self.select("ultrafast", cands)
+            if res.get("auth_id") == "seat-c":
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.select("ultrafast", cands)["auth_id"], "seat-c")
 
 
 if __name__ == "__main__":
