@@ -14,6 +14,10 @@
   <merge_tree>
     <!-- Defer loading primary.idx until a part is queried instead of pinning every part's index at startup. -->
     <primary_key_lazy_load>1</primary_key_lazy_load>
+    <!-- Required by ClickHouse 26.12+ MergeTree sanityCheck when background_pool_size=1 (pool*ratio=2 < defaults 8/20/25). -->
+    <number_of_free_entries_in_pool_to_lower_max_size_of_merge>0</number_of_free_entries_in_pool_to_lower_max_size_of_merge>
+    <number_of_free_entries_in_pool_to_execute_mutation>0</number_of_free_entries_in_pool_to_execute_mutation>
+    <number_of_free_entries_in_pool_to_execute_optimize_entire_partition>0</number_of_free_entries_in_pool_to_execute_optimize_entire_partition>
   </merge_tree>
   <!-- A small server cannot afford ClickHouse's own diagnostics tables: their merges ran out of memory
        and starved trace ingestion. crash_log stays for troubleshooting; errors still reach clickhouse-server.err.log. -->
