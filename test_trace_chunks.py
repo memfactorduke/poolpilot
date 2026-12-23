@@ -1,18 +1,21 @@
 import base64
 import hashlib
 import json
+from pathlib import Path
 import re
+import sqlite3
 import struct
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 import zlib
 
 from trace_chunks import (
-    ChunkIndex, ChunkWriter, ImageShrinker, bodies, convert, cut,
-    iter_body_chunks, read_tail_chunks, store,
+    ChunkIndex, ChunkWriter, IMAGE_QUALITY, ImageShrinker, bodies, convert, cut,
+    digest, iter_body_chunks, read_tail_chunks, store,
 )
-from traces import COLUMNS
+from traces import COLUMNS, error_reason
 
 PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
 listed = lambda v: re.findall(r"'([^']*)'", v)  # noqa: E731
@@ -261,3 +264,119 @@ class ChunkStoreTest(unittest.TestCase):
             done, left = convert(self.db, self.index, COLUMNS, log=lambda _: None, shrink=lambda _: None)
         self.assertEqual((done, left), (1, 0))
         self.assertEqual(bodies(self.db, [tid])[tid], big_raw)
+
+    def test_transient_sips_failure_does_not_poison_cache_and_shrunk_images_keys_by_quality_with_migration(self):
+        # 1. Backward-compatible schema migration from legacy 4-column shrunk_images table.
+        legacy_hash = digest(b"legacy-img")
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "trace-chunks.sqlite3"
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "CREATE TABLE shrunk_images ("
+                "input_hash BLOB PRIMARY KEY, status INTEGER NOT NULL, "
+                "chunk_hashes BLOB NOT NULL DEFAULT X'', avif_sha256 BLOB NOT NULL DEFAULT X''"
+                ") WITHOUT ROWID"
+            )
+            conn.execute("INSERT INTO shrunk_images VALUES (?, 1, ?, ?)", (legacy_hash, b"\x01" * 16, b"\x02" * 32))
+            conn.commit()
+            conn.close()
+
+            migrated = ChunkIndex(td)
+            self.addCleanup(migrated.close)
+            self.assertEqual(migrated.get_shrunk(legacy_hash), (1, [b"\x01" * 16], b"\x02" * 32))
+            self.assertIsNone(migrated.get_shrunk(legacy_hash, quality=60))
+            migrated.remember_shrunk(legacy_hash, False, quality=60)
+            self.assertEqual(migrated.get_shrunk(legacy_hash, quality=60)[0], 0)
+            self.assertEqual(migrated.get_shrunk(legacy_hash, quality=IMAGE_QUALITY)[0], 1)
+
+        # 2. Transient OSError/TimeoutExpired must NOT write status=0 to SQLite or RAM LRU; deterministic non-shrinkable DOES.
+        valid_b64 = base64.b64encode(PNG + b"\x00" * 2400)
+        bad_b64 = b"iVBORw0KGgo" + b"A" * 2002  # len=2013 (not divisible by 4) -> deterministic bad base64
+        bigger_b64 = base64.b64encode(PNG + b"\x01" * 2400)
+        sh = ImageShrinker(quality=75, sips="/usr/bin/sips", index=self.index)
+        with patch.object(sh, "_run_sips", side_effect=subprocess.TimeoutExpired(cmd=["sips"], timeout=120)):
+            self.assertIsNone(sh(valid_b64))
+        self.assertIsNone(self.index.get_shrunk(digest(valid_b64), quality=75))
+        self.assertEqual(len(sh.cache), 0)
+
+        # Same transient guarantee in streaming ChunkWriter path.
+        payload = b"prefix data:image/png;base64," + valid_b64 + b" suffix\n"
+        with patch.object(sh, "_run_sips", side_effect=OSError("transient ENOMEM")):
+            store(self.db, self.index, payload, shrink=sh, return_body=False)
+        self.assertIsNone(self.index.get_shrunk(digest(valid_b64), quality=75))
+
+        # Recovery succeeds once sips works again.
+        def fake_sips(_src, target):
+            Path(target).write_bytes(b"\x00\x00\x00\x1cftypavif" + b"x" * 100)
+
+        with patch.object(sh, "_run_sips", side_effect=fake_sips):
+            shrunk = sh(valid_b64)
+        self.assertIsNotNone(shrunk)
+        self.assertLess(len(shrunk), len(valid_b64))
+
+        # Deterministic bad base64 caches status=0 for quality=75, leaving quality=90 unaffected.
+        self.assertIsNone(sh(bad_b64))
+        self.assertEqual(self.index.get_shrunk(digest(bad_b64), quality=75)[0], 0)
+        self.assertIsNone(self.index.get_shrunk(digest(bad_b64), quality=90))
+
+        # Deterministic AVIF >= original also caches status=0 for quality=75.
+        def fake_bigger_sips(_src, target):
+            Path(target).write_bytes(b"Z" * len(bigger_b64))
+
+        with patch.object(sh, "_run_sips", side_effect=fake_bigger_sips):
+            self.assertIsNone(sh(bigger_b64))
+        self.assertEqual(self.index.get_shrunk(digest(bigger_b64), quality=75)[0], 0)
+        self.assertIsNone(self.index.get_shrunk(digest(bigger_b64), quality=90))
+
+    def test_read_tail_chunks_scans_backward_until_response_marker(self):
+        # Build 12 distinct 3 KiB chunks: 6 request chunks, then === RESPONSE === across 6 trailing chunks.
+        req_chunks = [f"REQ-{i}-".encode() + (b"r" * 3000) + b"\n" for i in range(6)]
+        resp_chunks = [
+            b"=== RESPONSE ===\nStatus: 429\n\n{\"error\":{\"message\":\"upstream rate limited\"}}\n" + b"a" * 2800 + b"\n",
+            *[f"data: {{\"chunk\":{i},\"pad\":\"{'z' * 2900}\"}}\n".encode() for i in range(5)],
+        ]
+        all_chunks = req_chunks + resp_chunks
+        cids = list(range(1, len(all_chunks) + 1))
+        chunk_map = dict(zip(cids, all_chunks))
+        tid = "d" * 64
+        fetched = []
+
+        class MultiChunkCH:
+            def iter_rows(self, sql, params=None):
+                if "SELECT chunk_ids FROM traces" in sql:
+                    yield {"chunk_ids": cids}
+                elif "FROM trace_chunk_data" in sql:
+                    want = json.loads(params["ids"])
+                    fetched.append(want)
+                    for k in want:
+                        yield {"id": str(k), "data": base64.b64encode(chunk_map[k]).decode()}
+
+        # With max_chunks=2, last 2 chunks miss === RESPONSE ===; backward scan fetches until chunk 7 and stops!
+        tail = read_tail_chunks(tid, MultiChunkCH(), max_chunks=2, tail_bytes=262144)
+        self.assertEqual(error_reason(tail), "upstream rate limited")
+        # Never fetched earlier request chunks (1..6)!
+        all_fetched_ids = {cid for batch in fetched for cid in batch}
+        self.assertTrue(all_fetched_ids.isdisjoint(set(range(1, 7))))
+        self.assertIn(7, all_fetched_ids)
+
+        # Legacy hash-keyed chunks also scan backward until === RESPONSE ===.
+        hashes = [f"{i:032x}" for i in cids]
+        hash_map = dict(zip(hashes, all_chunks))
+        fetched_hashes = []
+
+        class HashedCH:
+            def iter_rows(self, sql, params=None):
+                if "SELECT chunk_ids FROM traces" in sql:
+                    return
+                if "SELECT chunks FROM traces" in sql:
+                    yield {"chunks": hashes}
+                elif "FROM trace_chunks" in sql:
+                    want = listed(params["h"])
+                    fetched_hashes.append(want)
+                    for h in want:
+                        yield {"hash": h, "data": base64.b64encode(hash_map[h]).decode()}
+
+        tail_h = read_tail_chunks(tid, HashedCH(), max_chunks=2, tail_bytes=262144)
+        self.assertEqual(error_reason(tail_h), "upstream rate limited")
+        all_fetched_h = {h for batch in fetched_hashes for h in batch}
+        self.assertTrue(all_fetched_h.isdisjoint(set(hashes[:6])))

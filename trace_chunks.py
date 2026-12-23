@@ -21,6 +21,7 @@ Traces stored in an older format (whole bodies, or hash-keyed chunks in `trace_c
 `convert()` rewrites them.
 """
 
+from array import array
 import base64
 import binascii
 import collections
@@ -54,13 +55,14 @@ _MEDIA_TYPE = re.compile(rb"image/(?:png|jpeg|jpg)")
 _MEDIA_TYPE_REACH = 80  # how far before an image its media type can be
 _HEX = re.compile(r"[0-9a-f]{32}")
 _TRACE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,110}")
+_RESPONSE_MARKER = re.compile(rb"(?:^|\n)=== RESPONSE ===\r?(?:\n|$)")
 _LOOKUP_BATCH = 500
 _FETCH_BATCH = 2000
 _IMAGE_CACHE_BYTES = 1 << 20  # <= 1 MiB hot RAM LRU; long-term memoization lives in trace-chunks.sqlite3
 _LRU_ENTRY_OVERHEAD = 192  # conservative Python 3.9 OrderedDict node + key/value object overhead
 _B64_DECODE_BLOCK = 65536  # 64 KiB (divisible by 4)
 _B64_ENCODE_BLOCK = 49152  # 48 KiB (divisible by 3 -> exact 64 KiB base64 output)
-_FLUSH_BATCH_BYTES = 512 * 1024  # flush new trace_chunk_data rows in 512 KiB-1 MiB batches
+_FLUSH_BATCH_BYTES = 262144  # flush new trace_chunk_data rows in 256 KiB batches (<2 MiB peak RAM)
 _TEXT_HOLDBACK = 1024  # bytes retained at stream tail to avoid splitting a blob start or media-type lookback
 _IMAGE_SPOOL_LIMIT = 262144  # spill >256 KiB image blobs to disk while streaming
 _KEYSET_LIMIT = 1000
@@ -132,6 +134,17 @@ def _tsv(value):
             .replace(b"\t", b"\\t").replace(b"\n", b"\\n").replace(b"\r", b"\\r"))
 
 
+def _tsv_extend(dst, value):
+    """Append TSV-escaped `value` into bytearray `dst` in 64 KiB slices to avoid a 2x copy on 1 MiB chunks."""
+    n = len(value)
+    if n <= 65536:
+        dst.extend(_tsv(value))
+        return
+    view = memoryview(value)
+    for off in range(0, n, 65536):
+        dst.extend(_tsv(view[off:off + 65536].tobytes()))
+
+
 def _resolve_sips(sips):
     """Return an absolute executable path so Python 3.9 subprocess.run uses posix_spawn (never fork())."""
     candidate = sips or shutil.which("sips") or ("/usr/bin/sips" if os.path.exists("/usr/bin/sips") else None)
@@ -191,13 +204,14 @@ class ImageShrinker:
     path so Python 3.9 on macOS uses `posix_spawn` and never `fork()`s COW pages."""
 
     def __init__(self, quality=IMAGE_QUALITY, budget=_IMAGE_CACHE_BYTES, sips=None, index=None):
-        self.quality = quality
+        self.quality = int(quality)
         self.budget = max(0, int(budget))
         self.sips = _resolve_sips(sips)
         self.index = index
         self.cache = collections.OrderedDict()
         self.size = 0
         self.lock = threading.Lock()
+        self._last_transient = threading.local()
 
     def _entry_cost(self, value):
         return len(value) + _LRU_ENTRY_OVERHEAD
@@ -233,13 +247,17 @@ class ImageShrinker:
             return cached or None
         idx = index if index is not None else self.index
         if idx is not None:
-            record = idx.get_shrunk(key)
+            record = idx.get_shrunk(key, quality=self.quality)
             if record is not None and record[0] == 0:
                 self._cache_put(key, b"")
                 return None
+        self._last_transient.value = False
         result = self._encode(run) or b""
+        if not result and getattr(self._last_transient, "value", False):
+            # Transient OSError/SubprocessError: never poison SQLite or RAM LRU with a permanent negative hit.
+            return None
         if not result and idx is not None:
-            idx.remember_shrunk(key, False)
+            idx.remember_shrunk(key, False, quality=self.quality)
         self._cache_put(key, result)
         return result or None
 
@@ -256,15 +274,16 @@ class ImageShrinker:
         )
 
     def _encode(self, run):
-        with tempfile.TemporaryDirectory() as folder:
-            source = Path(folder) / "image"
-            target = Path(folder) / "image.avif"
-            try:
-                with open(source, "wb") as out:
-                    _decode_b64_bytes_to_file(run, out)
-            except (binascii.Error, ValueError):  # cut short or not really base64: keep it as it is
-                return None
-            try:
+        self._last_transient.value = False
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                source = Path(folder) / "image"
+                target = Path(folder) / "image.avif"
+                try:
+                    with open(source, "wb") as out:
+                        _decode_b64_bytes_to_file(run, out)
+                except (binascii.Error, ValueError):  # cut short or not really base64: deterministic non-shrinkable
+                    return None
                 self._run_sips(source, target)
                 target_size = target.stat().st_size
                 b64_len = ((target_size + 2) // 3) * 4
@@ -280,21 +299,23 @@ class ImageShrinker:
                         b64 = base64.b64encode(block)
                         encoded[pos:pos + len(b64)] = b64
                         pos += len(b64)
-            except (OSError, subprocess.SubprocessError):
-                return None
+        except (OSError, subprocess.SubprocessError):
+            self._last_transient.value = True
+            return None
         return bytes(encoded[:pos]) if pos < len(run) else None
 
     def _encode_stream_pieces(self, stream, run_len):
         """Stream base64 decode from `stream`, run `sips` via posix_spawn, and yield <=MAX_CHUNK base64 AVIF pieces."""
-        with tempfile.TemporaryDirectory() as folder:
-            source = Path(folder) / "image"
-            target = Path(folder) / "image.avif"
-            try:
-                with open(source, "wb") as out:
-                    _decode_b64_stream_to_file(stream, run_len, out)
-            except (binascii.Error, ValueError):
-                return None
-            try:
+        self._last_transient.value = False
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                source = Path(folder) / "image"
+                target = Path(folder) / "image.avif"
+                try:
+                    with open(source, "wb") as out:
+                        _decode_b64_stream_to_file(stream, run_len, out)
+                except (binascii.Error, ValueError):
+                    return None
                 self._run_sips(source, target)
                 target_size = target.stat().st_size
                 b64_len = ((target_size + 2) // 3) * 4
@@ -318,8 +339,9 @@ class ImageShrinker:
                     pieces.append(bytes(buf))
                     buf.clear()
                 return pieces, sha.digest()
-            except (OSError, subprocess.SubprocessError):
-                return None
+        except (OSError, subprocess.SubprocessError):
+            self._last_transient.value = True
+            return None
 
 
 _shrinker = None
@@ -350,17 +372,45 @@ class ChunkIndex:
         self.db.execute("PRAGMA journal_size_limit=4194304")
         self.db.execute("CREATE TABLE IF NOT EXISTS stored (hash BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID")
         self.db.execute("CREATE TABLE IF NOT EXISTS next_id (id INTEGER NOT NULL)")
-        self.db.execute(
-            "CREATE TABLE IF NOT EXISTS shrunk_images ("
-            "input_hash BLOB PRIMARY KEY, "
-            "status INTEGER NOT NULL, "
-            "chunk_hashes BLOB NOT NULL DEFAULT X'', "
-            "avif_sha256 BLOB NOT NULL DEFAULT X''"
-            ") WITHOUT ROWID"
-        )
+        self._init_shrunk_images_schema()
         self.db.execute("DROP TABLE IF EXISTS chunks")  # the hash-keyed format's index
         self.db.commit()
         self.checked = False
+
+    def _init_shrunk_images_schema(self):
+        cols = [row[1] for row in self.db.execute("PRAGMA table_info(shrunk_images)").fetchall()]
+        if not cols:
+            self.db.execute(
+                "CREATE TABLE shrunk_images ("
+                "input_hash BLOB NOT NULL, "
+                "quality INTEGER NOT NULL, "
+                "status INTEGER NOT NULL, "
+                "chunk_hashes BLOB NOT NULL DEFAULT X'', "
+                "avif_sha256 BLOB NOT NULL DEFAULT X'', "
+                "PRIMARY KEY (input_hash, quality)"
+                ") WITHOUT ROWID"
+            )
+        elif "quality" not in cols:
+            # Backward-compatible migration: existing rows were encoded at default IMAGE_QUALITY.
+            with self.db:
+                self.db.execute(
+                    "CREATE TABLE shrunk_images_v2 ("
+                    "input_hash BLOB NOT NULL, "
+                    "quality INTEGER NOT NULL, "
+                    "status INTEGER NOT NULL, "
+                    "chunk_hashes BLOB NOT NULL DEFAULT X'', "
+                    "avif_sha256 BLOB NOT NULL DEFAULT X'', "
+                    "PRIMARY KEY (input_hash, quality)"
+                    ") WITHOUT ROWID"
+                )
+                self.db.execute(
+                    "INSERT OR IGNORE INTO shrunk_images_v2 "
+                    "(input_hash, quality, status, chunk_hashes, avif_sha256) "
+                    "SELECT input_hash, ?, status, chunk_hashes, avif_sha256 FROM shrunk_images",
+                    (int(IMAGE_QUALITY),),
+                )
+                self.db.execute("DROP TABLE shrunk_images")
+                self.db.execute("ALTER TABLE shrunk_images_v2 RENAME TO shrunk_images")
 
     def close(self):
         with self.lock:
@@ -400,12 +450,13 @@ class ChunkIndex:
             with self.db:
                 self.db.executemany("INSERT OR REPLACE INTO stored VALUES (?, ?)", list(assigned.items()))
 
-    def get_shrunk(self, input_hash):
-        """Return (status, [chunk_hash, ...], avif_sha256) or None if unseen."""
+    def get_shrunk(self, input_hash, quality=IMAGE_QUALITY):
+        """Return (status, [chunk_hash, ...], avif_sha256) or None if unseen for `(input_hash, quality)`."""
         with self.lock:
             row = self.db.execute(
-                "SELECT status, chunk_hashes, avif_sha256 FROM shrunk_images WHERE input_hash = ?",
-                (input_hash,),
+                "SELECT status, chunk_hashes, avif_sha256 FROM shrunk_images "
+                "WHERE input_hash = ? AND quality = ?",
+                (input_hash, int(quality)),
             ).fetchone()
         if row is None:
             return None
@@ -413,14 +464,15 @@ class ChunkIndex:
         hashes = [packed[i:i + 16] for i in range(0, len(packed), 16)] if packed else []
         return int(status), hashes, bytes(avif_sha or b"")
 
-    def remember_shrunk(self, input_hash, shrunk, chunk_hashes=(), avif_sha256=b""):
+    def remember_shrunk(self, input_hash, shrunk, chunk_hashes=(), avif_sha256=b"", quality=IMAGE_QUALITY):
         packed = b"".join(chunk_hashes) if shrunk else b""
         with self.lock:
             with self.db:
                 self.db.execute(
-                    "INSERT OR REPLACE INTO shrunk_images (input_hash, status, chunk_hashes, avif_sha256) "
-                    "VALUES (?, ?, ?, ?)",
-                    (input_hash, 1 if shrunk else 0, packed, avif_sha256 if shrunk else b""),
+                    "INSERT OR REPLACE INTO shrunk_images "
+                    "(input_hash, quality, status, chunk_hashes, avif_sha256) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (input_hash, int(quality), 1 if shrunk else 0, packed, avif_sha256 if shrunk else b""),
                 )
 
 
@@ -468,7 +520,7 @@ class ChunkWriter:
         self.keep_digests = bool(keep_digests)
         self.flush_bytes = max(65536, int(flush_bytes))
 
-        self.chunk_ids = []
+        self.chunk_ids = [] if self.return_body else array("Q")
         self.digests = [] if self.keep_digests else None
         self._body_parts = [] if self.return_body else None
 
@@ -497,12 +549,13 @@ class ChunkWriter:
         if h not in self._batch_pieces:
             self._batch_pieces[h] = piece
             self._batch_bytes += len(piece)
+        piece = None
         if self._batch_bytes >= self.flush_bytes or len(self._batch_hashes) >= _LOOKUP_BATCH:
             self.flush()
 
     def _emit_chunks(self, pieces):
-        for piece in pieces:
-            self._emit_chunk(piece)
+        while pieces:
+            self._emit_chunk(pieces.pop(0))
 
     def _emit_known_ids(self, chunk_hashes, chunk_ids):
         self.flush()
@@ -523,9 +576,10 @@ class ChunkWriter:
                 piece = self._batch_pieces[h] if self._body_parts is not None else self._batch_pieces.pop(h)
                 payload.extend(str(assigned[h]).encode("ascii"))
                 payload.append(9)  # '\t'
-                payload.extend(_tsv(piece))
+                _tsv_extend(payload, piece)
                 payload.append(10)  # '\n'
-            self.db.query(f"INSERT INTO {CHUNK_TABLE} (id, data) FORMAT TabSeparated", data=bytes(payload))
+                del piece
+            self.db.query(f"INSERT INTO {CHUNK_TABLE} (id, data) FORMAT TabSeparated", data=payload)
             del payload
             self.index.remember(assigned)  # only after ClickHouse has them
             ids.update(assigned)
@@ -627,7 +681,8 @@ class ChunkWriter:
                     self._emit_chunks(split(pre_image))
                     self._emit_spool_original_from(spool)
                     return
-                record = self.index.get_shrunk(input_hash)
+                quality = self.shrink.quality
+                record = self.index.get_shrunk(input_hash, quality=quality)
                 if record is not None:
                     status, chunk_hashes, _ = record
                     if status == 0:
@@ -652,12 +707,16 @@ class ChunkWriter:
                     piece_hashes = [digest(p) for p in pieces]
                     self._emit_chunks(pieces)
                     self.flush()
-                    self.index.remember_shrunk(input_hash, True, piece_hashes, hashlib.sha256(cached).digest())
+                    self.index.remember_shrunk(
+                        input_hash, True, piece_hashes, hashlib.sha256(cached).digest(), quality=quality,
+                    )
                     return
+                self.shrink._last_transient.value = False
                 encoded = self.shrink._encode_stream_pieces(spool, run_len)
                 if encoded is None:
-                    self.shrink._cache_put(input_hash, b"")
-                    self.index.remember_shrunk(input_hash, False)
+                    if not getattr(self.shrink._last_transient, "value", False):
+                        self.shrink._cache_put(input_hash, b"")
+                        self.index.remember_shrunk(input_hash, False, quality=quality)
                     self._emit_chunks(split(pre_image))
                     self._emit_spool_original_from(spool)
                     return
@@ -668,7 +727,7 @@ class ChunkWriter:
                 self._emit_chunks(split(_retype(pre_image)))
                 self._emit_chunks(pieces)
                 self.flush()
-                self.index.remember_shrunk(input_hash, True, piece_hashes, avif_sha)
+                self.index.remember_shrunk(input_hash, True, piece_hashes, avif_sha, quality=quality)
                 return
 
             # Custom shrink callable or return_body=True path
@@ -682,7 +741,8 @@ class ChunkWriter:
                 if isinstance(self.shrink, ImageShrinker):
                     self.flush()
                     self.index.remember_shrunk(
-                        input_hash, True, [digest(p) for p in pieces], hashlib.sha256(smaller).digest()
+                        input_hash, True, [digest(p) for p in pieces], hashlib.sha256(smaller).digest(),
+                        quality=self.shrink.quality,
                     )
             else:
                 self._emit_chunks(split(pre_image))
@@ -703,7 +763,8 @@ class ChunkWriter:
             if isinstance(self.shrink, ImageShrinker) and not self.return_body:
                 if self.shrink.sips:
                     input_hash = digest(run)
-                    record = self.index.get_shrunk(input_hash)
+                    quality = self.shrink.quality
+                    record = self.index.get_shrunk(input_hash, quality=quality)
                     if record is not None:
                         status, chunk_hashes, _ = record
                         if status == 0:
@@ -724,7 +785,8 @@ class ChunkWriter:
                         self._emit_chunks(pieces)
                         self.flush()
                         self.index.remember_shrunk(
-                            input_hash, True, [digest(p) for p in pieces], hashlib.sha256(smaller).digest()
+                            input_hash, True, [digest(p) for p in pieces], hashlib.sha256(smaller).digest(),
+                            quality=quality,
                         )
                         return
                     self._emit_chunks(split(before))
@@ -788,12 +850,14 @@ class ChunkWriter:
             if safe_end < MIN_CHUNK:
                 return
             pieces, consumed, next_scan = _split_prefix_chunks(self._buf, safe_end, self._split_scan_pos)
-            if pieces:
-                self._emit_chunks(pieces)
             if consumed:
                 del self._buf[:consumed]
+                if consumed >= 262144 and len(self._buf) <= 65536:
+                    self._buf = bytearray(self._buf)
                 self._blob_scan_pos = max(0, self._blob_scan_pos - consumed)
             self._split_scan_pos = next_scan
+            if pieces:
+                self._emit_chunks(pieces)
             return
 
     def feed(self, data):
@@ -812,8 +876,9 @@ class ChunkWriter:
                 if end > pos:
                     self._blob_buf.extend(data[pos:end])
                     while len(self._blob_buf) >= MAX_CHUNK:
-                        self._emit_chunk(bytes(self._blob_buf[:MAX_CHUNK]))
+                        piece = bytes(self._blob_buf[:MAX_CHUNK])
                         del self._blob_buf[:MAX_CHUNK]
+                        self._emit_chunk(piece)
                 pos = end
                 if match is not None:
                     if self._blob_buf:
@@ -1024,11 +1089,41 @@ def iter_body_chunks(trace_id, ch, started_at=None, batch_bytes=MAX_CHUNK):
             yield base64.b64decode(slice_rows[0]["data"])
 
 
+def _read_tail_sequence(ch, seq, fetch_fn, max_chunks, tail_bytes):
+    """Fetch the last `max_chunks` first, then scan backward until `=== RESPONSE ===` or `tail_bytes`."""
+    cursor = len(seq)
+    if cursor <= 0:
+        return b""
+    parts_rev = []
+    total_bytes = 0
+    fetched_count = 0
+    prev_head = b""
+    step = min(cursor, max(1, int(max_chunks)))
+    while cursor > 0:
+        batch_slice = seq[cursor - step:cursor]
+        cursor -= len(batch_slice)
+        found, _ = fetch_fn(ch, sorted(set(batch_slice)))
+        batch_bytes = b"".join(found.get(item, MISSING) for item in batch_slice)
+        parts_rev.append(batch_bytes)
+        total_bytes += len(batch_bytes)
+        fetched_count += len(batch_slice)
+        if _RESPONSE_MARKER.search(batch_bytes + prev_head):
+            break
+        if total_bytes >= tail_bytes or cursor <= 0:
+            break
+        prev_head = (batch_bytes + prev_head)[:32]
+        avg = max(total_bytes // max(fetched_count, 1), 4096)
+        remaining = tail_bytes - total_bytes
+        step = max(1, min(4, (remaining + avg - 1) // avg, cursor))
+    return b"".join(reversed(parts_rev))
+
+
 def read_tail_chunks(trace_id, ch, max_chunks=2, started_at=None, tail_bytes=262144):
     """Return raw tail bytes of a trace (for `error_reason()`) without fetching or decoding the full trace.
 
-    Fetches only the last `max_chunks` chunks (or last `tail_bytes` via `substring` for legacy whole-body rows),
-    using `ch.iter_rows(...)` when available and falling back to `ch.rows(...)`."""
+    Fetches the last `max_chunks` chunks first; if `=== RESPONSE ===` is not yet present, scans backward
+    in bounded batches until `=== RESPONSE ===` is found or `tail_bytes` (default 256 KiB) is reached.
+    Legacy whole-body rows fetch the last `tail_bytes` via `substring`."""
     if not isinstance(trace_id, str) or not _TRACE_ID.fullmatch(trace_id):
         return b""
     max_chunks = max(1, int(max_chunks))
@@ -1045,9 +1140,7 @@ def read_tail_chunks(trace_id, ch, max_chunks=2, started_at=None, tail_bytes=262
     if new_rows:
         chunk_ids = _parse_int_list(new_rows[0].get("chunk_ids"))
         if chunk_ids:
-            tail_ids = chunk_ids[-max_chunks:]
-            found, _ = _fetch_chunks_by_id_rows(ch, sorted(set(tail_ids)))
-            return b"".join(found.get(cid, MISSING) for cid in tail_ids)
+            return _read_tail_sequence(ch, chunk_ids, _fetch_chunks_by_id_rows, max_chunks, tail_bytes)
 
     hashed_rows = list(_iter_rows(
         ch,
@@ -1058,9 +1151,7 @@ def read_tail_chunks(trace_id, ch, max_chunks=2, started_at=None, tail_bytes=262
     if hashed_rows:
         hashes = _parse_str_list(hashed_rows[0].get("chunks"))
         if hashes:
-            tail_hashes = hashes[-max_chunks:]
-            found, _ = _fetch_chunks_by_hash_rows(ch, sorted(set(tail_hashes)))
-            return b"".join(found.get(h, MISSING) for h in tail_hashes)
+            return _read_tail_sequence(ch, hashes, _fetch_chunks_by_hash_rows, max_chunks, tail_bytes)
 
     len_rows = list(_iter_rows(
         ch,

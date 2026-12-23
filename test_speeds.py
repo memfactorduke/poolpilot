@@ -78,7 +78,9 @@ class SpeedsTest(unittest.TestCase):
             [turn] = speeds.open_turns(Path(root), since, cache)
             self.assertEqual((turn["key"], turn["input_tokens"], turn["cached_input_tokens"], turn["output_tokens"], turn["reasoning_tokens"]),
                              (speeds.turn_key(int(ts(23) * 1000), 50000, 300), 50000, 48000, 300, 200))
-            self.assertEqual(set(cache), {r1, running})
+            key_of = lambda p: (p.stat().st_dev, p.stat().st_ino)  # noqa: E731
+            r1_key, running_key = key_of(r1), key_of(running)
+            self.assertEqual(set(cache), {r1_key, running_key})
 
             prewarm = (event("22.5", "request", create)
                        + event("22.5", "response", {"type": "response.created", "response": {"id": "resp_prewarm_1"}})
@@ -90,9 +92,9 @@ class SpeedsTest(unittest.TestCase):
 
             running.unlink()
             speeds.open_turns(Path(root), since, cache)
-            self.assertNotIn(running, cache)
+            self.assertNotIn(running_key, cache)
 
-    def test_open_turns_incremental_seek_handles_partial_writes_huge_lines_and_lru_cap(self):
+    def test_open_turns_incremental_seek_handles_partial_writes_huge_lines_and_no_evictions(self):
         create_big = {"type": "response.create", "model": "gpt-6.1-sol", "input": "A" * 300000}
         t1_part1 = event("23.000", "request", create_big)
         t1_done_line = f'Timestamp: 2026-11-04T21:44:36.000-05:00\nEvent: websocket.response\n{json.dumps(completed(300, 100, "default", 10000, 8000), separators=(",", ":"))}\n'
@@ -102,7 +104,8 @@ class SpeedsTest(unittest.TestCase):
             f = folder / "request-1.tmp"
             # Write request + half of the completion line (no newline yet).
             f.write_text(t1_part1 + t1_done_line[:-15])
-            since, cache = ts(30), speeds.OpenTurnCache(max_entries=2)
+            since, cache = ts(30), speeds.OpenTurnCache(state_dir=Path(root) / "state", max_entries=2)
+            self.addCleanup(cache.close)
             self.assertEqual(speeds.open_turns(Path(root), since, cache), [])
             off1 = cache[f].offset
             self.assertGreater(off1, 250000)
@@ -113,11 +116,16 @@ class SpeedsTest(unittest.TestCase):
             turns = speeds.open_turns(Path(root), since, cache)
             self.assertEqual([(t["input_tokens"], t["output_tokens"]) for t in turns], [(10000, 300), (12000, 400)])
             self.assertEqual(cache[f].offset, f.stat().st_size)
-            # LRU cache enforces max_entries across more active files.
+            # Lossless SQLite store retains ALL active sessions without LRU eviction or byte-0 re-reads.
             for idx in (2, 3, 4):
                 (folder / f"request-{idx}.tmp").write_text(event("38.000", "request", {"type": "response.create"}))
             speeds.open_turns(Path(root), since, cache)
-            self.assertLessEqual(len(cache), 2)
+            self.assertEqual(len(cache), 4)
+            self.assertEqual(cache.evictions, 0)
+            # Unified (dev, ino) keys: calling open_turns_summary on the same cache does NOT re-read unchanged files.
+            with patch("builtins.open", side_effect=AssertionError("re-read unchanged spool file")):
+                s = speeds.open_turns_summary(Path(root), since, cache)
+            self.assertEqual((s["turns"], s["input_tokens"], s["output_tokens"]), (2, 22000, 700))
 
     def test_open_turns_resumes_mid_write_oversize_request_and_completed_lines(self):
         now = int(datetime.now(timezone.utc).timestamp())
@@ -126,18 +134,22 @@ class SpeedsTest(unittest.TestCase):
         req_line = (f'Timestamp: {t_ask}\nEvent: websocket.request\n'
                     + json.dumps({"type": "response.create", "model": "gpt-6.1-sol", "input": "A" * 300000},
                                  separators=(",", ":")) + "\n")
-        # Turn 1: 300 KiB "output" BEFORE "usage" (split right across "usage" before '\n').
+        # Turn 1: 300 KiB "output" WITH a decoy nested "usage" BEFORE the real "response.usage" (split mid-usage!).
         done_tail_usage = (
             f'Timestamp: {t_done}\nEvent: websocket.response\n'
             + json.dumps({
+                "tools": [{"name": "inspect", "schema": {"usage": {"input_tokens": 1, "output_tokens": 1}}}],
+                "response": {
+                    "model": "gpt-6.1-sol",
+                    "output": [{"text": "B" * 300000, "usage": {"fake": True, "output_tokens": 0}}],
+                    "usage": completed(420, 75, "default", 15000, 12000)["response"]["usage"],
+                },
                 "type": "response.completed",
-                "response": {"model": "gpt-6.1-sol", "output": [{"text": "B" * 300000}],
-                             "usage": completed(420, 75, "default", 15000, 12000)["response"]["usage"]},
             }, separators=(",", ":")) + "\n"
         )
-        # Turn 2: "usage" BEFORE 300 KiB "output" (split mid-output before '\n').
+        # Turn 2: "usage" BEFORE 300 KiB "output" containing a decoy nested "usage" (split mid-output before '\n').
         comp_early = completed(180, 25, "default", 5000, 3000)
-        comp_early["response"]["output"] = [{"text": "C" * 300000}]
+        comp_early["response"]["output"] = [{"text": "C" * 300000, "usage": {"output_tokens": 999999}}]
         done_early_usage = (f'Timestamp: {t_done}\nEvent: websocket.response\n'
                             + json.dumps(comp_early, separators=(",", ":")) + "\n")
         with tempfile.TemporaryDirectory() as root:
@@ -145,21 +157,22 @@ class SpeedsTest(unittest.TestCase):
             folder.mkdir()
             f = folder / "request-1.tmp"
             oc = speeds.OpenTurnCache()
+            self.addCleanup(oc.close)
             # 1. Split >256 KiB response.create line mid-write before its trailing '\n'.
             f.write_text(req_line[:-20])
             self.assertEqual(speeds.open_turns_summary(Path(root), now - 300, oc)["turns"], 0)
             # 2. Finish response.create and write >256 KiB response.completed split mid-"usage" before '\n'.
             with open(f, "a") as fh:
-                fh.write(req_line[-20:] + done_tail_usage[:-30])
+                fh.write(req_line[-20:] + done_tail_usage[:-45])
             self.assertEqual(speeds.open_turns_summary(Path(root), now - 300, oc)["turns"], 0)
-            # 3. Flush the remaining 30 bytes + '\n' of Turn 1 and start Turn 2 split mid-output.
+            # 3. Flush the remaining 45 bytes + '\n' of Turn 1 and start Turn 2 split mid-output.
             with open(f, "a") as fh:
-                fh.write(done_tail_usage[-30:] + req_line + done_early_usage[:-50])
+                fh.write(done_tail_usage[-45:] + req_line + done_early_usage[:-50])
             s3 = speeds.open_turns_summary(Path(root), now - 300, oc)
             self.assertEqual((s3["turns"], s3["input_tokens"], s3["cached_input_tokens"],
                               s3["output_tokens"], s3["reasoning_tokens"]),
                              (1, 15000, 12000, 420, 75))
-            # 4. Finish Turn 2 -> both turns counted and compact long-line state fully cleared.
+            # 4. Finish Turn 2 -> both turns counted, decoy nested "usage" ignored, and long_state fully cleared.
             with open(f, "a") as fh:
                 fh.write(done_early_usage[-50:])
             s4 = speeds.open_turns_summary(Path(root), now - 300, oc)
@@ -167,9 +180,51 @@ class SpeedsTest(unittest.TestCase):
                               s4["output_tokens"], s4["reasoning_tokens"]),
                              (2, 20000, 15000, 600, 100))
             state = next(iter(oc.values()))
-            self.assertIsNone(state.long_kind)
-            self.assertIsNone(state.long_tail)
-            self.assertIsNone(state.long_usage)
+            self.assertIsNone(state.long_state)
+
+    def test_open_turns_summary_exact_overlap_dedup_without_15s_or_2048_caps(self):
+        now = int(datetime.now(timezone.utc).timestamp())
+        # Old turn finished 200s ago (far past the old 15s overlap_seconds cap) + 2,500 turns (> old 2,048 cap).
+        t_ask_old = datetime.fromtimestamp(now - 210, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        t_done_old = datetime.fromtimestamp(now - 200, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "request-log-parts-websocket-timeline-dedup"
+            folder.mkdir()
+            lines = [
+                f'Timestamp: {t_ask_old}\nEvent: websocket.request\n{{"type":"response.create"}}\n',
+                f'Timestamp: {t_done_old}\nEvent: websocket.response\n'
+                f'{json.dumps(completed(77, 10, "default", 1000, 500), separators=(",", ":"))}\n',
+            ]
+            # Add 2,500 more distinct turns in the last 60s.
+            for i in range(2500):
+                ms = (now - 60) * 1000 + i
+                ask_dt = datetime.fromtimestamp(ms / 1000.0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+                done_dt = datetime.fromtimestamp((ms + 500) / 1000.0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+                lines.append(f'Timestamp: {ask_dt}\nEvent: websocket.request\n{{"type":"response.create"}}\n')
+                lines.append(f'Timestamp: {done_dt}\nEvent: websocket.response\n'
+                             f'{json.dumps(completed(10, 2, "default", 100, 50), separators=(",", ":"))}\n')
+            (folder / "request-1.tmp").write_text("".join(lines))
+            oc = speeds.OpenTurnCache(state_dir=Path(root) / "state")
+            self.addCleanup(oc.close)
+            self.assertEqual(oc.db.execute("PRAGMA cache_size").fetchone()[0], -512)
+            self.assertEqual(oc.path.stat().st_mode & 0o777, 0o600)
+
+            batch_sizes = []
+
+            def all_stored(batch):
+                batch_sizes.append(len(batch))
+                return {t["key"] for t in batch}
+
+            deduped = speeds.open_turns_summary(Path(root), now - 300, oc, check_stored=all_stored)
+            self.assertEqual((deduped["turns"], deduped["input_tokens"], deduped["output_tokens"], deduped["recent_turns"]),
+                             (0, 0, 0, []))
+            self.assertTrue(all(sz <= 500 for sz in batch_sizes))
+            self.assertEqual(sum(batch_sizes), 2501)
+
+            # Plain-dict cache also supports check_stored losslessly.
+            plain = {}
+            deduped_plain = speeds.open_turns_summary(Path(root), now - 300, plain, check_stored=all_stored)
+            self.assertEqual((deduped_plain["turns"], deduped_plain["output_tokens"]), (0, 0))
 
     def test_live_burn_ring_and_open_turns_summary_subtract_closed_sessions(self):
         ring = speeds.LiveBurnRing(slots=300)

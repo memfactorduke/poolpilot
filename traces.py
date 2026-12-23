@@ -7,6 +7,7 @@ redacted, and the body is stored as deduplicated chunks listed in `chunk_ids` (s
 an older format hold hash-keyed chunks in `chunks`, or the whole body in `trace`.
 """
 
+from array import array
 import collections
 from datetime import datetime, timezone
 from hashlib import blake2b, sha256
@@ -18,7 +19,7 @@ import re
 import sqlite3
 import stat
 import threading
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
 
 import drain
 import speeds
@@ -26,7 +27,7 @@ import trace_chunks
 
 TRACE_TABLE = "traces"
 MARKER = b"PoolPilot Trace: atomic-v1"
-MAX_IMPORT_BYTES = 32 * 1024 * 1024
+MAX_IMPORT_BYTES = None
 # Per-trace turn counts for "served as requested": how many turns reached upstream, and how many of them went at a
 # different speed, model or reasoning effort than the client asked for.
 FIDELITY_COLUMNS = (
@@ -104,13 +105,26 @@ _JSON_NON_WS = re.compile(rb"[^\s]")
 _JSON_STR_SCAN = re.compile(rb'["\\]')
 _JSON_STRUCT_SCAN = re.compile(rb'["{}\[\]]')
 _JSON_VAL_END = re.compile(rb"[,}\]\s]")
-_JSON_NESTED_KEYS = {b"response", b"message"}
+_JSON_NESTED_KEYS = {b"response", b"message", b"error"}
 _JSON_SUBOBJ_KEYS = {b"reasoning", b"output_config", b"usage", b"error"}
 _JSON_CAPTURE_D1 = {
     b"model", b"service_tier", b"serviceTier", b"speed", b"generate", b"type",
     b"reasoning", b"output_config", b"usage", b"error",
 }
-_JSON_CAPTURE_D2 = {b"id", b"model", b"service_tier", b"serviceTier", b"usage"}
+_JSON_CAPTURE_D2 = {b"id", b"model", b"service_tier", b"serviceTier", b"speed", b"usage", b"error"}
+_JSON_CAPTURE_D2_ERROR = {b"message"}
+_SHORT_JSON_KEYS = (b'"model"', b'"service_tier"', b'"serviceTier"', b'"speed"', b'"reasoning"', b'"output_config"')
+_TRUNC_U_ESC = re.compile(r"(\\+)u[0-9a-fA-F]{0,3}$")
+_TRUNC_HIGH_SURROGATE = re.compile(r"(\\+)u[dD][89aAbB][0-9a-fA-F]{2}$")
+_URL_SCHEME_END = re.compile(rb"^[A-Za-z][A-Za-z0-9+.-]*://")
+_URL_AUTH_END = re.compile(rb"[/?#]")
+_URL_PATH_END = re.compile(rb"[?#]")
+_URL_QKEY_END = re.compile(rb"[=&#]")
+_URL_QVAL_END = re.compile(rb"[&#]")
+_LR_PASS = 0
+_LR_SKIP = 1
+_LR_AUTH_SEARCH = 2
+_LR_URL = 3
 
 
 def init_schema(db):
@@ -235,10 +249,218 @@ def _json(raw):
         return {}
 
 
+def _decode_truncated_json_string(buf, max_chars=512):
+    """Decode the preserved prefix of an oversized JSON string (e.g. >16 KiB `"error"`)."""
+    if not buf or buf[0] != 34:  # '"'
+        return None
+    text = bytes(buf).decode("utf-8", "ignore")
+    # Drop an incomplete trailing backslash escape or unpaired UTF-16 high surrogate.
+    backslashes = len(text) - len(text.rstrip("\\"))
+    if backslashes % 2 == 1:
+        text = text[:-1]
+    m = _TRUNC_U_ESC.search(text)
+    if m and len(m.group(1)) % 2 == 1:
+        text = text[:m.start() + len(m.group(1)) - 1]
+    m = _TRUNC_HIGH_SURROGATE.search(text)
+    if m and len(m.group(1)) % 2 == 1:
+        text = text[:m.start() + len(m.group(1)) - 1]
+    try:
+        val = json.loads(text + '"')
+        if isinstance(val, str):
+            return val[:max_chars]
+    except ValueError:
+        pass
+    return text[1:max_chars + 1] if len(text) > 1 else ""
+
+
+class _StreamingUrlRedactor:
+    """O(1)-RAM streaming URL redactor for >64 KiB `URL:` / `Upstream URL:` lines."""
+
+    _U_HEAD = 0
+    _U_PATH = 1
+    _U_QKEY = 2
+    _U_QVAL = 3
+    _U_QSKIP = 4
+    _U_FRAG = 5
+    _U_DROP = 6
+
+    __slots__ = ("_emit", "_state", "_redacted", "_key_buf", "_key_limit")
+
+    def __init__(self, emit):
+        self._emit = emit
+        self._state = self._U_HEAD
+        self._redacted = False
+        self._key_buf = bytearray()
+        self._key_limit = 4096
+
+    def _emit_qkey_no_eq(self):
+        raw_key = bytes(self._key_buf)
+        self._key_buf.clear()
+        if not raw_key:
+            return
+        decoded = unquote_plus(_text(raw_key))
+        if _secret_name(decoded.encode("utf-8", "replace")):
+            self._redacted = True
+            self._emit(raw_key + b"=%5Bredacted%5D")
+        else:
+            self._emit(raw_key)
+
+    def feed(self, chunk):
+        if not chunk:
+            return
+        pos = 0
+        n = len(chunk)
+        while pos < n:
+            state = self._state
+            if state == self._U_HEAD:
+                m = _URL_SCHEME_END.match(chunk, pos)
+                if m is not None:
+                    scheme_end = m.end()
+                    auth_m = _URL_AUTH_END.search(chunk, scheme_end)
+                    if auth_m is not None:
+                        auth_end = auth_m.start()
+                        authority = chunk[scheme_end:auth_end]
+                        if b"@" in authority:
+                            authority = authority.rsplit(b"@", 1)[-1]
+                            self._redacted = True
+                        self._emit(chunk[pos:scheme_end] + authority)
+                        pos = auth_end
+                        self._state = self._U_PATH
+                    else:
+                        authority = chunk[scheme_end:]
+                        if b"@" in authority:
+                            authority = authority.rsplit(b"@", 1)[-1]
+                            self._redacted = True
+                            self._emit(chunk[pos:scheme_end] + authority)
+                        else:
+                            # >64 KiB authority with no delimiter: redact conservatively to prevent leakage.
+                            self._redacted = True
+                            self._emit(chunk[pos:scheme_end] + b"[redacted]")
+                        self._state = self._U_DROP
+                        return
+                else:
+                    self._state = self._U_PATH
+
+            elif state == self._U_PATH:
+                m = _URL_PATH_END.search(chunk, pos)
+                if m is None:
+                    self._emit(chunk[pos:])
+                    return
+                idx = m.start()
+                if idx > pos:
+                    self._emit(chunk[pos:idx])
+                ch = chunk[idx]
+                pos = idx + 1
+                if ch == 63:  # '?'
+                    self._emit(b"?")
+                    self._state = self._U_QKEY
+                else:  # '#'
+                    if self._redacted:
+                        self._state = self._U_DROP
+                        return
+                    self._emit(b"#")
+                    self._state = self._U_FRAG
+
+            elif state == self._U_QKEY:
+                m = _URL_QKEY_END.search(chunk, pos)
+                if m is None:
+                    rem = self._key_limit - len(self._key_buf)
+                    if rem > 0:
+                        self._key_buf.extend(chunk[pos:pos + rem])
+                    if len(self._key_buf) >= self._key_limit:
+                        raw_key = bytes(self._key_buf)
+                        self._key_buf.clear()
+                        decoded = unquote_plus(_text(raw_key))
+                        if _secret_name(decoded.encode("utf-8", "replace")):
+                            self._redacted = True
+                            self._emit(b"[redacted]")
+                            self._state = self._U_QSKIP
+                        else:
+                            self._emit(raw_key)
+                            if pos + rem < n:
+                                self._emit(chunk[pos + rem:])
+                            self._state = self._U_QVAL
+                    return
+                idx = m.start()
+                if idx > pos:
+                    rem = self._key_limit - len(self._key_buf)
+                    if rem > 0:
+                        self._key_buf.extend(chunk[pos:min(idx, pos + rem)])
+                ch = chunk[idx]
+                pos = idx + 1
+                if ch == 61:  # '='
+                    raw_key = bytes(self._key_buf)
+                    self._key_buf.clear()
+                    decoded = unquote_plus(_text(raw_key))
+                    if _secret_name(decoded.encode("utf-8", "replace")):
+                        self._redacted = True
+                        self._emit(raw_key + b"=%5Bredacted%5D")
+                        self._state = self._U_QSKIP
+                    else:
+                        self._emit(raw_key + b"=")
+                        self._state = self._U_QVAL
+                elif ch == 38:  # '&'
+                    self._emit_qkey_no_eq()
+                    self._emit(b"&")
+                else:  # '#'
+                    self._emit_qkey_no_eq()
+                    if self._redacted:
+                        self._state = self._U_DROP
+                        return
+                    self._emit(b"#")
+                    self._state = self._U_FRAG
+
+            elif state == self._U_QVAL:
+                m = _URL_QVAL_END.search(chunk, pos)
+                if m is None:
+                    self._emit(chunk[pos:])
+                    return
+                idx = m.start()
+                if idx > pos:
+                    self._emit(chunk[pos:idx])
+                ch = chunk[idx]
+                pos = idx + 1
+                if ch == 38:  # '&'
+                    self._emit(b"&")
+                    self._state = self._U_QKEY
+                else:  # '#'
+                    if self._redacted:
+                        self._state = self._U_DROP
+                        return
+                    self._emit(b"#")
+                    self._state = self._U_FRAG
+
+            elif state == self._U_QSKIP:
+                m = _URL_QVAL_END.search(chunk, pos)
+                if m is None:
+                    return
+                idx = m.start()
+                ch = chunk[idx]
+                pos = idx + 1
+                if ch == 38:  # '&'
+                    self._emit(b"&")
+                    self._state = self._U_QKEY
+                else:  # '#'
+                    self._state = self._U_DROP
+                    return
+
+            elif state == self._U_FRAG:
+                self._emit(chunk[pos:])
+                return
+
+            else:  # _U_DROP
+                return
+
+    def finish(self):
+        if self._state == self._U_QKEY and self._key_buf:
+            self._emit_qkey_no_eq()
+        self._key_buf.clear()
+
+
 class _StreamingJsonFields:
     """Bounded-memory (< 24 KiB) streaming JSON field extractor for arbitrarily large JSON lines.
 
-    Extracts only the small top-level and `response`/`message` metadata keys needed for traces & speeds while
+    Extracts only the small top-level and `response`/`message`/`error` metadata keys needed for traces & speeds while
     skipping multi-megabyte `messages`/`input`/`content`/`output` arrays at C regex speed with 0 retained bytes."""
 
     _M_START = 0
@@ -256,9 +478,9 @@ class _StreamingJsonFields:
     _M_SKIP_PRIM = 12
 
     __slots__ = (
-        "mode", "depth", "done", "failed", "top", "in_nested_key", "pending_nested",
-        "key_buf", "esc", "cap_key", "cap_target", "cap_limit", "cap_buf", "cap_depth",
-        "cap_in_str", "cap_overflow", "skip_depth", "skip_in_str",
+        "mode", "depth", "done", "failed", "non_empty", "top", "in_nested_key", "pending_nested",
+        "key_buf", "key_overflow", "esc", "cap_key", "cap_target", "cap_limit", "cap_keep_prefix",
+        "cap_buf", "cap_depth", "cap_in_str", "cap_overflow", "skip_depth", "skip_in_str",
     )
 
     def __init__(self):
@@ -266,14 +488,17 @@ class _StreamingJsonFields:
         self.depth = 0
         self.done = False
         self.failed = False
+        self.non_empty = False
         self.top = {}
         self.in_nested_key = None
         self.pending_nested = None
         self.key_buf = bytearray()
+        self.key_overflow = False
         self.esc = False
         self.cap_key = ""
         self.cap_target = None
         self.cap_limit = 0
+        self.cap_keep_prefix = False
         self.cap_buf = bytearray()
         self.cap_depth = 0
         self.cap_in_str = False
@@ -289,8 +514,13 @@ class _StreamingJsonFields:
                 val = None
             if val is not None or self.cap_buf == b"null":
                 self.cap_target[self.cap_key] = val
+        elif self.cap_overflow and self.cap_keep_prefix and self.cap_buf.startswith(b'"'):
+            val = _decode_truncated_json_string(self.cap_buf, max_chars=512)
+            if val is not None:
+                self.cap_target[self.cap_key] = val
         self.cap_buf.clear()
         self.cap_overflow = False
+        self.cap_keep_prefix = False
         self.mode = self._M_EXPECT_KEY
 
     def feed(self, chunk):
@@ -332,7 +562,10 @@ class _StreamingJsonFields:
                 elif b == 34:  # '"'
                     pos += 1
                     self.key_buf.clear()
+                    self.key_overflow = False
                     self.esc = False
+                    if self.depth == 1:
+                        self.non_empty = True
                     self.mode = self._M_READ_KEY
                 else:
                     self.failed = True
@@ -342,17 +575,30 @@ class _StreamingJsonFields:
                 if self.esc:
                     if len(self.key_buf) < 64:
                         self.key_buf.append(chunk[pos])
+                    else:
+                        self.key_overflow = True
                     self.esc = False
                     pos += 1
                     continue
                 m = _JSON_STR_SCAN.search(chunk, pos)
                 if m is None:
                     if len(self.key_buf) < 64:
-                        self.key_buf.extend(chunk[pos:pos + (64 - len(self.key_buf))])
+                        rem = 64 - len(self.key_buf)
+                        self.key_buf.extend(chunk[pos:pos + rem])
+                        if n - pos > rem:
+                            self.key_overflow = True
+                    else:
+                        self.key_overflow = True
                     return
                 end = m.start()
-                if end > pos and len(self.key_buf) < 64:
-                    self.key_buf.extend(chunk[pos:min(end, pos + (64 - len(self.key_buf)))])
+                if end > pos:
+                    if len(self.key_buf) < 64:
+                        rem = 64 - len(self.key_buf)
+                        self.key_buf.extend(chunk[pos:min(end, pos + rem)])
+                        if end - pos > rem:
+                            self.key_overflow = True
+                    else:
+                        self.key_overflow = True
                 if chunk[end] == 92:  # '\\'
                     self.esc = True
                     pos = end + 1
@@ -369,7 +615,7 @@ class _StreamingJsonFields:
                     self.failed = True
                     return
                 pos += 1
-                key = bytes(self.key_buf)
+                key = b"" if self.key_overflow else bytes(self.key_buf)
                 if self.depth == 1 and key in _JSON_NESTED_KEYS:
                     self.pending_nested = key.decode("ascii")
                     self.mode = self._M_MAYBE_NESTED
@@ -377,13 +623,23 @@ class _StreamingJsonFields:
                     self.cap_key = key.decode("ascii")
                     self.cap_target = self.top
                     self.cap_limit = 16384 if key in _JSON_SUBOBJ_KEYS else 512
+                    self.cap_keep_prefix = key == b"error"
                     self.cap_buf.clear()
                     self.cap_overflow = False
                     self.mode = self._M_CAP_START
-                elif self.depth == 2 and key in _JSON_CAPTURE_D2:
+                elif self.depth == 2 and self.in_nested_key == "error" and key in _JSON_CAPTURE_D2_ERROR:
+                    self.cap_key = key.decode("ascii")
+                    self.cap_target = self.top["error"]
+                    self.cap_limit = 2048
+                    self.cap_keep_prefix = True
+                    self.cap_buf.clear()
+                    self.cap_overflow = False
+                    self.mode = self._M_CAP_START
+                elif self.depth == 2 and self.in_nested_key != "error" and key in _JSON_CAPTURE_D2:
                     self.cap_key = key.decode("ascii")
                     self.cap_target = self.top[self.in_nested_key]
                     self.cap_limit = 16384 if key in _JSON_SUBOBJ_KEYS else 512
+                    self.cap_keep_prefix = key == b"error"
                     self.cap_buf.clear()
                     self.cap_overflow = False
                     self.mode = self._M_CAP_START
@@ -401,6 +657,15 @@ class _StreamingJsonFields:
                     self.in_nested_key = self.pending_nested
                     self.top[self.in_nested_key] = {}
                     self.mode = self._M_EXPECT_KEY
+                elif self.pending_nested == "error":
+                    # Top-level `"error": "..."` string value: keep first 512 chars even if oversized.
+                    self.cap_key = "error"
+                    self.cap_target = self.top
+                    self.cap_limit = 2048
+                    self.cap_keep_prefix = True
+                    self.cap_buf.clear()
+                    self.cap_overflow = False
+                    self.mode = self._M_CAP_START
                 else:
                     self.mode = self._M_SKIP_START
 
@@ -438,16 +703,23 @@ class _StreamingJsonFields:
                 m = _JSON_STR_SCAN.search(chunk, pos)
                 if m is None:
                     if not self.cap_overflow:
-                        if len(self.cap_buf) + (n - pos) <= self.cap_limit:
+                        rem = self.cap_limit - len(self.cap_buf)
+                        if n - pos <= rem:
                             self.cap_buf.extend(chunk[pos:])
                         else:
+                            if self.cap_keep_prefix and rem > 0:
+                                self.cap_buf.extend(chunk[pos:pos + rem])
                             self.cap_overflow = True
                     return
                 end = m.start()
                 if not self.cap_overflow:
-                    if len(self.cap_buf) + (end - pos + 1) <= self.cap_limit:
+                    span = end - pos + 1
+                    rem = self.cap_limit - len(self.cap_buf)
+                    if span <= rem:
                         self.cap_buf.extend(chunk[pos:end + 1])
                     else:
+                        if self.cap_keep_prefix and rem > 0:
+                            self.cap_buf.extend(chunk[pos:pos + rem])
                         self.cap_overflow = True
                 if chunk[end] == 92:  # '\\'
                     self.esc = True
@@ -599,7 +871,11 @@ class _StreamingJsonFields:
                 self.mode = self._M_EXPECT_KEY
 
     def result(self):
-        return self.top if self.done and not self.failed else {}
+        if not self.done or self.failed:
+            return {}
+        if self.top:
+            return self.top
+        return {"_non_empty": True} if self.non_empty else {}
 
 
 def _json_events(section):
@@ -613,7 +889,7 @@ def _json_events(section):
         line = line.strip()
         if line.startswith(b"data:"):
             line = line[5:].lstrip()
-        if not line.startswith(b"{") or b'"model"' not in line and b'"service_tier"' not in line:
+        if not line.startswith(b"{") or not any(k in line for k in _SHORT_JSON_KEYS):
             continue
         value = _json(line)
         if value:
@@ -740,6 +1016,8 @@ class _TraceStreamParser:
         self.size_bytes = 0
 
         self.valid_start = None
+        self._bytes_seen = 0
+        self._start_buf = bytearray()
         self.in_preamble = True
         self.saw_marker = False
         self.info = {}
@@ -768,6 +1046,8 @@ class _TraceStreamParser:
         self.last_resp_error = ""
         self._resp_in_body = False
         self._api_in_body = False
+        self._api_saw_headers = False
+        self._sec_saw_body = False
         self._ws_in_req = False
         self._saw_req_body = False
 
@@ -779,8 +1059,10 @@ class _TraceStreamParser:
         # Incremental line state (<= 64 KiB pending before entering long-line streaming mode).
         self._pending = bytearray()
         self._long_mode = False
-        self._long_skip_redact = False
+        self._long_redact_mode = _LR_PASS
         self._long_prev_cr = False
+        self._long_auth_tail = bytearray()
+        self._long_url_redactor = None
         self._long_json = None
         self._long_ws_kind = ""
         self._long_ws_in_req = False
@@ -838,6 +1120,18 @@ class _TraceStreamParser:
                 if msg:
                     self.last_resp_error = msg
 
+    def _abort_sec_json(self):
+        """Exit whole-section JSON mode (modes 2/3) and replay any buffered lines line-by-line."""
+        self._sec_json_mode = 0
+        self._sec_json_stream = None
+        if self._sec_json_buf:
+            raw_sec = bytes(self._sec_json_buf)
+            self._sec_json_buf.clear()
+            for subline in raw_sec.splitlines():
+                stripped = subline.strip()
+                if stripped:
+                    self._handle_json_line(stripped)
+
     def _flush_section_json(self):
         mode = self._sec_json_mode
         if mode == 0:
@@ -860,18 +1154,50 @@ class _TraceStreamParser:
         # Multi-line non-whole JSON fallback (e.g. SSE/NDJSON lines buffered while checking whole JSON)
         if mode in (2, 3):
             for subline in raw_sec.splitlines():
-                self._handle_json_line(subline)
+                stripped = subline.strip()
+                if stripped:
+                    self._handle_json_line(stripped)
 
     def _feed_section_json_chunk(self, data):
+        """Feed `data` into whole-section JSON parser; returns False if mode 2/3 failed and fell back."""
+        mode = self._sec_json_mode
         if self._sec_json_stream is not None:
             self._sec_json_stream.feed(data)
-            return
-        self._sec_json_buf.extend(data)
-        if len(self._sec_json_buf) > _LINE_JSON_FAST_LIMIT:
+            if self._sec_json_stream.failed:
+                if mode in (2, 3):
+                    self._sec_json_stream = None
+                    self._sec_json_mode = 0
+                    return False
+                return True
+            if self._sec_json_stream.done and mode in (2, 3):
+                ev = self._sec_json_stream.result()
+                self._sec_json_stream = None
+                self._sec_json_mode = 0
+                if ev:
+                    self._apply_event_for_section(ev)
+            return True
+        if len(self._sec_json_buf) + len(data) > _LINE_JSON_FAST_LIMIT:
             extractor = _StreamingJsonFields()
-            extractor.feed(bytes(self._sec_json_buf))
+            if self._sec_json_buf:
+                extractor.feed(bytes(self._sec_json_buf))
+            if extractor.failed and mode in (2, 3):
+                self._abort_sec_json()
+                return False
+            extractor.feed(data)
+            if extractor.failed and mode in (2, 3):
+                self._abort_sec_json()
+                return False
             self._sec_json_buf.clear()
-            self._sec_json_stream = extractor
+            if extractor.done and mode in (2, 3):
+                ev = extractor.result()
+                self._sec_json_mode = 0
+                if ev:
+                    self._apply_event_for_section(ev)
+            else:
+                self._sec_json_stream = extractor
+            return True
+        self._sec_json_buf.extend(data)
+        return True
 
     def _handle_json_line(self, stripped):
         if stripped.startswith(b"data:"):
@@ -886,8 +1212,9 @@ class _TraceStreamParser:
                 self._ws_in_req
                 or kind in ("response.create", "response.created")
                 or kind in speeds._DONE
-                or b'"model"' in stripped
-                or b'"service_tier"' in stripped
+                or (not kind and b'"type"' in stripped)
+                or b'"usage"' in stripped
+                or any(k in stripped for k in _SHORT_JSON_KEYS)
             )
             if need_parse:
                 ev = _json(stripped)
@@ -899,23 +1226,59 @@ class _TraceStreamParser:
                 self.speeds.feed_ws_event_fields(kind, {})
             return
         if sec == b"API WEBSOCKET TIMELINE":
-            if self._ws_in_req and (b'"model"' in stripped or b'"service_tier"' in stripped):
+            if self._ws_in_req:
                 ev = _json(stripped)
                 if ev:
                     self._apply_event_for_section(ev)
             return
         if sec.startswith(b"API REQUEST"):
-            if b'"model"' in stripped or b'"service_tier"' in stripped:
+            if any(k in stripped for k in _SHORT_JSON_KEYS):
                 ev = _json(stripped)
                 if ev:
                     self._apply_event_for_section(ev)
             return
         if sec == b"RESPONSE" or sec.startswith(b"API RESPONSE"):
-            want_err = sec == b"RESPONSE" and self.last_resp_status >= 400 and not self.last_resp_error and b'"error"' in stripped
-            if want_err or b'"model"' in stripped or b'"service_tier"' in stripped or b'"usage"' in stripped:
+            want_err = (
+                sec == b"RESPONSE"
+                and self.last_resp_status >= 400
+                and not self.last_resp_error
+                and b'"error"' in stripped
+            )
+            if want_err or b'"usage"' in stripped or any(k in stripped for k in _SHORT_JSON_KEYS):
                 ev = _json(stripped)
                 if ev:
                     self._apply_event_for_section(ev)
+
+    def _process_body_short_line(self, line, normalized, whole_mode):
+        stripped = normalized.strip()
+        if self._sec_json_mode == whole_mode:
+            if stripped.startswith((b"data:", b"event:", b"id:", b"retry:", b":")):
+                self._abort_sec_json()
+                if stripped:
+                    self._handle_json_line(stripped)
+            elif not self._feed_section_json_chunk(line):
+                if stripped:
+                    self._handle_json_line(stripped)
+            return
+        if not stripped:
+            return
+        is_first = not self._sec_saw_body
+        self._sec_saw_body = True
+        if stripped.startswith(b"{"):
+            if is_first:
+                ev = _json(stripped)
+                if ev:
+                    self._apply_event_for_section(ev)
+                else:
+                    self._sec_json_mode = whole_mode
+                    self._sec_json_buf.clear()
+                    self._sec_json_stream = None
+                    if not self._feed_section_json_chunk(line):
+                        self._handle_json_line(stripped)
+            else:
+                self._handle_json_line(stripped)
+        else:
+            self._handle_json_line(stripped)
 
     def _process_short_line(self, line):
         normalized = line.rstrip(b"\r\n")
@@ -932,6 +1295,8 @@ class _TraceStreamParser:
             self.metadata = label.startswith(b"API ") or label == b"REQUEST INFO"
             self._resp_in_body = False
             self._api_in_body = False
+            self._api_saw_headers = False
+            self._sec_saw_body = False
             self._ws_in_req = False
             self.speeds.start_section(label)
             if label == b"RESPONSE":
@@ -962,16 +1327,19 @@ class _TraceStreamParser:
             if normalized == b"Headers:":
                 self.in_headers = True
                 self.metadata = True
+                self._api_saw_headers = True
             elif normalized == b"Body:":
                 self.in_headers = False
                 self.metadata = False
                 self._api_in_body = True
+                self._sec_saw_body = False
             elif normalized.startswith(b"Event: "):
                 self.metadata = True
         if not normalized and self.in_headers:
             self.in_headers = False
             if sec == b"RESPONSE":
                 self._resp_in_body = True
+                self._sec_saw_body = False
 
         # Section-specific metadata parsing (before redacting the line copy)
         if sec == b"REQUEST BODY":
@@ -989,22 +1357,7 @@ class _TraceStreamParser:
                             elif k == b"auth_id" and v:
                                 self.account = _text(v)
             elif normalized != b"Body:":
-                if self._sec_json_mode == 2:
-                    self._feed_section_json_chunk(line)
-                else:
-                    stripped = normalized.strip()
-                    if stripped.startswith(b"{"):
-                        ev = _json(stripped)
-                        if ev:
-                            self._apply_event_for_section(ev)
-                        else:
-                            # Multi-line JSON body
-                            self._sec_json_mode = 2
-                            self._sec_json_buf.clear()
-                            self._sec_json_stream = None
-                            self._feed_section_json_chunk(line)
-                    elif stripped:
-                        self._handle_json_line(stripped)
+                self._process_body_short_line(line, normalized, whole_mode=2)
         elif sec == b"API WEBSOCKET TIMELINE":
             auth_m = _AUTH.match(normalized)
             if auth_m:
@@ -1040,38 +1393,10 @@ class _TraceStreamParser:
                     if st_m:
                         self.status = self.last_resp_status = int(st_m.group(1))
             else:
-                if self._sec_json_mode == 3:
-                    self._feed_section_json_chunk(line)
-                else:
-                    stripped = normalized.strip()
-                    if stripped.startswith(b"{"):
-                        ev = _json(stripped)
-                        if ev:
-                            self._apply_event_for_section(ev)
-                        else:
-                            self._sec_json_mode = 3
-                            self._sec_json_buf.clear()
-                            self._sec_json_stream = None
-                            self._feed_section_json_chunk(line)
-                    elif stripped:
-                        self._handle_json_line(stripped)
+                self._process_body_short_line(line, normalized, whole_mode=3)
         elif sec.startswith(b"API RESPONSE"):
-            if normalized != b"Body:":
-                if self._sec_json_mode == 3:
-                    self._feed_section_json_chunk(line)
-                else:
-                    stripped = normalized.strip()
-                    if stripped.startswith(b"{"):
-                        ev = _json(stripped)
-                        if ev:
-                            self._apply_event_for_section(ev)
-                        else:
-                            self._sec_json_mode = 3
-                            self._sec_json_buf.clear()
-                            self._sec_json_stream = None
-                            self._feed_section_json_chunk(line)
-                    elif stripped:
-                        self._handle_json_line(stripped)
+            if (self._api_in_body or not self._api_saw_headers) and normalized != b"Body:":
+                self._process_body_short_line(line, normalized, whole_mode=3)
 
         # Redact line & forward to ChunkWriter
         out_line = line
@@ -1088,19 +1413,61 @@ class _TraceStreamParser:
     def _begin_long_line(self, prefix):
         """Enter bounded-memory streaming mode for a single line exceeding 64 KiB."""
         self._long_mode = True
-        self._long_skip_redact = False
+        self._long_redact_mode = _LR_PASS
         self._long_prev_cr = prefix.endswith(b"\r")
+        self._long_auth_tail.clear()
+        self._long_url_redactor = None
         self._long_json = None
         self._long_ws_kind = ""
         self._long_ws_in_req = self._ws_in_req
 
-        # Check if this huge line is a secret header (rare, but preserve exact redaction)
+        # Preserve exact redaction on >64 KiB secret headers, URLs, and Auth lines.
         if self.in_headers:
             hm = _HEADER_NAME.match(prefix[:256])
             if hm and _secret_name(hm.group(1)):
                 self._emit_redacted(hm.group(1) + b": [redacted]")
-                self._long_skip_redact = True
+                self._long_redact_mode = _LR_SKIP
                 return
+
+        if self.metadata and (prefix.startswith(b"URL: ") or prefix.startswith(b"Upstream URL: ")):
+            hdr, val = prefix.split(b": ", 1)
+            if self._long_prev_cr:
+                val = val[:-1]
+            if self.in_preamble and hdr == b"URL":
+                self.info[b"url"] = val.split(b"?", 1)[0][:4096]
+            self._emit_redacted(hdr + b": ")
+            redactor = _StreamingUrlRedactor(self._emit_redacted)
+            redactor.feed(val)
+            self._long_url_redactor = redactor
+            self._long_redact_mode = _LR_URL
+            return
+
+        if self.metadata and prefix.startswith(b"Auth: "):
+            body = prefix[:-1] if self._long_prev_cr else prefix
+            auth_head = body.split(b" value=", 1)[0][:4096]
+            if self.section.startswith(b"API REQUEST") and not self._api_in_body:
+                self.speeds.feed_header_line(auth_head)
+            auth_m = _AUTH.match(auth_head)
+            if auth_m and (self.section.startswith(b"API REQUEST") or self.section == b"API WEBSOCKET TIMELINE"):
+                for part in auth_m.group(1).split(b", "):
+                    k, sep, v = part.partition(b"=")
+                    if sep:
+                        if k == b"provider" and v:
+                            self.provider = _text(v)
+                        elif k == b"auth_id" and v:
+                            self.account = _text(v)
+            idx = body.find(b" value=")
+            if idx >= 0:
+                self._emit_redacted(body[:idx] + b" value=[redacted]")
+                self._long_redact_mode = _LR_SKIP
+            else:
+                if len(body) > 6:
+                    self._emit_redacted(body[:-6])
+                    self._long_auth_tail.extend(body[-6:])
+                else:
+                    self._long_auth_tail.extend(body)
+                self._long_redact_mode = _LR_AUTH_SEARCH
+            return
 
         self._emit_redacted(prefix)
 
@@ -1109,8 +1476,18 @@ class _TraceStreamParser:
             self._feed_section_json_chunk(prefix)
             return
         if self._sec_json_mode in (2, 3):
-            self._feed_section_json_chunk(prefix)
-            return
+            lstrip_probe = prefix.lstrip()
+            if lstrip_probe.startswith((b"data:", b"event:", b"id:", b"retry:", b":")):
+                self._abort_sec_json()
+            elif self._feed_section_json_chunk(prefix):
+                return
+
+        # Mark that we've seen a non-empty body line so later malformed lines never lock SSE into mode 2/3.
+        if (sec.startswith(b"API REQUEST") and self._api_in_body) or (
+            sec == b"RESPONSE" and self._resp_in_body
+        ) or (sec.startswith(b"API RESPONSE") and (self._api_in_body or not self._api_saw_headers)):
+            if prefix.strip():
+                self._sec_saw_body = True
 
         # Decide whether this huge body line needs streaming JSON extraction
         lstrip = prefix.lstrip()
@@ -1122,28 +1499,101 @@ class _TraceStreamParser:
         if sec == b"WEBSOCKET TIMELINE":
             km = _TYPE.match(lstrip[:128])
             self._long_ws_kind = km.group(1).decode() if km else ""
-            # Only parse if request frame, created/done, or carries response metadata
-            if (self._ws_in_req or self._long_ws_kind in ("response.create", "response.created")
-                    or self._long_ws_kind in speeds._DONE):
-                ext = _StreamingJsonFields()
-                ext.feed(lstrip)
-                self._long_json = ext
+            # Always attach _StreamingJsonFields so "type", model, service_tier, and usage are captured
+            # regardless of key order or event type.
+            ext = _StreamingJsonFields()
+            ext.feed(lstrip)
+            self._long_json = ext
         elif (sec.startswith(b"API REQUEST") and self._api_in_body) or (
             sec == b"API WEBSOCKET TIMELINE" and self._ws_in_req
-        ) or (sec == b"RESPONSE" and self._resp_in_body) or sec.startswith(b"API RESPONSE"):
+        ) or (sec == b"RESPONSE" and self._resp_in_body) or (
+            sec.startswith(b"API RESPONSE") and (self._api_in_body or not self._api_saw_headers)
+        ):
             ext = _StreamingJsonFields()
             ext.feed(lstrip)
             self._long_json = ext
 
+    def _split_long_eol(self, seg, ends_line):
+        """Split `(body_without_eol, eol_bytes)` preserving exact `\r\n`, `\n`, `\r`, or EOF ending."""
+        if not ends_line:
+            return seg, b""
+        if seg.endswith(b"\r\n"):
+            return seg[:-2], b"\r\n"
+        if seg.endswith(b"\n"):
+            if len(seg) == 1 and self._long_prev_cr:
+                return b"", b"\r\n"
+            return seg[:-1], b"\n"
+        if seg.endswith(b"\r"):
+            return seg[:-1], b"\r"
+        if not seg and self._long_prev_cr:
+            return b"", b"\r"
+        return seg, b""
+
     def _feed_long_line_part(self, seg, ends_line):
-        if self._long_skip_redact:
+        rmode = self._long_redact_mode
+        if rmode == _LR_SKIP:
             if ends_line:
-                # Preserve \r\n vs \n ending
-                has_cr = seg.endswith(b"\r\n") or (seg == b"\n" and self._long_prev_cr)
-                self._emit_redacted(b"\r\n" if has_cr else b"\n")
+                _, eol = self._split_long_eol(seg, True)
+                if eol:
+                    self._emit_redacted(eol)
             else:
                 self._long_prev_cr = seg.endswith(b"\r")
-        else:
+        elif rmode == _LR_AUTH_SEARCH:
+            if ends_line:
+                body_seg, eol = self._split_long_eol(seg, True)
+                if self._long_prev_cr and seg not in (b"\n", b""):
+                    body_seg = b"\r" + body_seg
+                self._long_prev_cr = False
+            else:
+                if self._long_prev_cr:
+                    seg = b"\r" + seg
+                if seg.endswith(b"\r"):
+                    self._long_prev_cr = True
+                    body_seg = seg[:-1]
+                else:
+                    self._long_prev_cr = False
+                    body_seg = seg
+                eol = b""
+            if body_seg or self._long_auth_tail:
+                buf = bytes(self._long_auth_tail) + body_seg
+                self._long_auth_tail.clear()
+                idx = buf.find(b" value=")
+                if idx >= 0:
+                    self._emit_redacted(buf[:idx] + b" value=[redacted]")
+                    self._long_redact_mode = _LR_SKIP
+                elif ends_line:
+                    self._emit_redacted(buf)
+                else:
+                    if len(buf) > 6:
+                        self._emit_redacted(buf[:-6])
+                        self._long_auth_tail.extend(buf[-6:])
+                    else:
+                        self._long_auth_tail.extend(buf)
+            if ends_line and eol:
+                self._emit_redacted(eol)
+        elif rmode == _LR_URL:
+            if ends_line:
+                body_seg, eol = self._split_long_eol(seg, True)
+                if self._long_prev_cr and seg not in (b"\n", b""):
+                    body_seg = b"\r" + body_seg
+                self._long_prev_cr = False
+                if body_seg:
+                    self._long_url_redactor.feed(body_seg)
+                self._long_url_redactor.finish()
+                self._long_url_redactor = None
+                if eol:
+                    self._emit_redacted(eol)
+            else:
+                if self._long_prev_cr:
+                    seg = b"\r" + seg
+                if seg.endswith(b"\r"):
+                    self._long_prev_cr = True
+                    if len(seg) > 1:
+                        self._long_url_redactor.feed(seg[:-1])
+                else:
+                    self._long_prev_cr = False
+                    self._long_url_redactor.feed(seg)
+        else:  # _LR_PASS
             self._emit_redacted(seg)
             if self.section == b"REQUEST BODY" or self._sec_json_mode in (2, 3):
                 self._feed_section_json_chunk(seg)
@@ -1154,24 +1604,31 @@ class _TraceStreamParser:
             if self._long_json is not None:
                 ev = self._long_json.result()
                 self._long_json = None
+                ws_kind = self._long_ws_kind or (ev.get("type") if isinstance(ev.get("type"), str) else "")
                 if ev:
-                    self._apply_event_for_section(ev, ws_kind=self._long_ws_kind)
-                elif self.section == b"WEBSOCKET TIMELINE" and self._long_ws_kind:
-                    self.speeds.feed_ws_event_fields(self._long_ws_kind, {})
+                    self._apply_event_for_section(ev, ws_kind=ws_kind)
+                elif self.section == b"WEBSOCKET TIMELINE" and ws_kind:
+                    self.speeds.feed_ws_event_fields(ws_kind, {})
             elif self.section == b"WEBSOCKET TIMELINE" and self._long_ws_kind:
                 self.speeds.feed_ws_event_fields(self._long_ws_kind, {})
             self._long_mode = False
-            self._long_skip_redact = False
+            self._long_redact_mode = _LR_PASS
             self._long_prev_cr = False
+            self._long_auth_tail.clear()
+            self._long_url_redactor = None
             self._long_ws_kind = ""
 
     def feed(self, chunk):
         if not chunk:
             return
         if self.valid_start is None:
-            if len(self._pending) + len(chunk) >= 21:
-                probe = bytes(self._pending) + chunk[:21]
-                self.valid_start = probe.startswith(b"=== REQUEST INFO ===\n")
+            need = 21 - len(self._start_buf)
+            if need > 0:
+                self._start_buf.extend(chunk[:need])
+            if len(self._start_buf) >= 21:
+                self.valid_start = bytes(self._start_buf) == b"=== REQUEST INFO ===\n"
+                self._start_buf.clear()
+        self._bytes_seen += len(chunk)
         self.hasher.update(chunk)
         self.size_bytes += len(chunk)
 
@@ -1211,9 +1668,10 @@ class _TraceStreamParser:
         elif self._pending:
             line = bytes(self._pending)
             self._pending.clear()
-            if self.valid_start is None:
-                self.valid_start = line.startswith(b"=== REQUEST INFO ===\n")
             self._process_short_line(line)
+        if self.valid_start is None:
+            self.valid_start = bytes(self._start_buf) == b"=== REQUEST INFO ===\n"
+            self._start_buf.clear()
         self._flush_section_json()
         self.speeds.finish()
 
@@ -1274,8 +1732,21 @@ def _row(name, raw, modified_ns):
 
 
 def _tsv(value):
-    if isinstance(value, list):
-        value = "[" + ",".join(str(item) if isinstance(item, int) else "'" + item + "'" for item in value) + "]"
+    if isinstance(value, (list, array)):
+        out = bytearray(b"[")
+        n = len(value)
+        for off in range(0, n, 1024):
+            if off:
+                out.append(44)  # ','
+            part = value[off:off + 1024]
+            if isinstance(value, array):
+                out.extend(",".join(map(str, part)).encode("ascii"))
+            else:
+                out.extend(",".join(
+                    str(item) if isinstance(item, int) else "'" + item + "'" for item in part
+                ).encode("utf-8"))
+        out.append(93)  # ']'
+        return bytes(out)
     if not isinstance(value, bytes):
         value = str(value).encode("utf-8")
     return (
@@ -1472,7 +1943,7 @@ def ingest_logs(db, logs_dir, state_dir, on_trace=None, index=None, max_files=MA
                     if not stat.S_ISREG(meta.st_mode):
                         continue
                     dev, ino, size, mtime_ns = meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns
-                    if size > MAX_IMPORT_BYTES:
+                    if MAX_IMPORT_BYTES is not None and size > MAX_IMPORT_BYTES:
                         cached_ov = state.get_oversize(dev, ino, size, mtime_ns)
                         if cached_ov is None:
                             is_atomic = False
@@ -1516,7 +1987,7 @@ def ingest_logs(db, logs_dir, state_dir, on_trace=None, index=None, max_files=MA
                     opened = os.fstat(file.fileno())
                     if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != identity:
                         continue
-                    if opened.st_size > MAX_IMPORT_BYTES:
+                    if MAX_IMPORT_BYTES is not None and opened.st_size > MAX_IMPORT_BYTES:
                         if MARKER in file.read(4096).splitlines():
                             deferred += 1
                         continue

@@ -279,3 +279,135 @@ class TracesTest(unittest.TestCase):
             out = list(fidelity_backfill_rows(IterDB()))
         self.assertEqual([r["trace_id"] for r in out], [t1, t2])
         self.assertEqual(seen_cursors[1], {"after_at": "2026-12-23 00:00:01.000", "after_id": t1})
+
+    def test_streaming_parser_fidelity_edge_cases_match_legacy(self):
+        # 1. API WEBSOCKET TIMELINE response.create with only previous_response_id + serviceTier/reasoning/output_config.
+        head = (
+            b"=== REQUEST INFO ===\nPoolPilot Trace: atomic-v1\n"
+            b"URL: /v1/responses\nMethod: GET\nDownstream Transport: websocket\nUpstream Transport: websocket\n"
+            b"Timestamp: 2026-12-23T10:00:00.000Z\n"
+            b"=== HEADERS ===\nUser-Agent: codex\n"
+        )
+        ws_prev_only = (
+            head
+            + b"=== API WEBSOCKET TIMELINE ===\nAuth: provider=codex, auth_id=seat-a, type=oauth\n"
+            + b'Event: api.websocket.request\n{"type":"response.create","previous_response_id":"resp_1"}\n'
+            + b"=== WEBSOCKET TIMELINE ===\n"
+            + b'Timestamp: 2026-12-23T10:00:01.000Z\nEvent: websocket.request\n'
+            + b'{"type":"response.create","previous_response_id":"resp_1","reasoning":{"effort":"high"}}\n'
+            + b'Timestamp: 2026-12-23T10:00:02.000Z\nEvent: websocket.response\n'
+            + b'{"type":"response.completed","response":{"serviceTier":"ultrafast","usage":{"output_tokens":42,"input_tokens":100}}}\n'
+        )
+        row = _row("v1-responses-ws-prev.log", ws_prev_only, 0)
+        self.assertEqual((row["turns"], row["effort_changed"], row["response_tier"]), (1, 1, "ultrafast"))
+
+        # 2. >64 KiB WEBSOCKET TIMELINE line with "type" NOT at byte 0 + >64 KiB event carrying response_tier.
+        big_pad = "p" * 75000
+        late_type_req = json.dumps(
+            {"input": big_pad, "model": "gpt-6.3-astra", "serviceTier": "ultrafast", "type": "response.create"},
+            separators=(",", ":"),
+        ).encode()
+        late_type_done = json.dumps(
+            {
+                "pad": big_pad,
+                "response": {
+                    "model": "gpt-6.3-astra",
+                    "service_tier": "ultrafast",
+                    "speed": "fast",
+                    "usage": {"input_tokens": 500, "output_tokens": 88},
+                },
+                "type": "response.completed",
+            },
+            separators=(",", ":"),
+        ).encode()
+        ws_big = (
+            head
+            + b"=== API WEBSOCKET TIMELINE ===\nAuth: provider=codex, auth_id=seat-b, type=oauth\n"
+            + b"Event: api.websocket.request\n" + late_type_req + b"\n"
+            + b"=== WEBSOCKET TIMELINE ===\n"
+            + b"Timestamp: 2026-12-23T10:00:01.000Z\nEvent: websocket.request\n" + late_type_req + b"\n"
+            + b"Timestamp: 2026-12-23T10:00:03.000Z\nEvent: websocket.response\n" + late_type_done + b"\n"
+        )
+        parser = traces._TraceStreamParser("v1-responses-ws-big.log", 0, keep_redacted=True)
+        for off in range(0, len(ws_big), 16384):
+            parser.feed(ws_big[off:off + 16384])
+        big_row, big_derived = parser.finish()
+        self.assertEqual((big_row["model"], big_row["requested_tier"], big_row["response_tier"], big_row["turns"]),
+                         ("gpt-6.3-astra", "ultrafast", "ultrafast", 1))
+        [sp] = speeds.turn_rows(big_row, big_derived, 0)
+        self.assertEqual((sp["input_tokens"], sp["output_tokens"], sp["served_speed"]), (500, 88, "ultrafast"))
+
+        # 3. >64 KiB URL:, Upstream URL:, Auth:, and secret header redaction + EOF without trailing '\n'.
+        long_q = b"a" * 70000
+        secret_trace = (
+            b"=== REQUEST INFO ===\nPoolPilot Trace: atomic-v1\n"
+            b"URL: https://user:topsecret@example.com/v1/messages?big=" + long_q + b"&api_key=leak1&keep=1#frag\n"
+            b"Timestamp: 2026-12-23T10:00:00.000Z\n"
+            b"=== HEADERS ===\nAuthorization: Bearer " + b"s" * 70000 + b"\n"
+            b"=== API REQUEST 1 ===\n"
+            b"Upstream URL: https://u:p@api.example.com/v1/messages?token=" + b"t" * 70000 + b"&v=2\n"
+            b"Auth: provider=claude, auth_id=seat-c, note=" + b"n" * 70000 + b" value=secret-late\n"
+            b"Headers:\nX-Api-Key: " + b"k" * 70000  # intentionally NO trailing '\n' at EOF!
+        )
+        p_sec = traces._TraceStreamParser("v1-messages-sec.log", 0, keep_redacted=True)
+        for off in range(0, len(secret_trace), 13107):
+            p_sec.feed(secret_trace[off:off + 13107])
+        sec_row, _ = p_sec.finish()
+        self.assertEqual(sec_row["provider"], "claude")
+        self.assertEqual(sec_row["account"], "seat-c")
+        self.assertEqual(sec_row["trace"], traces._redact(secret_trace))
+        self.assertFalse(sec_row["trace"].endswith(b"\n"))
+        for leaked in (b"topsecret", b"leak1", b"u:p@", b"t" * 100, b"secret-late", b"s" * 100, b"k" * 100):
+            self.assertNotIn(leaked, sec_row["trace"])
+        self.assertIn(b"keep=1", sec_row["trace"])
+        self.assertIn(b"v=2", sec_row["trace"])
+
+        # 4. SSE stream in RESPONSE/API RESPONSE never locks into _sec_json_mode=3 after data: or malformed '{' line,
+        #    API RESPONSE ignores lines before Body:, and oversized >16 KiB "error" strings keep their 300-char prefix.
+        sse_filler = b"".join(f'data: {{"delta":"{"d" * 1000}"}}\n'.encode() for _ in range(80))
+        oversized_err_body = (
+            b"=== REQUEST INFO ===\nPoolPilot Trace: atomic-v1\nTimestamp: 2026-12-23T10:00:00.000Z\n"
+            b"=== HEADERS ===\nUser-Agent: claude-cli\n"
+            b"=== API RESPONSE 1 ===\nHeaders:\n"
+            b'{"model":"FAKE-HEADER-MODEL","service_tier":"ultrafast"}\n\nBody:\n'
+            b'data: {"type":"message_start","message":{"model":"real-model","usage":{"input_tokens":50,"output_tokens":1}}}\n'
+            b"=== RESPONSE ===\nStatus: 429\n\n"
+            b"{malformed-first-line\n"
+            + sse_filler
+            + b'data: {"pad":"' + b"x" * 70000 + b'","error":{"details":"' + b"z" * 30000
+            + b'","message":"rate limit exceeded: ' + b"m" * 25000 + b'"}}\n'
+        )
+        p_err = traces._TraceStreamParser("v1-messages-err.log", 0, keep_redacted=False)
+        for off in range(0, len(oversized_err_body), 16384):
+            p_err.feed(oversized_err_body[off:off + 16384])
+        err_row, err_derived = p_err.finish()
+        self.assertEqual(err_row["model"], "real-model")
+        self.assertEqual(err_row["response_tier"], "")
+        self.assertEqual(error_reason(err_derived), ("rate limit exceeded: " + "m" * 300)[:300])
+
+        # Oversized top-level string "error" (non-dict) also preserves 300-char prefix.
+        str_err = (
+            b"=== REQUEST INFO ===\nPoolPilot Trace: atomic-v1\nTimestamp: 2026-12-23T10:00:00.000Z\n"
+            b"=== HEADERS ===\n=== RESPONSE ===\nStatus: 500\n\n"
+            b'{"pad":"' + b"x" * 70000 + b'","error":"upstream boom: ' + b"e" * 25000 + b'"}\n'
+        )
+        p_str = traces._TraceStreamParser("v1-messages-strerr.log", 0, keep_redacted=False)
+        p_str.feed(str_err)
+        _, str_derived = p_str.finish()
+        self.assertEqual(error_reason(str_derived), ("upstream boom: " + "e" * 300)[:300])
+
+        # 5. valid_start tracks exact first 21 bytes even under <21-byte feeds (never false-positives).
+        bad_prefix = b"X\n" + SSE
+        p_bad = traces._TraceStreamParser("bad.log", 0, keep_redacted=False)
+        for off in range(0, len(bad_prefix), 2):
+            p_bad.feed(bad_prefix[off:off + 2])
+        self.assertEqual(p_bad.finish(), (None, None))
+
+        p_tiny = traces._TraceStreamParser("tiny.log", 0, keep_redacted=True)
+        for off in range(0, len(SSE), 3):
+            p_tiny.feed(SSE[off:off + 3])
+        tiny_row, _ = p_tiny.finish()
+        self.assertEqual(tiny_row, _row("tiny.log", SSE, 0))
+
+    def test_no_32mb_skip_cap_default(self):
+        self.assertIsNone(traces.MAX_IMPORT_BYTES)
