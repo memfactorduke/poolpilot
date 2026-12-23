@@ -186,6 +186,23 @@ class RoutingTest(unittest.TestCase):
             {"handled": True, "auth_id": "indented-seat"},
         )
 
+    def test_standard_downgrade_removes_only_top_level_service_tier(self):
+        self.policy.write_text(json.dumps({
+            "ultrafast_auth_id": "reserve-special",
+            "fast_auth_ids": ["fast-seat"],
+        }))
+        for body_extra in (
+            None,
+            {"model": "gpt-6.2-sol"},
+            {"a": [1, {"service_tier": "keep"}], "model": "gpt-6.2-sol", "z": 2},
+        ):
+            res = self.intercept("ultrafast", "ordinary", body_extra=body_extra)
+            decoded = self.body(res)
+            self.assertNotIn("service_tier", decoded)
+            if body_extra:
+                for k, v in body_extra.items():
+                    self.assertEqual(decoded[k], v)
+
 
 if __name__ == "__main__":
     unittest.main()

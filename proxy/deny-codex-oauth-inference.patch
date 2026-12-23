@@ -1,6 +1,8 @@
+diff --git a/internal/runtime/executor/codex_executor_execute.go b/internal/runtime/executor/codex_executor_execute.go
+index fae2f32..3de28bf 100644
 --- a/internal/runtime/executor/codex_executor_execute.go
 +++ b/internal/runtime/executor/codex_executor_execute.go
-@@ -99,6 +99,9 @@
+@@ -99,6 +99,9 @@ func (e *CodexExecutor) shouldCompactCompatResponsesTrigger(isCompat bool, req c
  }
  
  func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
@@ -10,9 +12,11 @@
  	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
  	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
  	if opts.Alt == "responses/compact" {
+diff --git a/internal/runtime/executor/codex_executor_request.go b/internal/runtime/executor/codex_executor_request.go
+index 1acd7d7..1063ed8 100644
 --- a/internal/runtime/executor/codex_executor_request.go
 +++ b/internal/runtime/executor/codex_executor_request.go
-@@ -98,6 +98,9 @@
+@@ -98,6 +98,9 @@ func (e *CodexExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Aut
  	if req == nil {
  		return nil
  	}
@@ -22,9 +26,11 @@
  	apiKey, _ := codexCredsForRequest(req.Context(), auth, req.Header)
  	if codexUseSIWCForRequest(req.Context(), auth, req.Header) && req.URL != nil && req.URL.Scheme == "https" &&
  		req.URL.Host == "chatgpt.com" && req.URL.Path == "/backend-api/codex/alpha/search" {
+diff --git a/internal/runtime/executor/codex_executor_stream.go b/internal/runtime/executor/codex_executor_stream.go
+index 3223e02..c0af1aa 100644
 --- a/internal/runtime/executor/codex_executor_stream.go
 +++ b/internal/runtime/executor/codex_executor_stream.go
-@@ -20,6 +20,9 @@
+@@ -20,6 +20,9 @@ import (
  )
  
  func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
@@ -34,9 +40,11 @@
  	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
  	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
  	if opts.Alt == "responses/compact" {
+diff --git a/internal/runtime/executor/codex_executor_tokens.go b/internal/runtime/executor/codex_executor_tokens.go
+index e65d9a1..8bc355d 100644
 --- a/internal/runtime/executor/codex_executor_tokens.go
 +++ b/internal/runtime/executor/codex_executor_tokens.go
-@@ -17,6 +17,9 @@
+@@ -17,6 +17,9 @@ import (
  )
  
  func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
@@ -46,9 +54,11 @@
  	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
  	baseModel := thinking.ParseSuffix(req.Model).ModelName
  	if _, errExpand := e.expandCodexResponsesCompaction(auth, &req, &opts, baseModel); errExpand != nil {
+diff --git a/internal/runtime/executor/codex_websockets_execute.go b/internal/runtime/executor/codex_websockets_execute.go
+index e1b44eb..a820f5b 100644
 --- a/internal/runtime/executor/codex_websockets_execute.go
 +++ b/internal/runtime/executor/codex_websockets_execute.go
-@@ -18,6 +18,9 @@
+@@ -18,6 +18,9 @@ import (
  )
  
  func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
@@ -58,9 +68,11 @@
  	if ctx == nil {
  		ctx = context.Background()
  	}
+diff --git a/internal/runtime/executor/codex_websockets_stream.go b/internal/runtime/executor/codex_websockets_stream.go
+index e01dc78..bf258b7 100644
 --- a/internal/runtime/executor/codex_websockets_stream.go
 +++ b/internal/runtime/executor/codex_websockets_stream.go
-@@ -20,6 +20,9 @@
+@@ -20,6 +20,9 @@ import (
  )
  
  func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
@@ -70,7 +82,10 @@
  	log.Debugf("Executing Codex Websockets stream request with auth ID: %s, model: %s", auth.ID, req.Model)
  	if ctx == nil {
  		ctx = context.Background()
---- a/internal/runtime/executor/poolpilot_codex_policy.go
+diff --git a/internal/runtime/executor/poolpilot_codex_policy.go b/internal/runtime/executor/poolpilot_codex_policy.go
+new file mode 100644
+index 0000000..601f2bb
+--- /dev/null
 +++ b/internal/runtime/executor/poolpilot_codex_policy.go
 @@ -0,0 +1,20 @@
 +package executor
@@ -93,7 +108,10 @@
 +func poolPilotCodexOAuthErrorForOptions(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options) error {
 +	return poolPilotCodexOAuthError(ctx, auth, opts.Headers)
 +}
---- a/internal/runtime/executor/poolpilot_codex_policy_test.go
+diff --git a/internal/runtime/executor/poolpilot_codex_policy_test.go b/internal/runtime/executor/poolpilot_codex_policy_test.go
+new file mode 100644
+index 0000000..4e0adac
+--- /dev/null
 +++ b/internal/runtime/executor/poolpilot_codex_policy_test.go
 @@ -0,0 +1,65 @@
 +package executor
@@ -161,9 +179,11 @@
 +	var status interface{ StatusCode() int }
 +	return errors.As(err, &status) && status.StatusCode() == want
 +}
+diff --git a/sdk/cliproxy/auth/conductor_home.go b/sdk/cliproxy/auth/conductor_home.go
+index ddd7a2b..347deda 100644
 --- a/sdk/cliproxy/auth/conductor_home.go
 +++ b/sdk/cliproxy/auth/conductor_home.go
-@@ -1029,6 +1029,10 @@
+@@ -1029,6 +1029,10 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
  		return nil, errRetained
  	}
  	if retainedOK {
@@ -174,7 +194,7 @@
  		return retained, nil
  	}
  	if errLoss := cliproxyexecutor.WebsocketInputLossError(ctx); errLoss != nil {
-@@ -1246,6 +1250,10 @@
+@@ -1246,6 +1250,10 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
  		endScope()
  		return nil, &Error{Code: "invalid_auth", Message: "home returned auth without provider", HTTPStatus: http.StatusBadGateway}
  	}
@@ -185,9 +205,11 @@
  
  	homeAuthIndex := strings.TrimSpace(dispatch.AuthIndex)
  	if homeAuthIndex != "" {
+diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
+index b072e4e..db5c734 100644
 --- a/sdk/cliproxy/auth/conductor_selection.go
 +++ b/sdk/cliproxy/auth/conductor_selection.go
-@@ -84,9 +84,10 @@
+@@ -84,9 +84,10 @@ type requiredAuthKindContextKey struct{}
  type credentialPolicyContextKey struct{}
  
  type authSelectionEligibility struct {
@@ -201,19 +223,19 @@
  }
  
  func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
-@@ -106,7 +107,10 @@
+@@ -106,7 +107,10 @@ func credentialPolicyFromContext(ctx context.Context) string {
  }
  
  func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
 -	eligibility := authSelectionEligibility{disallowFreeAuth: disallowFreeAuthFromMetadata(opts.Metadata)}
 +	eligibility := authSelectionEligibility{
 +		disallowFreeAuth:  disallowFreeAuthFromMetadata(opts.Metadata),
-+		codexOAuthAllowed: !PoolPilotCodexOAuthOnlyForCLI() || !PoolPilotCodexOAuthRequestBlocked(ctx, &Auth{Provider: "codex", Attributes: map[string]string{AttributeAuthKind: AuthKindOAuth}}, opts.Headers),
++		codexOAuthAllowed: !PoolPilotCodexOAuthOnlyForCLI() || !PoolPilotCodexOAuthRequestBlocked(ctx, poolPilotCodexOAuthSentinelAuth, opts.Headers),
 +	}
  	if ctx != nil {
  		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
  		eligibility.credentialPolicy, _ = ctx.Value(credentialPolicyContextKey{}).(string)
-@@ -118,6 +122,9 @@
+@@ -118,6 +122,9 @@ func (e authSelectionEligibility) allows(auth *Auth) bool {
  	if auth == nil || PoolPilotBlocksClaudeCredential(auth) {
  		return false
  	}
@@ -223,9 +245,12 @@
  	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
  		return false
  	}
---- a/sdk/cliproxy/auth/poolpilot_codex_policy.go
+diff --git a/sdk/cliproxy/auth/poolpilot_codex_policy.go b/sdk/cliproxy/auth/poolpilot_codex_policy.go
+new file mode 100644
+index 0000000..0587cab
+--- /dev/null
 +++ b/sdk/cliproxy/auth/poolpilot_codex_policy.go
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,85 @@
 +package auth
 +
 +import (
@@ -239,6 +264,11 @@
 +// The PoolPilot build sets this at link time. A configuration reload cannot
 +// turn subscription-backed Codex inference back on.
 +var poolPilotCodexOAuthPolicy string
++
++var poolPilotCodexOAuthSentinelAuth = &Auth{
++	Provider:   "codex",
++	Attributes: map[string]string{AttributeAuthKind: AuthKindOAuth},
++}
 +
 +func PoolPilotCodexOAuthOnlyForCLI() bool {
 +	return poolPilotCodexOAuthPolicy == "deny"
@@ -306,7 +336,10 @@
 +	}
 +	return true
 +}
---- a/sdk/cliproxy/auth/poolpilot_codex_policy_test.go
+diff --git a/sdk/cliproxy/auth/poolpilot_codex_policy_test.go b/sdk/cliproxy/auth/poolpilot_codex_policy_test.go
+new file mode 100644
+index 0000000..8158c0a
+--- /dev/null
 +++ b/sdk/cliproxy/auth/poolpilot_codex_policy_test.go
 @@ -0,0 +1,36 @@
 +package auth

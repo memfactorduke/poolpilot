@@ -1,6 +1,8 @@
+diff --git a/internal/api/handlers/management/api_tools.go b/internal/api/handlers/management/api_tools.go
+index 63f1bc8..ef5fe6f 100644
 --- a/internal/api/handlers/management/api_tools.go
 +++ b/internal/api/handlers/management/api_tools.go
-@@ -136,7 +136,7 @@
+@@ -136,7 +136,7 @@ func (h *Handler) APICall(c *gin.Context) {
  
  	authIndex := firstNonEmptyString(body.AuthIndexSnake, body.AuthIndexCamel, body.AuthIndexPascal)
  	auth := h.authByIndex(authIndex)
@@ -9,9 +11,11 @@
  	if claudeSubscription && !poolPilotAllowsClaudeAccountCall(method, parsedURL, body) {
  		c.JSON(http.StatusForbidden, gin.H{"error": "PoolPilot restricts Claude subscription credentials to account management."})
  		return
+diff --git a/internal/api/handlers/management/plugin_quota.go b/internal/api/handlers/management/plugin_quota.go
+index 34fd76c..96b7b59 100644
 --- a/internal/api/handlers/management/plugin_quota.go
 +++ b/internal/api/handlers/management/plugin_quota.go
-@@ -382,7 +382,7 @@
+@@ -382,7 +382,7 @@ func (h *Handler) ResetPluginQuota(c *gin.Context) {
  }
  
  func (h *Handler) executeQuotaProbe(c *gin.Context, auth *coreauth.Auth, probe map[string]any) (pluginapi.QuotaFetchResponse, bool, error) {
@@ -20,9 +24,11 @@
  		return pluginapi.QuotaFetchResponse{}, true, fmt.Errorf("PoolPilot restricts Claude subscription credentials to built-in account management")
  	}
  	urlStr, _ := probe["url"].(string)
+diff --git a/internal/runtime/executor/claude_executor.go b/internal/runtime/executor/claude_executor.go
+index 5ad09a1..0345089 100644
 --- a/internal/runtime/executor/claude_executor.go
 +++ b/internal/runtime/executor/claude_executor.go
-@@ -538,9 +538,6 @@
+@@ -538,9 +538,6 @@ func setClaudeResponseModel(payload []byte, model string) ([]byte, bool) {
  
  // PrepareRequest injects Claude credentials into the outgoing HTTP request.
  func (e *ClaudeExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Auth) error {
@@ -32,7 +38,7 @@
  	if req == nil {
  		return nil
  	}
-@@ -564,7 +561,7 @@
+@@ -564,7 +561,7 @@ func (e *ClaudeExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Au
  		attrs = auth.Attributes
  	}
  	util.ApplyCustomHeadersFromAttrs(req, attrs)
@@ -41,20 +47,22 @@
  }
  
  // HttpRequest injects Claude credentials into the request and executes it.
-@@ -574,6 +571,10 @@
- 	}
+@@ -575,6 +572,10 @@ func (e *ClaudeExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Aut
  	if ctx == nil {
  		ctx = req.Context()
-+	}
+ 	}
 +	ctx, err := e.poolPilotCheckDirectRequest(ctx, auth, req)
 +	if err != nil {
 +		return nil, err
- 	}
++	}
  	httpReq := req.WithContext(ctx)
  	if err := e.PrepareRequest(httpReq, auth); err != nil {
+ 		return nil, err
+diff --git a/internal/runtime/executor/claude_executor_auth.go b/internal/runtime/executor/claude_executor_auth.go
+index ad5a6f7..50dab90 100644
 --- a/internal/runtime/executor/claude_executor_auth.go
 +++ b/internal/runtime/executor/claude_executor_auth.go
-@@ -20,7 +20,7 @@
+@@ -20,7 +20,7 @@ const (
  type claudeOAuthProfileFetcher func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.OAuthProfile, error)
  
  func (e *ClaudeExecutor) ShouldPrepareRequestAuth(auth *cliproxyauth.Auth) bool {
@@ -63,9 +71,11 @@
  		return false
  	}
  	apiKey, _ := claudeCreds(auth)
+diff --git a/internal/runtime/executor/claude_executor_execute.go b/internal/runtime/executor/claude_executor_execute.go
+index 0f55571..0738074 100644
 --- a/internal/runtime/executor/claude_executor_execute.go
 +++ b/internal/runtime/executor/claude_executor_execute.go
-@@ -18,10 +18,10 @@
+@@ -18,10 +18,10 @@ import (
  )
  
  func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
@@ -78,9 +88,11 @@
  	if errExpand := expandClaudeResponsesCompaction(&req, &opts); errExpand != nil {
  		return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
  	}
+diff --git a/internal/runtime/executor/claude_executor_request.go b/internal/runtime/executor/claude_executor_request.go
+index 0166fb9..621a5b2 100644
 --- a/internal/runtime/executor/claude_executor_request.go
 +++ b/internal/runtime/executor/claude_executor_request.go
-@@ -1655,7 +1655,7 @@
+@@ -1655,7 +1655,7 @@ func applyClaudeHeadersWithNativeProfile(
  // for one of the three request paths to drift away from the others, which is
  // exactly how the streaming and non-streaming beta sets diverged before.
  func doClaudeUpstreamRequest(client *http.Client, req *http.Request) (*http.Response, error) {
@@ -89,9 +101,11 @@
  		return nil, err
  	}
  	applyClaudeWireHeaderCasing(req)
+diff --git a/internal/runtime/executor/claude_executor_stream.go b/internal/runtime/executor/claude_executor_stream.go
+index 27e9cf6..dc3aa2a 100644
 --- a/internal/runtime/executor/claude_executor_stream.go
 +++ b/internal/runtime/executor/claude_executor_stream.go
-@@ -22,10 +22,10 @@
+@@ -22,10 +22,10 @@ import (
  )
  
  func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
@@ -104,9 +118,11 @@
  	if errExpand := expandClaudeResponsesCompaction(&req, &opts); errExpand != nil {
  		return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
  	}
+diff --git a/internal/runtime/executor/claude_executor_tokens.go b/internal/runtime/executor/claude_executor_tokens.go
+index 3c668fc..a9843e1 100644
 --- a/internal/runtime/executor/claude_executor_tokens.go
 +++ b/internal/runtime/executor/claude_executor_tokens.go
-@@ -20,9 +20,10 @@
+@@ -20,9 +20,10 @@ import (
  )
  
  func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
@@ -118,14 +134,17 @@
  	apiKey, baseURL := claudeCreds(auth)
  	if baseURL == "" {
  		baseURL = "https://api.anthropic.com"
+diff --git a/internal/runtime/executor/poolpilot_claude_policy.go b/internal/runtime/executor/poolpilot_claude_policy.go
+index 66ba55d..5b1d8eb 100644
 --- a/internal/runtime/executor/poolpilot_claude_policy.go
 +++ b/internal/runtime/executor/poolpilot_claude_policy.go
-@@ -1,36 +1,90 @@
+@@ -1,32 +1,62 @@
  package executor
  
  import (
 +	"bytes"
 +	"context"
++	"fmt"
 +	"io"
  	"net/http"
 +	"strings"
@@ -191,10 +210,12 @@
  			if isClaudeOAuthToken(value) {
  				return poolPilotClaudeAPIKeyRequired()
  			}
- 		}
+@@ -34,3 +64,37 @@ func poolPilotClaudeHeaderError(headers http.Header) error {
  	}
  	return nil
-+}
+ }
++
++const poolPilotMaxDirectRequestBodyBytes int64 = 32 << 20
 +
 +func (e *ClaudeExecutor) poolPilotCheckDirectRequest(ctx context.Context, auth *cliproxyauth.Auth, req *http.Request) (context.Context, error) {
 +	if (!cliproxyauth.PoolPilotClaudeAPIKeyOnly() && !cliproxyauth.PoolPilotClaudeCLIOnly()) || auth == nil || !cliproxyauth.PoolPilotClaudeSubscriptionCredential(auth) {
@@ -202,12 +223,19 @@
 +	}
 +	var payload []byte
 +	if req != nil && req.Body != nil {
++		maxBytes := poolPilotMaxDirectRequestBodyBytes
++		if e != nil && e.cfg != nil && e.cfg.MaxRequestBodyBytes > 0 {
++			maxBytes = e.cfg.MaxRequestBodyBytes
++		}
 +		var err error
-+		payload, err = io.ReadAll(req.Body)
++		payload, err = io.ReadAll(io.LimitReader(req.Body, maxBytes+1))
 +		if err != nil {
 +			return ctx, err
 +		}
 +		req.Body.Close()
++		if int64(len(payload)) > maxBytes {
++			return ctx, cliproxyauth.NewRequestScopedError(fmt.Sprintf("request body exceeds limit of %d bytes", maxBytes), http.StatusRequestEntityTooLarge)
++		}
 +		req.Body = io.NopCloser(bytes.NewReader(payload))
 +	}
 +	countTokens := req != nil && req.URL != nil && strings.HasSuffix(req.URL.Path, "/count_tokens")
@@ -219,10 +247,12 @@
 +		return ctx, err
 +	}
 +	return withPoolPilotClaudeInferenceAllowed(ctx), nil
- }
++}
+diff --git a/internal/runtime/executor/poolpilot_claude_policy_test.go b/internal/runtime/executor/poolpilot_claude_policy_test.go
+index f5e1a1a..e0f97be 100644
 --- a/internal/runtime/executor/poolpilot_claude_policy_test.go
 +++ b/internal/runtime/executor/poolpilot_claude_policy_test.go
-@@ -4,76 +4,23 @@
+@@ -4,76 +4,23 @@ import (
  	"context"
  	"errors"
  	"net/http"
@@ -309,9 +339,11 @@
 +		t.Fatalf("error = %v, want local HTTP 403", err)
  	}
  }
+diff --git a/sdk/cliproxy/auth/conductor_execution.go b/sdk/cliproxy/auth/conductor_execution.go
+index 2423c05..d6441a3 100644
 --- a/sdk/cliproxy/auth/conductor_execution.go
 +++ b/sdk/cliproxy/auth/conductor_execution.go
-@@ -2367,9 +2367,6 @@
+@@ -2367,9 +2367,6 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
  	if auth.Disabled || auth.Status == StatusDisabled {
  		return auth, &Error{Code: "auth_disabled", Message: "credential is disabled", HTTPStatus: http.StatusConflict}
  	}
@@ -321,9 +353,11 @@
  	if auth.RequiresSignIn {
  		return auth, &Error{Code: "sign_in_required", Message: "credential requires sign-in before inference verification", HTTPStatus: http.StatusConflict}
  	}
+diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
+index db5c734..26401be 100644
 --- a/sdk/cliproxy/auth/conductor_selection.go
 +++ b/sdk/cliproxy/auth/conductor_selection.go
-@@ -119,7 +119,7 @@
+@@ -119,7 +119,7 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
  }
  
  func (e authSelectionEligibility) allows(auth *Auth) bool {
@@ -332,9 +366,11 @@
  		return false
  	}
  	if !e.codexOAuthAllowed && PoolPilotBlocksCodexOAuthCredential(auth) {
+diff --git a/sdk/cliproxy/auth/poolpilot_claude_policy.go b/sdk/cliproxy/auth/poolpilot_claude_policy.go
+index 3697b1b..5c9b962 100644
 --- a/sdk/cliproxy/auth/poolpilot_claude_policy.go
 +++ b/sdk/cliproxy/auth/poolpilot_claude_policy.go
-@@ -2,21 +2,43 @@
+@@ -2,21 +2,43 @@ package auth
  
  import "strings"
  
@@ -381,14 +417,16 @@
  	}
  	key := authAttribute(a, AttributeAPIKey)
  	return key == "" || strings.Contains(key, "sk-ant-oat") || a.AuthKind() != AuthKindAPIKey
-+}
+ }
 +
 +func PoolPilotBlocksClaudeCredential(a *Auth) bool {
 +	return PoolPilotClaudeAPIKeyOnly() && PoolPilotClaudeSubscriptionCredential(a)
- }
++}
+diff --git a/sdk/cliproxy/service_models.go b/sdk/cliproxy/service_models.go
+index 85c62e8..7daa6ed 100644
 --- a/sdk/cliproxy/service_models.go
 +++ b/sdk/cliproxy/service_models.go
-@@ -44,9 +44,6 @@
+@@ -44,9 +44,6 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
  	// not overwrite or remove the newer registration when it finishes last.
  	fence := newModelRegistrationFence(a, cfg)
  	s.cancelStaleAntigravityProbes(a.ID)

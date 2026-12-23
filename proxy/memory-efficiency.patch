@@ -1,0 +1,4983 @@
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index 047fea2..a9b315a 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -13,6 +13,7 @@ import (
+ 	"net/url"
+ 	"os"
+ 	"path/filepath"
++	"runtime/debug"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -50,8 +51,14 @@ var (
+ 	DefaultConfigPath = ""
+ )
+ 
+-// init initializes the shared logger setup.
++// init initializes runtime GC/memory ceilings and the shared logger setup.
+ func init() {
++	if strings.TrimSpace(os.Getenv("GOGC")) == "" {
++		debug.SetGCPercent(50)
++	}
++	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) == "" {
++		debug.SetMemoryLimit(2 << 30) // 2 GiB default soft ceiling when unset
++	}
+ 	logging.SetupBaseLogger()
+ 	buildinfo.Version = Version
+ 	buildinfo.Commit = Commit
+diff --git a/internal/api/response_compression.go b/internal/api/response_compression.go
+index 6fc5707..a881854 100644
+--- a/internal/api/response_compression.go
++++ b/internal/api/response_compression.go
+@@ -332,16 +332,19 @@ func (w *responseCompressionWriter) decide(force bool, size int) {
+ 		w.decided = true
+ 		return
+ 	}
+-	streaming := mediaType == "text/event-stream"
+-	if !streaming {
+-		if contentLength, errParseInt := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64); errParseInt == nil && contentLength >= 0 && contentLength < int64(w.minBytes) {
+-			w.decided = true
+-			return
+-		}
+-		if size < w.minBytes {
+-			w.decided = force
+-			return
+-		}
++	if mediaType == "text/event-stream" {
++		// Bypass downstream compression for SSE streams so long-lived streams
++		// never pin 770 KiB (gzip) to 4 MiB (zstd) encoders per connection.
++		w.decided = true
++		return
++	}
++	if contentLength, errParseInt := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64); errParseInt == nil && contentLength >= 0 && contentLength < int64(w.minBytes) {
++		w.decided = true
++		return
++	}
++	if size < w.minBytes {
++		w.decided = force
++		return
+ 	}
+ 	compressor := newResponseCompressor(w.encoding, w.ResponseWriter)
+ 	if compressor == nil {
+diff --git a/internal/api/response_compression_test.go b/internal/api/response_compression_test.go
+index 067c7f9..5268069 100644
+--- a/internal/api/response_compression_test.go
++++ b/internal/api/response_compression_test.go
+@@ -257,30 +257,10 @@ func TestResponseCompressionSSEIncremental(t *testing.T) {
+ 					log.Errorf("close SSE test response: %v", errClose)
+ 				}
+ 			}()
+-			if got := response.Header.Get("Content-Encoding"); got != encoding {
+-				t.Fatalf("Content-Encoding = %q, want %q", got, encoding)
++			if got := response.Header.Get("Content-Encoding"); got != "" {
++				t.Fatalf("Content-Encoding = %q, want empty (SSE bypasses compression)", got)
+ 			}
+-			var reader io.Reader = response.Body
+-			if encoding == "gzip" {
+-				decoder, errNewReader := gzip.NewReader(reader)
+-				if errNewReader != nil {
+-					t.Fatal(errNewReader)
+-				}
+-				defer func() {
+-					if errClose := decoder.Close(); errClose != nil {
+-						log.Errorf("close SSE gzip decoder: %v", errClose)
+-					}
+-				}()
+-				reader = decoder
+-			} else {
+-				decoder, errNewReader := zstd.NewReader(reader, zstd.WithDecoderConcurrency(1))
+-				if errNewReader != nil {
+-					t.Fatal(errNewReader)
+-				}
+-				defer decoder.Close()
+-				reader = decoder
+-			}
+-			buffered := bufio.NewReader(reader)
++			buffered := bufio.NewReader(response.Body)
+ 			var decoded strings.Builder
+ 			for _, event := range events {
+ 				line, errReadString := buffered.ReadString('\n')
+@@ -382,13 +362,13 @@ func TestResponseCompressionReusesEncoderAfterWriteFailure(t *testing.T) {
+ 			t.Cleanup(func() { responseCompressorPools[encoding] = original })
+ 
+ 			failedContext, _ := gin.CreateTestContext(httptest.NewRecorder())
+-			failedContext.Header("Content-Type", "text/event-stream")
++			failedContext.Header("Content-Type", "application/json")
+ 			failedWriter := &responseCompressionWriter{
+ 				ResponseWriter: &compressionErrorWriter{ResponseWriter: failedContext.Writer},
+ 				encoding:       encoding,
+ 				minBytes:       1,
+ 			}
+-			_, errWrite := failedWriter.WriteString("data: failed\n\n")
++			_, errWrite := failedWriter.WriteString(`{"status":"failed"}`)
+ 			if errWrite == nil {
+ 				errWrite = failedWriter.FlushError()
+ 			}
+@@ -423,13 +403,13 @@ func TestResponseCompressionReusesEncoderAfterWriteFailure(t *testing.T) {
+ func TestResponseCompressionWriteAfterFinishFails(t *testing.T) {
+ 	for _, encoding := range []string{"zstd", "gzip"} {
+ 		context, _ := gin.CreateTestContext(httptest.NewRecorder())
+-		context.Header("Content-Type", "text/event-stream")
++		context.Header("Content-Type", "application/json")
+ 		writer := &responseCompressionWriter{ResponseWriter: context.Writer, encoding: encoding, minBytes: 1}
+-		if _, errWrite := writer.WriteString("data: one\n\n"); errWrite != nil {
++		if _, errWrite := writer.WriteString(`{"part":"one"}`); errWrite != nil {
+ 			t.Fatal(errWrite)
+ 		}
+ 		writer.finish()
+-		if _, errWrite := writer.WriteString("data: late\n\n"); errWrite == nil {
++		if _, errWrite := writer.WriteString(`{"part":"late"}`); errWrite == nil {
+ 			t.Fatalf("%s: a write after finish must fail, not go out uncompressed", encoding)
+ 		}
+ 	}
+diff --git a/internal/api/server_middleware.go b/internal/api/server_middleware.go
+index 9450038..25782af 100644
+--- a/internal/api/server_middleware.go
++++ b/internal/api/server_middleware.go
+@@ -57,6 +57,24 @@ var corsAllowedRequestHeaders = []string{
+ 	"Anthropic-Beta",
+ }
+ 
++var corsAllowedRequestHeadersJoined = func() string {
++	allowed := make([]string, 0, len(corsAllowedRequestHeaders))
++	seen := make(map[string]struct{}, len(corsAllowedRequestHeaders))
++	for _, name := range corsAllowedRequestHeaders {
++		name = http.CanonicalHeaderKey(strings.TrimSpace(name))
++		if name == "" {
++			continue
++		}
++		key := strings.ToLower(name)
++		if _, ok := seen[key]; ok {
++			continue
++		}
++		seen[key] = struct{}{}
++		allowed = append(allowed, name)
++	}
++	return strings.Join(allowed, ", ")
++}()
++
+ const (
+ 	exampleAPIKeyManagementPath = "/management.html"
+ 	exampleAPIKeyManagementURL  = "/management.html?safe-mode=configure"
+@@ -453,8 +471,15 @@ func corsMiddleware() gin.HandlerFunc {
+ // wildcard behavior for arbitrary custom client headers without widening
+ // the allowed origins or enabling credentials.
+ func corsAllowHeadersValue(req *http.Request) string {
+-	allowed := make([]string, 0, len(corsAllowedRequestHeaders))
+-	seen := make(map[string]struct{}, len(corsAllowedRequestHeaders))
++	if req == nil || req.Method != http.MethodOptions {
++		return corsAllowedRequestHeadersJoined
++	}
++	requested := strings.TrimSpace(req.Header.Get("Access-Control-Request-Headers"))
++	if requested == "" {
++		return corsAllowedRequestHeadersJoined
++	}
++	allowed := make([]string, 0, len(corsAllowedRequestHeaders)+4)
++	seen := make(map[string]struct{}, len(corsAllowedRequestHeaders)+4)
+ 	appendHeader := func(name string) {
+ 		name = http.CanonicalHeaderKey(strings.TrimSpace(name))
+ 		if name == "" {
+@@ -470,10 +495,8 @@ func corsAllowHeadersValue(req *http.Request) string {
+ 	for _, name := range corsAllowedRequestHeaders {
+ 		appendHeader(name)
+ 	}
+-	if req != nil && req.Method == http.MethodOptions {
+-		for _, name := range strings.Split(req.Header.Get("Access-Control-Request-Headers"), ",") {
+-			appendHeader(name)
+-		}
++	for _, name := range strings.Split(requested, ",") {
++		appendHeader(name)
+ 	}
+ 	return strings.Join(allowed, ", ")
+ }
+diff --git a/internal/cache/codex_reasoning_replay_cache.go b/internal/cache/codex_reasoning_replay_cache.go
+index 8ff8d64..15f6d4d 100644
+--- a/internal/cache/codex_reasoning_replay_cache.go
++++ b/internal/cache/codex_reasoning_replay_cache.go
+@@ -2,7 +2,6 @@ package cache
+ 
+ import (
+ 	"context"
+-	"sort"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -32,21 +31,115 @@ const (
+ 	// CodexReasoningReplayCacheMaxBytesPerEntry bounds cumulative serialized items for one agent.
+ 	CodexReasoningReplayCacheMaxBytesPerEntry = 16 << 20
+ 
++	// CodexReasoningReplayCacheMaxTotalBytes bounds aggregate process memory across
++	// all in-memory Codex reasoning replay entries.
++	CodexReasoningReplayCacheMaxTotalBytes int64 = 64 << 20
++
+ 	// CodexReasoningReplayCacheEvictBatchSize leaves headroom after the cache
+ 	// reaches capacity so high write volume does not rescan the map every turn.
+ 	CodexReasoningReplayCacheEvictBatchSize = 128
+ )
+ 
+ type codexReasoningReplayEntry struct {
++	key       string
+ 	Items     [][]byte
+ 	Timestamp time.Time
++	sizeBytes int64
++	prev      *codexReasoningReplayEntry
++	next      *codexReasoningReplayEntry
+ }
+ 
+ var (
+-	codexReasoningReplayMu      sync.Mutex
+-	codexReasoningReplayEntries = make(map[string]codexReasoningReplayEntry)
++	codexReasoningReplayMu         sync.Mutex
++	codexReasoningReplayEntries    = make(map[string]*codexReasoningReplayEntry)
++	codexReasoningReplayLRUHead    *codexReasoningReplayEntry
++	codexReasoningReplayLRUTail    *codexReasoningReplayEntry
++	codexReasoningReplayTotalBytes int64
+ )
+ 
++func codexReasoningReplayEntryBytes(key string, items [][]byte) int64 {
++	total := int64(len(key))
++	for _, item := range items {
++		total += int64(len(item))
++	}
++	return total
++}
++
++func unlinkCodexReasoningReplayLocked(e *codexReasoningReplayEntry) {
++	if e.prev != nil {
++		e.prev.next = e.next
++	} else if codexReasoningReplayLRUHead == e {
++		codexReasoningReplayLRUHead = e.next
++	}
++	if e.next != nil {
++		e.next.prev = e.prev
++	} else if codexReasoningReplayLRUTail == e {
++		codexReasoningReplayLRUTail = e.prev
++	}
++	e.prev = nil
++	e.next = nil
++}
++
++func linkTailCodexReasoningReplayLocked(e *codexReasoningReplayEntry) {
++	e.prev = codexReasoningReplayLRUTail
++	e.next = nil
++	if codexReasoningReplayLRUTail != nil {
++		codexReasoningReplayLRUTail.next = e
++	} else {
++		codexReasoningReplayLRUHead = e
++	}
++	codexReasoningReplayLRUTail = e
++}
++
++func moveToTailCodexReasoningReplayLocked(e *codexReasoningReplayEntry) {
++	if codexReasoningReplayLRUTail == e {
++		return
++	}
++	unlinkCodexReasoningReplayLocked(e)
++	linkTailCodexReasoningReplayLocked(e)
++}
++
++func removeCodexReasoningReplayLocked(e *codexReasoningReplayEntry) {
++	if e == nil {
++		return
++	}
++	unlinkCodexReasoningReplayLocked(e)
++	delete(codexReasoningReplayEntries, e.key)
++	codexReasoningReplayTotalBytes -= e.sizeBytes
++	if codexReasoningReplayTotalBytes < 0 {
++		codexReasoningReplayTotalBytes = 0
++	}
++}
++
++func putCodexReasoningReplayLocked(key string, items [][]byte, now time.Time) {
++	newSize := codexReasoningReplayEntryBytes(key, items)
++	if existing, ok := codexReasoningReplayEntries[key]; ok && existing != nil {
++		codexReasoningReplayTotalBytes += newSize - existing.sizeBytes
++		existing.Items = items
++		existing.Timestamp = now
++		existing.sizeBytes = newSize
++		moveToTailCodexReasoningReplayLocked(existing)
++	} else {
++		e := &codexReasoningReplayEntry{
++			key:       key,
++			Items:     items,
++			Timestamp: now,
++			sizeBytes: newSize,
++		}
++		codexReasoningReplayEntries[key] = e
++		codexReasoningReplayTotalBytes += newSize
++		linkTailCodexReasoningReplayLocked(e)
++	}
++	if len(codexReasoningReplayEntries) > CodexReasoningReplayCacheMaxEntries {
++		evictOldestCodexReasoningReplayEntries(CodexReasoningReplayCacheEvictBatchSize)
++	}
++	for codexReasoningReplayTotalBytes > CodexReasoningReplayCacheMaxTotalBytes &&
++		codexReasoningReplayLRUHead != nil &&
++		codexReasoningReplayLRUHead.key != key {
++		removeCodexReasoningReplayLocked(codexReasoningReplayLRUHead)
++	}
++}
++
+ type codexReasoningReplayKVClient interface {
+ 	KVGet(ctx context.Context, key string) ([]byte, bool, error)
+ 	KVSet(ctx context.Context, key string, value []byte, opts homekv.KVSetOptions) (bool, error)
+@@ -104,13 +197,7 @@ func CacheCodexReasoningReplayItemsBestEffort(ctx context.Context, modelName, se
+ 	now := time.Now()
+ 	codexReasoningReplayMu.Lock()
+ 	defer codexReasoningReplayMu.Unlock()
+-	codexReasoningReplayEntries[key] = codexReasoningReplayEntry{
+-		Items:     normalized,
+-		Timestamp: now,
+-	}
+-	if len(codexReasoningReplayEntries) > CodexReasoningReplayCacheMaxEntries {
+-		evictOldestCodexReasoningReplayEntries(CodexReasoningReplayCacheEvictBatchSize)
+-	}
++	putCodexReasoningReplayLocked(key, normalized, now)
+ 	return true
+ }
+ 
+@@ -174,16 +261,14 @@ func AppendCodexReasoningReplayItemsBestEffort(ctx context.Context, modelName, s
+ 	cacheCleanupOnce.Do(startCacheCleanup)
+ 	now := time.Now()
+ 	codexReasoningReplayMu.Lock()
+-	entry := codexReasoningReplayEntries[key]
+-	if now.Sub(entry.Timestamp) > CodexReasoningReplayCacheTTL {
+-		entry.Items = nil
+-	}
+-	entry.Items = appendCodexReasoningReplayTurn(entry.Items, normalized)
+-	entry.Timestamp = now
+-	codexReasoningReplayEntries[key] = entry
+-	if len(codexReasoningReplayEntries) > CodexReasoningReplayCacheMaxEntries {
+-		evictOldestCodexReasoningReplayEntries(CodexReasoningReplayCacheEvictBatchSize)
++	var existingItems [][]byte
++	if entry, ok := codexReasoningReplayEntries[key]; ok && entry != nil {
++		if now.Sub(entry.Timestamp) <= CodexReasoningReplayCacheTTL {
++			existingItems = entry.Items
++		}
+ 	}
++	combined := appendCodexReasoningReplayTurn(existingItems, normalized)
++	putCodexReasoningReplayLocked(key, combined, now)
+ 	codexReasoningReplayMu.Unlock()
+ 	return true
+ }
+@@ -284,15 +369,15 @@ func GetCodexReasoningReplayItemsRequired(ctx context.Context, modelName, sessio
+ 	codexReasoningReplayMu.Lock()
+ 	defer codexReasoningReplayMu.Unlock()
+ 	entry, ok := codexReasoningReplayEntries[key]
+-	if !ok {
++	if !ok || entry == nil {
+ 		return nil, false, nil
+ 	}
+ 	if now.Sub(entry.Timestamp) > CodexReasoningReplayCacheTTL {
+-		delete(codexReasoningReplayEntries, key)
++		removeCodexReasoningReplayLocked(entry)
+ 		return nil, false, nil
+ 	}
+ 	entry.Timestamp = now
+-	codexReasoningReplayEntries[key] = entry
++	moveToTailCodexReasoningReplayLocked(entry)
+ 	return cloneCodexReasoningReplayItems(entry.Items), true, nil
+ }
+ 
+@@ -319,7 +404,9 @@ func DeleteCodexReasoningReplayItemRequired(ctx context.Context, modelName, sess
+ 		return errDel
+ 	}
+ 	codexReasoningReplayMu.Lock()
+-	delete(codexReasoningReplayEntries, key)
++	if entry, ok := codexReasoningReplayEntries[key]; ok {
++		removeCodexReasoningReplayLocked(entry)
++	}
+ 	codexReasoningReplayMu.Unlock()
+ 	return nil
+ }
+@@ -327,7 +414,10 @@ func DeleteCodexReasoningReplayItemRequired(ctx context.Context, modelName, sess
+ // ClearCodexReasoningReplayCache clears all Codex reasoning replay state.
+ func ClearCodexReasoningReplayCache() {
+ 	codexReasoningReplayMu.Lock()
+-	codexReasoningReplayEntries = make(map[string]codexReasoningReplayEntry)
++	codexReasoningReplayEntries = make(map[string]*codexReasoningReplayEntry)
++	codexReasoningReplayLRUHead = nil
++	codexReasoningReplayLRUTail = nil
++	codexReasoningReplayTotalBytes = 0
+ 	codexReasoningReplayMu.Unlock()
+ }
+ 
+@@ -462,34 +552,15 @@ func cloneCodexReasoningReplayItems(items [][]byte) [][]byte {
+ }
+ 
+ func evictOldestCodexReasoningReplayEntries(count int) {
+-	if count <= 0 || len(codexReasoningReplayEntries) == 0 {
+-		return
+-	}
+-	type candidate struct {
+-		key       string
+-		timestamp time.Time
+-	}
+-	candidates := make([]candidate, 0, len(codexReasoningReplayEntries))
+-	for key, entry := range codexReasoningReplayEntries {
+-		candidates = append(candidates, candidate{key: key, timestamp: entry.Timestamp})
+-	}
+-	sort.Slice(candidates, func(i, j int) bool {
+-		return candidates[i].timestamp.Before(candidates[j].timestamp)
+-	})
+-	if count > len(candidates) {
+-		count = len(candidates)
+-	}
+-	for i := 0; i < count; i++ {
+-		delete(codexReasoningReplayEntries, candidates[i].key)
++	for i := 0; i < count && codexReasoningReplayLRUHead != nil; i++ {
++		removeCodexReasoningReplayLocked(codexReasoningReplayLRUHead)
+ 	}
+ }
+ 
+ func purgeExpiredCodexReasoningReplayCache(now time.Time) {
+ 	codexReasoningReplayMu.Lock()
+-	for key, entry := range codexReasoningReplayEntries {
+-		if now.Sub(entry.Timestamp) > CodexReasoningReplayCacheTTL {
+-			delete(codexReasoningReplayEntries, key)
+-		}
++	for codexReasoningReplayLRUHead != nil && now.Sub(codexReasoningReplayLRUHead.Timestamp) > CodexReasoningReplayCacheTTL {
++		removeCodexReasoningReplayLocked(codexReasoningReplayLRUHead)
+ 	}
+ 	codexReasoningReplayMu.Unlock()
+ }
+diff --git a/internal/cache/signature_cache.go b/internal/cache/signature_cache.go
+index da7186c..5fae826 100644
+--- a/internal/cache/signature_cache.go
++++ b/internal/cache/signature_cache.go
+@@ -32,10 +32,100 @@ const (
+ 
+ 	// CacheCleanupInterval controls how often stale entries are purged
+ 	CacheCleanupInterval = 10 * time.Minute
++
++	// SignatureCacheMaxTotalBytes caps aggregate in-memory thinking signature bytes.
++	SignatureCacheMaxTotalBytes int64 = 64 << 20
++
++	// SignatureCacheMaxEntries caps total in-memory thinking signature entries.
++	SignatureCacheMaxEntries = 65536
++
++	signatureCacheShardCount = 16
+ )
+ 
+-// signatureCache stores signatures by model group -> textHash -> SignatureEntry
+-var signatureCache sync.Map
++type signatureCacheKey struct {
++	groupKey string
++	textHash string
++}
++
++type signatureCacheNode struct {
++	key       signatureCacheKey
++	signature string
++	timestamp time.Time
++	sizeBytes int64
++	prev      *signatureCacheNode
++	next      *signatureCacheNode
++}
++
++type signatureCacheShard struct {
++	mu         sync.Mutex
++	entries    map[signatureCacheKey]*signatureCacheNode
++	lruHead    *signatureCacheNode
++	lruTail    *signatureCacheNode
++	totalBytes int64
++}
++
++var signatureCacheShards [signatureCacheShardCount]signatureCacheShard
++
++func signatureShardFor(groupKey, textHash string) *signatureCacheShard {
++	var h uint64 = 14695981039346656037
++	for i := 0; i < len(groupKey); i++ {
++		h ^= uint64(groupKey[i])
++		h *= 1099511628211
++	}
++	h ^= 0xff
++	h *= 1099511628211
++	for i := 0; i < len(textHash); i++ {
++		h ^= uint64(textHash[i])
++		h *= 1099511628211
++	}
++	return &signatureCacheShards[h&(signatureCacheShardCount-1)]
++}
++
++func (s *signatureCacheShard) unlinkLocked(n *signatureCacheNode) {
++	if n.prev != nil {
++		n.prev.next = n.next
++	} else if s.lruHead == n {
++		s.lruHead = n.next
++	}
++	if n.next != nil {
++		n.next.prev = n.prev
++	} else if s.lruTail == n {
++		s.lruTail = n.prev
++	}
++	n.prev = nil
++	n.next = nil
++}
++
++func (s *signatureCacheShard) linkTailLocked(n *signatureCacheNode) {
++	n.prev = s.lruTail
++	n.next = nil
++	if s.lruTail != nil {
++		s.lruTail.next = n
++	} else {
++		s.lruHead = n
++	}
++	s.lruTail = n
++}
++
++func (s *signatureCacheShard) moveToTailLocked(n *signatureCacheNode) {
++	if s.lruTail == n {
++		return
++	}
++	s.unlinkLocked(n)
++	s.linkTailLocked(n)
++}
++
++func (s *signatureCacheShard) removeLocked(n *signatureCacheNode) {
++	if n == nil {
++		return
++	}
++	s.unlinkLocked(n)
++	delete(s.entries, n.key)
++	s.totalBytes -= n.sizeBytes
++	if s.totalBytes < 0 {
++		s.totalBytes = 0
++	}
++}
+ 
+ // cacheCleanupOnce ensures the background cleanup goroutine starts only once
+ var cacheCleanupOnce sync.Once
+@@ -51,31 +141,12 @@ var currentSignatureKVClient = func() (signatureKVClient, bool, error) {
+ 	return homekv.CurrentKVClient()
+ }
+ 
+-// groupCache is the inner map type
+-type groupCache struct {
+-	mu      sync.RWMutex
+-	entries map[string]SignatureEntry
+-}
+-
+ // hashText creates a stable, Unicode-safe key from text content
+ func hashText(text string) string {
+ 	h := sha256.Sum256([]byte(text))
+ 	return hex.EncodeToString(h[:])[:SignatureTextHashLen]
+ }
+ 
+-// getOrCreateGroupCache gets or creates a cache bucket for a model group
+-func getOrCreateGroupCache(groupKey string) *groupCache {
+-	// Start background cleanup on first access
+-	cacheCleanupOnce.Do(startCacheCleanup)
+-
+-	if val, ok := signatureCache.Load(groupKey); ok {
+-		return val.(*groupCache)
+-	}
+-	sc := &groupCache{entries: make(map[string]SignatureEntry)}
+-	actual, _ := signatureCache.LoadOrStore(groupKey, sc)
+-	return actual.(*groupCache)
+-}
+-
+ // startCacheCleanup launches a background goroutine that periodically
+ // removes caches where all entries have expired.
+ func startCacheCleanup() {
+@@ -91,23 +162,14 @@ func startCacheCleanup() {
+ // purgeExpiredCaches removes caches with no valid (non-expired) entries.
+ func purgeExpiredCaches() {
+ 	now := time.Now()
+-	signatureCache.Range(func(key, value any) bool {
+-		sc := value.(*groupCache)
+-		sc.mu.Lock()
+-		// Remove expired entries
+-		for k, entry := range sc.entries {
+-			if now.Sub(entry.Timestamp) > SignatureCacheTTL {
+-				delete(sc.entries, k)
+-			}
+-		}
+-		isEmpty := len(sc.entries) == 0
+-		sc.mu.Unlock()
+-		// Remove cache bucket if empty
+-		if isEmpty {
+-			signatureCache.Delete(key)
++	for i := range signatureCacheShards {
++		shard := &signatureCacheShards[i]
++		shard.mu.Lock()
++		for shard.lruHead != nil && now.Sub(shard.lruHead.timestamp) > SignatureCacheTTL {
++			shard.removeLocked(shard.lruHead)
+ 		}
+-		return true
+-	})
++		shard.mu.Unlock()
++	}
+ 	purgeExpiredCodexReasoningReplayCache(now)
+ 	purgeExpiredXAIReasoningReplayCache(now)
+ 	purgeExpiredAntigravityReasoningReplayCache(now)
+@@ -144,15 +206,44 @@ func CacheSignatureBestEffort(ctx context.Context, modelName, text, signature st
+ 		return written
+ 	}
+ 
++	cacheCleanupOnce.Do(startCacheCleanup)
+ 	groupKey := GetModelGroup(modelName)
+ 	textHash := hashText(text)
+-	sc := getOrCreateGroupCache(groupKey)
+-	sc.mu.Lock()
+-	defer sc.mu.Unlock()
+-
+-	sc.entries[textHash] = SignatureEntry{
+-		Signature: signature,
+-		Timestamp: time.Now(),
++	key := signatureCacheKey{groupKey: groupKey, textHash: textHash}
++	shard := signatureShardFor(groupKey, textHash)
++	now := time.Now()
++	newSize := int64(len(groupKey) + len(textHash) + len(signature))
++	const maxShardBytes = SignatureCacheMaxTotalBytes / signatureCacheShardCount
++	const maxShardEntries = SignatureCacheMaxEntries / signatureCacheShardCount
++
++	shard.mu.Lock()
++	defer shard.mu.Unlock()
++	if shard.entries == nil {
++		shard.entries = make(map[signatureCacheKey]*signatureCacheNode)
++	}
++	if node, exists := shard.entries[key]; exists && node != nil {
++		shard.totalBytes += newSize - node.sizeBytes
++		node.signature = signature
++		node.timestamp = now
++		node.sizeBytes = newSize
++		shard.moveToTailLocked(node)
++	} else {
++		node = &signatureCacheNode{
++			key:       key,
++			signature: signature,
++			timestamp: now,
++			sizeBytes: newSize,
++		}
++		shard.entries[key] = node
++		shard.totalBytes += newSize
++		shard.linkTailLocked(node)
++	}
++	for shard.lruHead != nil && now.Sub(shard.lruHead.timestamp) > SignatureCacheTTL {
++		shard.removeLocked(shard.lruHead)
++	}
++	for shard.lruHead != nil && shard.lruHead.key != key &&
++		(shard.totalBytes > maxShardBytes || len(shard.entries) > maxShardEntries) {
++		shard.removeLocked(shard.lruHead)
+ 	}
+ 	return true
+ }
+@@ -199,31 +290,23 @@ func GetCachedSignatureRequired(ctx context.Context, modelName, text string) (st
+ 		return string(raw), nil
+ 	}
+ 
+-	val, ok := signatureCache.Load(groupKey)
+-	if !ok {
+-		if groupKey == "gemini" {
+-			return "skip_thought_signature_validator", nil
+-		}
+-		return "", nil
+-	}
+-	sc := val.(*groupCache)
+-
+ 	textHash := hashText(text)
+-
++	key := signatureCacheKey{groupKey: groupKey, textHash: textHash}
++	shard := signatureShardFor(groupKey, textHash)
+ 	now := time.Now()
+ 
+-	sc.mu.Lock()
+-	entry, exists := sc.entries[textHash]
+-	if !exists {
+-		sc.mu.Unlock()
++	shard.mu.Lock()
++	node, exists := shard.entries[key]
++	if !exists || node == nil {
++		shard.mu.Unlock()
+ 		if groupKey == "gemini" {
+ 			return "skip_thought_signature_validator", nil
+ 		}
+ 		return "", nil
+ 	}
+-	if now.Sub(entry.Timestamp) > SignatureCacheTTL {
+-		delete(sc.entries, textHash)
+-		sc.mu.Unlock()
++	if now.Sub(node.timestamp) > SignatureCacheTTL {
++		shard.removeLocked(node)
++		shard.mu.Unlock()
+ 		if groupKey == "gemini" {
+ 			return "skip_thought_signature_validator", nil
+ 		}
+@@ -231,24 +314,39 @@ func GetCachedSignatureRequired(ctx context.Context, modelName, text string) (st
+ 	}
+ 
+ 	// Refresh TTL on access (sliding expiration).
+-	entry.Timestamp = now
+-	sc.entries[textHash] = entry
+-	sc.mu.Unlock()
++	node.timestamp = now
++	shard.moveToTailLocked(node)
++	sig := node.signature
++	shard.mu.Unlock()
+ 
+-	return entry.Signature, nil
++	return sig, nil
+ }
+ 
+ // ClearSignatureCache clears signature cache for a specific model group or all groups.
+ func ClearSignatureCache(modelName string) {
+ 	if modelName == "" {
+-		signatureCache.Range(func(key, _ any) bool {
+-			signatureCache.Delete(key)
+-			return true
+-		})
++		for i := range signatureCacheShards {
++			shard := &signatureCacheShards[i]
++			shard.mu.Lock()
++			shard.entries = nil
++			shard.lruHead = nil
++			shard.lruTail = nil
++			shard.totalBytes = 0
++			shard.mu.Unlock()
++		}
+ 		return
+ 	}
+ 	groupKey := GetModelGroup(modelName)
+-	signatureCache.Delete(groupKey)
++	for i := range signatureCacheShards {
++		shard := &signatureCacheShards[i]
++		shard.mu.Lock()
++		for k, node := range shard.entries {
++			if k.groupKey == groupKey {
++				shard.removeLocked(node)
++			}
++		}
++		shard.mu.Unlock()
++	}
+ }
+ 
+ // DeleteCachedSignatureRequired removes one exact cached signature.
+@@ -265,18 +363,13 @@ func DeleteCachedSignatureRequired(ctx context.Context, modelName, text string)
+ 	}
+ 	groupKey := GetModelGroup(modelName)
+ 	textHash := hashText(text)
+-	val, ok := signatureCache.Load(groupKey)
+-	if !ok {
+-		return nil
+-	}
+-	sc := val.(*groupCache)
+-	sc.mu.Lock()
+-	delete(sc.entries, textHash)
+-	isEmpty := len(sc.entries) == 0
+-	sc.mu.Unlock()
+-	if isEmpty {
+-		signatureCache.Delete(groupKey)
++	key := signatureCacheKey{groupKey: groupKey, textHash: textHash}
++	shard := signatureShardFor(groupKey, textHash)
++	shard.mu.Lock()
++	if node, exists := shard.entries[key]; exists {
++		shard.removeLocked(node)
+ 	}
++	shard.mu.Unlock()
+ 	return nil
+ }
+ 
+diff --git a/internal/config/config_types.go b/internal/config/config_types.go
+index 48dc6d2..925cc73 100644
+--- a/internal/config/config_types.go
++++ b/internal/config/config_types.go
+@@ -344,8 +344,9 @@ type CodexConfig struct {
+ }
+ 
+ // WebsocketCompressionEnabled reports whether WebSocket compression is enabled.
++// Defaults to false when unset to avoid permessage-deflate flate state per WS connection.
+ func (c *CodexConfig) WebsocketCompressionEnabled() bool {
+-	return c == nil || c.WebsocketCompression == nil || *c.WebsocketCompression
++	return c != nil && c.WebsocketCompression != nil && *c.WebsocketCompression
+ }
+ 
+ // RequestCompressionMinBytes returns the minimum request size eligible for compression.
+diff --git a/internal/config/response_compression_test.go b/internal/config/response_compression_test.go
+index e16151e..cefff94 100644
+--- a/internal/config/response_compression_test.go
++++ b/internal/config/response_compression_test.go
+@@ -46,14 +46,14 @@ func TestResponseCompressionConfig(t *testing.T) {
+ 
+ func TestCodexWebsocketCompressionConfig(t *testing.T) {
+ 	var nilConfig *CodexConfig
+-	if !nilConfig.WebsocketCompressionEnabled() {
+-		t.Fatal("nil configuration must enable WebSocket compression")
++	if nilConfig.WebsocketCompressionEnabled() {
++		t.Fatal("nil configuration must disable WebSocket compression by default")
+ 	}
+ 	for _, tc := range []struct {
+ 		input string
+ 		want  bool
+ 	}{
+-		{input: "{}", want: true},
++		{input: "{}", want: false},
+ 		{input: "codex:\n  websocket-compression: true", want: true},
+ 		{input: "codex:\n  websocket-compression: false", want: false},
+ 	} {
+diff --git a/internal/redisqueue/queue.go b/internal/redisqueue/queue.go
+index 85bd4a8..b813dba 100644
+--- a/internal/redisqueue/queue.go
++++ b/internal/redisqueue/queue.go
+@@ -9,6 +9,7 @@ import (
+ const (
+ 	defaultRetentionSeconds int64 = 60
+ 	maxRetentionSeconds     int64 = 3600
++	maxQueuedItems                = 1024
+ 	usageSubscriberBuffer         = 256
+ 	errorSubscriberBuffer         = 256
+ 
+@@ -131,6 +132,10 @@ func (q *queue) enqueue(payload []byte) {
+ 	defer q.mu.Unlock()
+ 
+ 	q.pruneLocked(now)
++	for len(q.items)-q.head >= maxQueuedItems {
++		q.items[q.head].payload = nil
++		q.head++
++	}
+ 	q.items = append(q.items, queueItem{
+ 		enqueuedAt: now,
+ 		payload:    append([]byte(nil), payload...),
+@@ -216,6 +221,7 @@ func (q *queue) popOldest(count int) [][]byte {
+ 	out := make([][]byte, 0, count)
+ 	for i := 0; i < count; i++ {
+ 		item := q.items[q.head+i]
++		q.items[q.head+i].payload = nil
+ 		out = append(out, item.payload)
+ 	}
+ 	q.head += count
+@@ -236,6 +242,7 @@ func (q *queue) pruneLocked(now time.Time) {
+ 	}
+ 	cutoff := now.Add(-time.Duration(windowSeconds) * time.Second)
+ 	for q.head < len(q.items) && q.items[q.head].enqueuedAt.Before(cutoff) {
++		q.items[q.head].payload = nil
+ 		q.head++
+ 	}
+ }
+diff --git a/internal/runtime/executor/codex_executor_stream.go b/internal/runtime/executor/codex_executor_stream.go
+index c0af1aa..794c43f 100644
+--- a/internal/runtime/executor/codex_executor_stream.go
++++ b/internal/runtime/executor/codex_executor_stream.go
+@@ -204,6 +204,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
+ 
+ 	bufferedFrames := 0
+ 	bufferedBytes := 0
++	reservedGlobalBootstrapBytes := 0
++	defer func() {
++		releaseCodexBootstrapBytes(reservedGlobalBootstrapBytes)
++	}()
+ 	budgetExhausted := false
+ 	exhaustedReason := ""
+ 
+@@ -229,6 +233,11 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
+ 				exhaustedReason = "byte budget"
+ 				return true
+ 			}
++			if codexBootstrapGlobalBufferedBytes.Load()+int64(heldBytes) > codexBootstrapGlobalBudgetBytes {
++				budgetExhausted = true
++				exhaustedReason = "global byte budget"
++				return true
++			}
+ 			return false
+ 		})
+ 	}
+@@ -361,9 +370,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
+ 				timeoutReached := bootstrapTimeout > 0 && timeSinceStart >= bootstrapTimeout
+ 				totalFrames := bufferedFrames + scanner.HeldLines() + rawLineCount
+ 				totalBytes := bufferedBytes + scanner.HeldBytes() + frameBytes
+-				if !timeoutReached && totalFrames <= codexBootstrapMaxBufferedFrames && totalBytes <= codexBootstrapMaxBufferedBytes {
++				if !timeoutReached && totalFrames <= codexBootstrapMaxBufferedFrames && totalBytes <= codexBootstrapMaxBufferedBytes && tryReserveCodexBootstrapBytes(frameBytes) {
+ 					bufferedFrames += rawLineCount
+ 					bufferedBytes += frameBytes
++					reservedGlobalBootstrapBytes += frameBytes
+ 					bufferedChunks = append(bufferedChunks, chunks...)
+ 					continue
+ 				}
+@@ -372,8 +382,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
+ 					exhausted = "time budget"
+ 				} else if totalFrames > codexBootstrapMaxBufferedFrames {
+ 					exhausted = "frame budget"
+-				} else {
++				} else if totalBytes > codexBootstrapMaxBufferedBytes {
+ 					exhausted = "byte budget"
++				} else {
++					exhausted = "global byte budget"
+ 				}
+ 				helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap %s exhausted after %d lines / %d bytes / %v, releasing stream without overload probing", exhausted, bufferedFrames, bufferedBytes, timeSinceStart)
+ 			}
+diff --git a/internal/runtime/executor/codex_executor_terminal.go b/internal/runtime/executor/codex_executor_terminal.go
+index 6e513dd..728924a 100644
+--- a/internal/runtime/executor/codex_executor_terminal.go
++++ b/internal/runtime/executor/codex_executor_terminal.go
+@@ -7,6 +7,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/MoeForge/moego/ojson"
+@@ -606,7 +607,45 @@ const codexBootstrapMaxBufferedFrames = 48
+ // runs before the frame is taken, so one oversized frame cannot be admitted on the strength of an
+ // empty buffer - but it bounds what is retained, not the peak: the transport has already
+ // materialised the frame by the time it is consulted.
+-const codexBootstrapMaxBufferedBytes = 1 << 20
++const codexBootstrapMaxBufferedBytes = 32 << 10
++
++// codexBootstrapGlobalBudgetBytes caps aggregate memory held across all
++// concurrent streams currently inside bootstrap buffering (SSE + WebSocket).
++const codexBootstrapGlobalBudgetBytes int64 = 256 << 20
++
++var codexBootstrapGlobalBufferedBytes atomic.Int64
++
++func tryReserveCodexBootstrapBytes(delta int) bool {
++	if delta <= 0 {
++		return true
++	}
++	d := int64(delta)
++	for {
++		cur := codexBootstrapGlobalBufferedBytes.Load()
++		if cur+d > codexBootstrapGlobalBudgetBytes {
++			return false
++		}
++		if codexBootstrapGlobalBufferedBytes.CompareAndSwap(cur, cur+d) {
++			return true
++		}
++	}
++}
++
++func releaseCodexBootstrapBytes(n int) {
++	if n <= 0 {
++		return
++	}
++	for {
++		cur := codexBootstrapGlobalBufferedBytes.Load()
++		next := cur - int64(n)
++		if next < 0 {
++			next = 0
++		}
++		if codexBootstrapGlobalBufferedBytes.CompareAndSwap(cur, next) {
++			return
++		}
++	}
++}
+ 
+ // isCodexBootstrapBufferableEvent reports whether a frame may be held back before the downstream
+ // response headers are committed, i.e. whether nothing observable has happened yet.
+diff --git a/internal/runtime/executor/codex_stream_bootstrap_buffering_test.go b/internal/runtime/executor/codex_stream_bootstrap_buffering_test.go
+index 6ab82d5..a68716b 100644
+--- a/internal/runtime/executor/codex_stream_bootstrap_buffering_test.go
++++ b/internal/runtime/executor/codex_stream_bootstrap_buffering_test.go
+@@ -395,8 +395,8 @@ func TestCodexBootstrapBudgetsStaySmall(t *testing.T) {
+ 	if codexBootstrapMaxBufferedFrames != 48 {
+ 		t.Fatalf("frame budget = %d, want 48; changing it changes how long the headers are held, so update config.example.yaml too", codexBootstrapMaxBufferedFrames)
+ 	}
+-	if codexBootstrapMaxBufferedBytes != 1<<20 {
+-		t.Fatalf("byte budget = %d, want 1MiB", codexBootstrapMaxBufferedBytes)
++	if codexBootstrapMaxBufferedBytes != 32<<10 {
++		t.Fatalf("byte budget = %d, want 32KiB", codexBootstrapMaxBufferedBytes)
+ 	}
+ }
+ 
+diff --git a/internal/runtime/executor/codex_websockets_connection.go b/internal/runtime/executor/codex_websockets_connection.go
+index 05d22e9..03c31a5 100644
+--- a/internal/runtime/executor/codex_websockets_connection.go
++++ b/internal/runtime/executor/codex_websockets_connection.go
+@@ -10,6 +10,7 @@ import (
+ 	"net/http"
+ 	"net/url"
+ 	"strings"
++	"sync"
+ 	"syscall"
+ 	"time"
+ 
+@@ -31,10 +32,13 @@ const (
+ 	codexResponsesWebsocketHandshakeTO     = 30 * time.Second
+ )
+ 
++var upstreamWebsocketWriteBufferPool sync.Pool
++
+ func (e *CodexWebsocketsExecutor) dialCodexWebsocket(ctx context.Context, auth *cliproxyauth.Auth, wsURL string, headers http.Header) (*websocket.Conn, *websocketConnectionCloser, *http.Response, error) {
+ 	dialer := newProxyAwareWebsocketDialer(ctx, e.cfg, auth)
+ 	dialer.HandshakeTimeout = codexResponsesWebsocketHandshakeTO
+-	dialer.EnableCompression = true
++	enabled := e.cfg != nil && e.cfg.Codex.WebsocketCompressionEnabled()
++	dialer.EnableCompression = enabled
+ 	if ctx == nil {
+ 		ctx = context.Background()
+ 	}
+@@ -44,7 +48,6 @@ func (e *CodexWebsocketsExecutor) dialCodexWebsocket(ctx context.Context, auth *
+ 	}
+ 	closer := newWebsocketConnectionCloser(conn)
+ 	if conn != nil {
+-		enabled := e.cfg == nil || e.cfg.Codex.WebsocketCompressionEnabled()
+ 		conn.EnableWriteCompression(enabled)
+ 		if enabled {
+ 			// DefaultCompression avoids the fast flate tail path; configuration remains an escape hatch.
+@@ -247,7 +250,10 @@ func newProxyAwareWebsocketDialer(ctx context.Context, cfg *config.Config, auth
+ 	dialer := &websocket.Dialer{
+ 		Proxy:             http.ProxyFromEnvironment,
+ 		HandshakeTimeout:  codexResponsesWebsocketHandshakeTO,
+-		EnableCompression: true,
++		ReadBufferSize:    2048,
++		WriteBufferSize:   2048,
++		WriteBufferPool:   &upstreamWebsocketWriteBufferPool,
++		EnableCompression: cfg != nil && cfg.Codex.WebsocketCompressionEnabled(),
+ 		NetDialContext: (&net.Dialer{
+ 			Timeout:   30 * time.Second,
+ 			KeepAlive: 30 * time.Second,
+diff --git a/internal/runtime/executor/codex_websockets_connection_test.go b/internal/runtime/executor/codex_websockets_connection_test.go
+index bf983ef..95a2cac 100644
+--- a/internal/runtime/executor/codex_websockets_connection_test.go
++++ b/internal/runtime/executor/codex_websockets_connection_test.go
+@@ -55,10 +55,10 @@ func TestWebsocketCompressionRoundTrip(t *testing.T) {
+ 			cfg  *config.Config
+ 			want bool
+ 		}{
+-			{name: "nil_config", want: true},
+-			{name: "default", cfg: &config.Config{}, want: true},
++			{name: "nil_config", want: false},
++			{name: "default", cfg: &config.Config{}, want: false},
+ 			{name: "enabled", cfg: &config.Config{Codex: config.CodexConfig{WebsocketCompression: &enabled}}, want: true},
+-			{name: "disabled", cfg: &config.Config{Codex: config.CodexConfig{WebsocketCompression: &disabled}}},
++			{name: "disabled", cfg: &config.Config{Codex: config.CodexConfig{WebsocketCompression: &disabled}}, want: false},
+ 		} {
+ 			t.Run(provider+"/"+tc.name, func(t *testing.T) {
+ 				firstByte := make(chan byte, 1)
+@@ -102,8 +102,9 @@ func TestWebsocketCompressionRoundTrip(t *testing.T) {
+ 						log.Errorf("close compression test client websocket: %v", errClose)
+ 					}
+ 				}()
+-				if !strings.Contains(response.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate") {
+-					t.Fatal("compression was not negotiated")
++				negotiated := strings.Contains(response.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate")
++				if negotiated != tc.want {
++					t.Fatalf("compression negotiated = %v, want %v", negotiated, tc.want)
+ 				}
+ 				payload := make([]byte, 96*1024)
+ 				random := rand.New(rand.NewSource(6905))
+diff --git a/internal/runtime/executor/codex_websockets_duplex.go b/internal/runtime/executor/codex_websockets_duplex.go
+index 29cd156..f3bb2ac 100644
+--- a/internal/runtime/executor/codex_websockets_duplex.go
++++ b/internal/runtime/executor/codex_websockets_duplex.go
+@@ -81,6 +81,33 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
+ 	responseSettings := make(map[string]*codexWebsocketPrepared)
+ 	steeringSettings := make(map[string]*codexWebsocketPrepared)
+ 	var responseOrder []string
++	var lastSharedInstructions *string
++	internInstructionsLocked := func(raw string) *string {
++		if raw == "" {
++			return nil
++		}
++		if lastSharedInstructions != nil && *lastSharedInstructions == raw {
++			return lastSharedInstructions
++		}
++		s := strings.Clone(raw)
++		lastSharedInstructions = &s
++		return lastSharedInstructions
++	}
++	getInstructionsRaw := func(target *codexWebsocketPrepared) (string, bool) {
++		if target == nil {
++			return "", false
++		}
++		if target.sharedInstructions != nil && *target.sharedInstructions != "" {
++			return *target.sharedInstructions, true
++		}
++		if inst := ojson.GetBytesNoCopy(target.clientBody, "instructions"); inst.Exists() {
++			return inst.Raw, true
++		}
++		if inst := ojson.GetBytesNoCopy(target.originalPayload, "instructions"); inst.Exists() {
++			return inst.Raw, true
++		}
++		return "", false
++	}
+ 	firstResponse := true
+ 	responseActive := false
+ 	terminalDeliveryPending := false
+@@ -93,7 +120,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
+ 		}
+ 		responseSettings[id] = snapshot
+ 		responseOrder = append(responseOrder, id)
+-		if len(responseOrder) > 16 {
++		if len(responseOrder) > 2 {
+ 			delete(responseSettings, responseOrder[0])
+ 			responseOrder = responseOrder[1:]
+ 		}
+@@ -411,21 +438,16 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
+ 				if targetSettings == nil {
+ 					targetSettings = initial
+ 				}
+-				var inst ojson.Result
++				var instRaw string
++				var hasInst bool
+ 				if targetSettings != nil {
+-					inst = ojson.GetBytesNoCopy(targetSettings.clientBody, "instructions")
+-					if !inst.Exists() {
+-						inst = ojson.GetBytesNoCopy(targetSettings.originalPayload, "instructions")
+-					}
++					instRaw, hasInst = getInstructionsRaw(targetSettings)
+ 				}
+-				if !inst.Exists() && initial != nil {
+-					inst = ojson.GetBytesNoCopy(initial.clientBody, "instructions")
+-					if !inst.Exists() {
+-						inst = ojson.GetBytesNoCopy(initial.originalPayload, "instructions")
+-					}
++				if !hasInst && initial != nil {
++					instRaw, hasInst = getInstructionsRaw(initial)
+ 				}
+-				if inst.Exists() {
+-					_ = createDoc.SetRawBytes("instructions", []byte(inst.Raw))
++				if hasInst {
++					_ = createDoc.SetRawBytes("instructions", []byte(instRaw))
+ 				}
+ 			}
+ 			if hasLocalCompactionParent {
+@@ -437,21 +459,16 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
+ 					if targetSettings == nil {
+ 						targetSettings = initial
+ 					}
+-					var inst ojson.Result
++					var instRaw string
++					var hasInst bool
+ 					if targetSettings != nil {
+-						inst = ojson.GetBytesNoCopy(targetSettings.clientBody, "instructions")
+-						if !inst.Exists() {
+-							inst = ojson.GetBytesNoCopy(targetSettings.originalPayload, "instructions")
+-						}
++						instRaw, hasInst = getInstructionsRaw(targetSettings)
+ 					}
+-					if !inst.Exists() && initial != nil {
+-						inst = ojson.GetBytesNoCopy(initial.clientBody, "instructions")
+-						if !inst.Exists() {
+-							inst = ojson.GetBytesNoCopy(initial.originalPayload, "instructions")
+-						}
++					if !hasInst && initial != nil {
++						instRaw, hasInst = getInstructionsRaw(initial)
+ 					}
+-					if inst.Exists() {
+-						_ = createDoc.SetRawBytes("instructions", []byte(inst.Raw))
++					if hasInst {
++						_ = createDoc.SetRawBytes("instructions", []byte(instRaw))
+ 					}
+ 				}
+ 				existingInput := createDoc.Get("input")
+@@ -514,23 +531,25 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
+ 				if reasoning := ojson.GetBytesNoCopy(nextReq.Payload, "reasoning"); reasoning.Exists() {
+ 					_ = snapshotDoc.SetRawBytes("reasoning", []byte(reasoning.Raw))
+ 				}
++				var sharedInst *string
+ 				if inst := ojson.GetBytesNoCopy(nextReq.Payload, "instructions"); inst.Exists() {
+-					_ = snapshotDoc.SetRawBytes("instructions", []byte(inst.Raw))
++					metadataMu.Lock()
++					sharedInst = internInstructionsLocked(inst.Raw)
++					metadataMu.Unlock()
+ 				} else if initial != nil {
+-					initInst := ojson.GetBytesNoCopy(initial.clientBody, "instructions")
+-					if !initInst.Exists() {
+-						initInst = ojson.GetBytesNoCopy(initial.originalPayload, "instructions")
+-					}
+-					if initInst.Exists() {
+-						_ = snapshotDoc.SetRawBytes("instructions", []byte(initInst.Raw))
++					if initRaw, okInst := getInstructionsRaw(initial); okInst {
++						metadataMu.Lock()
++						sharedInst = internInstructionsLocked(initRaw)
++						metadataMu.Unlock()
+ 					}
+ 				}
+ 				if serviceTier := ojson.GetBytesNoCopy(nextReq.Payload, "service_tier"); serviceTier.Exists() {
+ 					_ = snapshotDoc.SetRawBytes("service_tier", []byte(serviceTier.Raw))
+ 				}
+ 				compactionSettings := &codexWebsocketPrepared{
+-					to:         sdktranslator.FromString("codex"),
+-					clientBody: snapshotDoc.Bytes(),
++					to:                 sdktranslator.FromString("codex"),
++					clientBody:         snapshotDoc.Bytes(),
++					sharedInstructions: sharedInst,
+ 				}
+ 				metadataMu.Lock()
+ 				localCompactionDeliveredAny = false
+@@ -585,7 +604,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
+ 					storeResponseSettingsLocked(compactedRespID, compactionSettings)
+ 					localCompactionItems[compactedRespID] = compactedItemRaw
+ 					localCompactionOrder = append(localCompactionOrder, compactedRespID)
+-					if len(localCompactionOrder) > 16 {
++					if len(localCompactionOrder) > 4 {
+ 						delete(localCompactionItems, localCompactionOrder[0])
+ 						localCompactionOrder = localCompactionOrder[1:]
+ 					}
+@@ -620,7 +639,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
+ 			}
+ 			payload = frameCodexWebsocketRequestBody(prepared.clientBody)
+ 			metadataMu.Lock()
+-			if len(pending) >= 16 {
++			if len(pending) >= 4 {
+ 				metadataMu.Unlock()
+ 				fail(fmt.Errorf("too many outstanding response.create requests"))
+ 				return false
+@@ -783,7 +802,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
+ 							return
+ 						}
+ 					} else {
+-						if len(pendingCreates) >= 16 {
++						if len(pendingCreates) >= 4 {
+ 							fail(fmt.Errorf("too many outstanding response.create requests"))
+ 							return
+ 						}
+@@ -949,6 +968,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
+ 				responseID = createdResponseID
+ 				latestTurnResponseID = createdResponseID
+ 				// Retain response settings, not request history or authorization headers.
++				// Deduplicate instructions via a shared immutable pointer instead of copying
++				// the full system prompt into every retained snapshot.
+ 				// In-flight steering pins its parent's settings independently of this window.
+ 				snapshot := *current
+ 				snapshot.originalPayload, snapshot.wsHeaders = nil, nil
+@@ -956,8 +977,10 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
+ 				if reasoning := ojson.GetBytesNoCopy(current.clientBody, "reasoning"); reasoning.Exists() {
+ 					_ = snapshotDoc.SetRawBytes("reasoning", []byte(reasoning.Raw))
+ 				}
+-				if inst := ojson.GetBytesNoCopy(current.clientBody, "instructions"); inst.Exists() {
+-					_ = snapshotDoc.SetRawBytes("instructions", []byte(inst.Raw))
++				if current.sharedInstructions != nil {
++					snapshot.sharedInstructions = current.sharedInstructions
++				} else if inst := ojson.GetBytesNoCopy(current.clientBody, "instructions"); inst.Exists() {
++					snapshot.sharedInstructions = internInstructionsLocked(inst.Raw)
+ 				}
+ 				if serviceTier := ojson.GetBytesNoCopy(current.clientBody, "service_tier"); serviceTier.Exists() {
+ 					_ = snapshotDoc.SetRawBytes("service_tier", []byte(serviceTier.Raw))
+diff --git a/internal/runtime/executor/codex_websockets_executor.go b/internal/runtime/executor/codex_websockets_executor.go
+index 199bb2d..207173e 100644
+--- a/internal/runtime/executor/codex_websockets_executor.go
++++ b/internal/runtime/executor/codex_websockets_executor.go
+@@ -142,6 +142,10 @@ func (e *CodexAutoExecutor) UpstreamDisconnectChan(sessionID string) <-chan erro
+ 	return e.wsExec.UpstreamDisconnectChan(sessionID)
+ }
+ 
++// LazyUpstreamDisconnect signals that upstream disconnect watching should only be
++// subscribed once a Codex upstream WebSocket turn actually starts for the session.
++func (e *CodexAutoExecutor) LazyUpstreamDisconnect() bool { return true }
++
+ func codexWebsocketsEnabled(auth *cliproxyauth.Auth) bool {
+ 	if auth == nil {
+ 		return false
+diff --git a/internal/runtime/executor/codex_websockets_session.go b/internal/runtime/executor/codex_websockets_session.go
+index e0a6340..8c391d9 100644
+--- a/internal/runtime/executor/codex_websockets_session.go
++++ b/internal/runtime/executor/codex_websockets_session.go
+@@ -82,8 +82,9 @@ type codexWebsocketSession struct {
+ 	terminalConn *websocket.Conn
+ 	terminalErr  error
+ 
+-	responseStateConn   *websocket.Conn
+-	terminalResponseIDs map[string]struct{}
++	responseStateConn     *websocket.Conn
++	terminalResponseIDs   map[string]struct{}
++	terminalResponseOrder []string
+ 	// activeResponseID is the newest response known to run, or to have run,
+ 	// on responseStateConn. The read loop sets it on response.created and on
+ 	// the terminal event of that same response, before the payload is
+@@ -145,7 +146,7 @@ func (s *codexWebsocketSession) activate(conn *websocket.Conn) chan codexWebsock
+ 	if s == nil || conn == nil {
+ 		return nil
+ 	}
+-	ch := make(chan codexWebsocketRead, 4096)
++	ch := make(chan codexWebsocketRead, 16)
+ 	s.activeMu.Lock()
+ 	defer s.activeMu.Unlock()
+ 	if s.terminalConn == conn && s.terminalErr != nil {
+@@ -167,6 +168,7 @@ func (s *codexWebsocketSession) resetTerminalError(conn *websocket.Conn) {
+ 	if s.responseStateConn != conn {
+ 		s.responseStateConn = conn
+ 		s.terminalResponseIDs = make(map[string]struct{})
++		s.terminalResponseOrder = s.terminalResponseOrder[:0]
+ 	}
+ 	s.activeMu.Unlock()
+ }
+@@ -705,6 +707,10 @@ func (e *CodexWebsocketsExecutor) UpstreamDisconnectChan(sessionID string) <-cha
+ 	return sess.upstreamDisconnectCh
+ }
+ 
++// LazyUpstreamDisconnect signals that upstream disconnect watching should only be
++// subscribed once a Codex upstream WebSocket turn actually starts for the session.
++func (e *CodexWebsocketsExecutor) LazyUpstreamDisconnect() bool { return true }
++
+ func (e *CodexWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *cliproxyauth.Auth, sess *codexWebsocketSession, authID string, wsURL string, headers http.Header) (*websocket.Conn, *websocketConnectionCloser, *http.Response, error) {
+ 	return e.ensureUpstreamConnWithSIWC(ctx, auth, sess, authID, wsURL, headers, codexWebsocketRequestUsesSIWC(ctx, auth, headers))
+ }
+@@ -890,9 +896,17 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession,
+ 							terminalID = sess.activeResponseID
+ 						}
+ 						if terminalID != "" && eventType != "error" {
+-							// Match the pre-existing terminal-ID recording,
+-							// which never covered error events.
+-							sess.terminalResponseIDs[terminalID] = struct{}{}
++							// Match the pre-existing terminal-ID recording, bounded to 32 entries.
++							if _, exists := sess.terminalResponseIDs[terminalID]; !exists {
++								if len(sess.terminalResponseOrder) >= 32 {
++									evictID := sess.terminalResponseOrder[0]
++									sess.terminalResponseOrder[0] = ""
++									sess.terminalResponseOrder = sess.terminalResponseOrder[1:]
++									delete(sess.terminalResponseIDs, evictID)
++								}
++								sess.terminalResponseIDs[terminalID] = struct{}{}
++								sess.terminalResponseOrder = append(sess.terminalResponseOrder, terminalID)
++							}
+ 						}
+ 						if terminalID != "" && sess.activeResponseID == terminalID {
+ 							sess.activeResponseTerminal = true
+diff --git a/internal/runtime/executor/codex_websockets_stream.go b/internal/runtime/executor/codex_websockets_stream.go
+index bf258b7..29d7e5a 100644
+--- a/internal/runtime/executor/codex_websockets_stream.go
++++ b/internal/runtime/executor/codex_websockets_stream.go
+@@ -328,6 +328,10 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
+ 	// loop skips, so a peer that only sends frames the loop ignores cannot keep the window open.
+ 	bufferedFrames := 0
+ 	bufferedBytes := 0
++	reservedGlobalBootstrapBytes := 0
++	defer func() {
++		releaseCodexBootstrapBytes(reservedGlobalBootstrapBytes)
++	}()
+ 	var initialChunks [][]byte
+ 	immediateTerminal := false
+ 	immediateIncomplete := false
+@@ -573,8 +577,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
+ 				for i := range currentChunks {
+ 					frameBytes += len(currentChunks[i])
+ 				}
+-				if bufferedBytes+frameBytes <= codexBootstrapMaxBufferedBytes {
++				if bufferedBytes+frameBytes <= codexBootstrapMaxBufferedBytes && tryReserveCodexBootstrapBytes(frameBytes) {
+ 					bufferedBytes += frameBytes
++					reservedGlobalBootstrapBytes += frameBytes
+ 					bufferedChunks = append(bufferedChunks, currentChunks...)
+ 					continue
+ 				}
+@@ -870,6 +875,7 @@ type codexWebsocketPrepared struct {
+ 	preserveNativeOutput bool
+ 	originalPayload      []byte
+ 	clientBody           []byte
++	sharedInstructions   *string
+ 	upstreamModel        string
+ 	wsURL                string
+ 	wsHeaders            http.Header
+diff --git a/internal/runtime/executor/xai_websockets_executor.go b/internal/runtime/executor/xai_websockets_executor.go
+index 09943aa..9ba7d80 100644
+--- a/internal/runtime/executor/xai_websockets_executor.go
++++ b/internal/runtime/executor/xai_websockets_executor.go
+@@ -1180,7 +1180,8 @@ func (e *XAIWebsocketsExecutor) prepareResponsesWebsocketRequestDoc(ctx context.
+ func (e *XAIWebsocketsExecutor) dialXAIWebsocket(ctx context.Context, auth *cliproxyauth.Auth, wsURL string, headers http.Header) (*websocket.Conn, *websocketConnectionCloser, *http.Response, error) {
+ 	dialer := newProxyAwareWebsocketDialer(ctx, e.cfg, auth)
+ 	dialer.HandshakeTimeout = codexResponsesWebsocketHandshakeTO
+-	dialer.EnableCompression = true
++	enabled := e.cfg != nil && e.cfg.Codex.WebsocketCompressionEnabled()
++	dialer.EnableCompression = enabled
+ 	if ctx == nil {
+ 		ctx = context.Background()
+ 	}
+@@ -1190,7 +1191,6 @@ func (e *XAIWebsocketsExecutor) dialXAIWebsocket(ctx context.Context, auth *clip
+ 	}
+ 	closer := newWebsocketConnectionCloser(conn)
+ 	if conn != nil {
+-		enabled := e.cfg == nil || e.cfg.Codex.WebsocketCompressionEnabled()
+ 		conn.EnableWriteCompression(enabled)
+ 		if enabled {
+ 			// Match Codex's stable flate level and shared compression escape hatch.
+@@ -1235,6 +1235,10 @@ func (e *XAIWebsocketsExecutor) UpstreamDisconnectChan(sessionID string) <-chan
+ 	return sess.upstreamDisconnectCh
+ }
+ 
++// LazyUpstreamDisconnect signals that upstream disconnect watching should only be
++// subscribed once an xAI upstream WebSocket turn actually starts for the session.
++func (e *XAIWebsocketsExecutor) LazyUpstreamDisconnect() bool { return true }
++
+ func (e *XAIWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *cliproxyauth.Auth, sess *codexWebsocketSession, authID string, wsURL string, headers http.Header) (*websocket.Conn, *websocketConnectionCloser, *http.Response, error) {
+ 	if sess == nil {
+ 		return e.dialXAIWebsocket(ctx, auth, wsURL, headers)
+@@ -1949,6 +1953,10 @@ func (e *XAIAutoExecutor) UpstreamDisconnectChan(sessionID string) <-chan error
+ 	return e.wsExec.UpstreamDisconnectChan(sessionID)
+ }
+ 
++// LazyUpstreamDisconnect signals that upstream disconnect watching should only be
++// subscribed once an xAI upstream WebSocket turn actually starts for the session.
++func (e *XAIAutoExecutor) LazyUpstreamDisconnect() bool { return true }
++
+ func xaiWebsocketsEnabled(auth *cliproxyauth.Auth) bool {
+ 	if auth == nil {
+ 		return false
+diff --git a/sdk/api/handlers/openai/openai_responses_websocket.go b/sdk/api/handlers/openai/openai_responses_websocket.go
+index 125f204..fe4d21f 100644
+--- a/sdk/api/handlers/openai/openai_responses_websocket.go
++++ b/sdk/api/handlers/openai/openai_responses_websocket.go
+@@ -50,7 +50,7 @@ const (
+ var responsesWebsocketCompressionEnabled atomic.Bool
+ 
+ func init() {
+-	responsesWebsocketCompressionEnabled.Store(true)
++	responsesWebsocketCompressionEnabled.Store(false)
+ }
+ 
+ // SetResponsesWebsocketCompressionEnabled controls compression for future upgrades.
+@@ -58,9 +58,12 @@ func SetResponsesWebsocketCompressionEnabled(enabled bool) {
+ 	responsesWebsocketCompressionEnabled.Store(enabled)
+ }
+ 
++var responsesWebsocketWriteBufferPool sync.Pool
++
+ var responsesWebsocketUpgrader = websocket.Upgrader{
+-	ReadBufferSize:  4096,
+-	WriteBufferSize: 4096,
++	ReadBufferSize:  2048,
++	WriteBufferSize: 2048,
++	WriteBufferPool: &responsesWebsocketWriteBufferPool,
+ 	CheckOrigin: func(r *http.Request) bool {
+ 		return true
+ 	},
+@@ -479,41 +482,84 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+ 
+ 	wsDone := make(chan struct{})
+ 	var disconnectWg sync.WaitGroup
++	var disconnectSubMu sync.Mutex
++	var watchedCodexDisconnect, watchedXAIDisconnect bool
+ 	var recordedDisconnectErr atomic.Pointer[interfaces.ErrorMessage]
+ 	var codexDuplexStream atomic.Bool
+ 
+-	if h != nil && h.AuthManager != nil {
++	// Lazily register upstream disconnect watchers only for the active WS provider
++	// so Codex sessions never instantiate an unused xaiWebsocketSession or extra goroutine.
++	ensureDisconnectWatcher := func(provider string) {
++		if h == nil || h.AuthManager == nil {
++			return
++		}
++		provider = strings.ToLower(strings.TrimSpace(provider))
++		if provider != "codex" && provider != "xai" {
++			return
++		}
++		disconnectSubMu.Lock()
++		if (provider == "codex" && watchedCodexDisconnect) || (provider == "xai" && watchedXAIDisconnect) {
++			disconnectSubMu.Unlock()
++			return
++		}
++		select {
++		case <-wsDone:
++			disconnectSubMu.Unlock()
++			return
++		default:
++		}
++		if provider == "codex" {
++			watchedCodexDisconnect = true
++		} else {
++			watchedXAIDisconnect = true
++		}
++		disconnectSubMu.Unlock()
++
+ 		type upstreamDisconnectSubscriber interface {
+ 			UpstreamDisconnectChan(sessionID string) <-chan error
+ 		}
++		exec, ok := h.AuthManager.Executor(provider)
++		if !ok || exec == nil {
++			return
++		}
++		subscriber, ok := exec.(upstreamDisconnectSubscriber)
++		if !ok || subscriber == nil {
++			return
++		}
++		disconnectCh := subscriber.UpstreamDisconnectChan(passthroughSessionID)
++		if disconnectCh == nil {
++			return
++		}
++		disconnectWg.Add(1)
++		go func(prov string, ch <-chan error) {
++			defer disconnectWg.Done()
++			select {
++			case <-wsDone:
++				return
++			case disconnectErr := <-ch:
++				if prov == "codex" && codexDuplexStream.Load() {
++					return
++				}
++				if writer.closeForUpstreamDisconnect(disconnectErr, wsTimelineLog) && disconnectErr != nil {
++					recordedDisconnectErr.CompareAndSwap(nil, handlers.ExecutionErrorMessage(disconnectErr))
++				}
++			}
++		}(provider, disconnectCh)
++	}
++
++	if h != nil && h.AuthManager != nil {
++		type lazyUpstreamDisconnectSubscriber interface {
++			LazyUpstreamDisconnect() bool
++		}
+ 		for _, provider := range []string{"codex", "xai"} {
+ 			exec, ok := h.AuthManager.Executor(provider)
+ 			if !ok || exec == nil {
+ 				continue
+ 			}
+-			if subscriber, ok := exec.(upstreamDisconnectSubscriber); ok && subscriber != nil {
+-				disconnectCh := subscriber.UpstreamDisconnectChan(passthroughSessionID)
+-				if disconnectCh != nil {
+-					disconnectWg.Add(1)
+-					go func() {
+-						defer disconnectWg.Done()
+-						select {
+-						case <-wsDone:
+-							return
+-						case disconnectErr := <-disconnectCh:
+-							if provider == "codex" && codexDuplexStream.Load() {
+-								// Only the selected credential's duplex stream owns closure:
+-								// drain its acknowledgements and pending events in order.
+-								// OAuth-only steering still leaves API keys in normal mode.
+-								return
+-							}
+-							if writer.closeForUpstreamDisconnect(disconnectErr, wsTimelineLog) && disconnectErr != nil {
+-								recordedDisconnectErr.CompareAndSwap(nil, handlers.ExecutionErrorMessage(disconnectErr))
+-							}
+-						}
+-					}()
+-				}
++			if lazy, ok := exec.(lazyUpstreamDisconnectSubscriber); ok && lazy.LazyUpstreamDisconnect() {
++				continue
+ 			}
++			ensureDisconnectWatcher(provider)
+ 		}
+ 	}
+ 
+@@ -531,6 +577,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+ 			log.Infof("responses websocket: upstream execution session closed id=%s", passthroughSessionID)
+ 		}
+ 		close(wsDone)
++		disconnectSubMu.Lock()
++		disconnectSubMu.Unlock()
+ 		cancelSocket(nil)
+ 		_, _ = writer.closeWithoutError()
+ 		if errClose := conn.Close(); errClose != nil && !isWebsocketConnectionClosedError(errClose) {
+@@ -985,6 +1033,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+ 				return
+ 			}
+ 			attemptedUpstreamMode = upstreamModeForAuth(selectedAuth)
++			if attemptedUpstreamMode == responsesWebsocketUpstreamModeWS {
++				ensureDisconnectWatcher(selectedAuth.Provider)
++			}
+ 			codexDuplexStream.Store(duplexInput != nil && attemptedUpstreamMode == responsesWebsocketUpstreamModeWS && strings.EqualFold(strings.TrimSpace(selectedAuth.Provider), "codex"))
+ 			preserveNativeOutput.Store(nativeRequest && strings.EqualFold(strings.TrimSpace(selectedAuth.Provider), "codex"))
+ 		})
+diff --git a/sdk/api/handlers/openai/openai_responses_websocket_toolcall_repair.go b/sdk/api/handlers/openai/openai_responses_websocket_toolcall_repair.go
+index 77aff3c..3d4e71c 100644
+--- a/sdk/api/handlers/openai/openai_responses_websocket_toolcall_repair.go
++++ b/sdk/api/handlers/openai/openai_responses_websocket_toolcall_repair.go
+@@ -13,26 +13,55 @@ import (
+ )
+ 
+ const (
+-	websocketToolOutputCacheMaxPerSession = 256
+-	websocketToolOutputCacheTTL           = 30 * time.Minute
++	websocketToolOutputCacheMaxPerSession      = 256
++	websocketToolOutputCacheMaxBytesPerSession = 128 << 10
++	websocketToolOutputCacheMaxGlobalBytes     = 256 << 20
++	websocketToolOutputCacheShards             = 64
++	websocketToolOutputCacheTTL                = 30 * time.Minute
+ )
+ 
+-var defaultWebsocketToolOutputCache = newWebsocketToolOutputCache(0, websocketToolOutputCacheMaxPerSession)
+-var defaultWebsocketToolCallCache = newWebsocketToolOutputCache(0, websocketToolOutputCacheMaxPerSession)
++var defaultWebsocketToolOutputCache = newWebsocketToolOutputCache(websocketToolOutputCacheTTL, websocketToolOutputCacheMaxPerSession)
++var defaultWebsocketToolCallCache = newWebsocketToolOutputCache(websocketToolOutputCacheTTL, websocketToolOutputCacheMaxPerSession)
+ var defaultWebsocketToolSessionRefs = newWebsocketToolSessionRefCounter()
+-var defaultWebsocketToolCacheTransactionMu sync.RWMutex
++var defaultWebsocketToolCacheTransactionMu [websocketToolOutputCacheShards]sync.RWMutex
++
++func websocketToolCacheShardIndex(sessionKey string) uint64 {
++	var h uint64 = 14695981039346656037
++	for i := 0; i < len(sessionKey); i++ {
++		h ^= uint64(sessionKey[i])
++		h *= 1099511628211
++	}
++	return h & (websocketToolOutputCacheShards - 1)
++}
++
++func websocketToolTransactionMuFor(sessionKey string) *sync.RWMutex {
++	return &defaultWebsocketToolCacheTransactionMu[websocketToolCacheShardIndex(strings.TrimSpace(sessionKey))]
++}
+ 
+ type websocketToolOutputCache struct {
+-	mu            sync.Mutex
+-	ttl           time.Duration
+-	maxPerSession int
+-	sessions      map[string]*websocketToolOutputSession
++	ttl             time.Duration
++	maxPerSession   int
++	maxSessionBytes int
++	maxShardBytes   int64
++	shards          [websocketToolOutputCacheShards]websocketToolOutputShard
++}
++
++type websocketToolOutputShard struct {
++	mu         sync.Mutex
++	sessions   map[string]*websocketToolOutputSession
++	lruHead    *websocketToolOutputSession
++	lruTail    *websocketToolOutputSession
++	totalBytes int64
+ }
+ 
+ type websocketToolOutputSession struct {
++	key      string
+ 	lastSeen time.Time
+ 	outputs  map[string]json.RawMessage
+ 	order    []string
++	bytes    int
++	prev     *websocketToolOutputSession
++	next     *websocketToolOutputSession
+ }
+ 
+ type responsesWebsocketToolCacheTurn struct {
+@@ -51,9 +80,56 @@ func newWebsocketToolOutputCache(ttl time.Duration, maxPerSession int) *websocke
+ 		maxPerSession = websocketToolOutputCacheMaxPerSession
+ 	}
+ 	return &websocketToolOutputCache{
+-		ttl:           ttl,
+-		maxPerSession: maxPerSession,
+-		sessions:      make(map[string]*websocketToolOutputSession),
++		ttl:             ttl,
++		maxPerSession:   maxPerSession,
++		maxSessionBytes: websocketToolOutputCacheMaxBytesPerSession,
++		maxShardBytes:   websocketToolOutputCacheMaxGlobalBytes / websocketToolOutputCacheShards,
++	}
++}
++
++func (s *websocketToolOutputShard) linkTailLocked(sess *websocketToolOutputSession) {
++	sess.prev = s.lruTail
++	sess.next = nil
++	if s.lruTail != nil {
++		s.lruTail.next = sess
++	} else {
++		s.lruHead = sess
++	}
++	s.lruTail = sess
++}
++
++func (s *websocketToolOutputShard) unlinkLocked(sess *websocketToolOutputSession) {
++	if sess.prev != nil {
++		sess.prev.next = sess.next
++	} else if s.lruHead == sess {
++		s.lruHead = sess.next
++	}
++	if sess.next != nil {
++		sess.next.prev = sess.prev
++	} else if s.lruTail == sess {
++		s.lruTail = sess.prev
++	}
++	sess.prev = nil
++	sess.next = nil
++}
++
++func (s *websocketToolOutputShard) moveToTailLocked(sess *websocketToolOutputSession) {
++	if s.lruTail == sess {
++		return
++	}
++	s.unlinkLocked(sess)
++	s.linkTailLocked(sess)
++}
++
++func (s *websocketToolOutputShard) removeSessionLocked(sess *websocketToolOutputSession) {
++	if sess == nil {
++		return
++	}
++	s.unlinkLocked(sess)
++	delete(s.sessions, sess.key)
++	s.totalBytes -= int64(sess.bytes)
++	if s.totalBytes < 0 {
++		s.totalBytes = 0
+ 	}
+ }
+ 
+@@ -63,36 +139,70 @@ func (c *websocketToolOutputCache) record(sessionKey string, callID string, item
+ 	if sessionKey == "" || callID == "" || c == nil {
+ 		return
+ 	}
++	itemSize := len(callID) + len(item)
++	if c.maxSessionBytes > 0 && itemSize > c.maxSessionBytes {
++		return
++	}
+ 
+ 	now := time.Now()
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
++	shard := &c.shards[websocketToolCacheShardIndex(sessionKey)]
++	shard.mu.Lock()
++	defer shard.mu.Unlock()
+ 
+-	c.cleanupLocked(now)
++	c.cleanupShardLocked(shard, now)
+ 
+-	session, ok := c.sessions[sessionKey]
++	if shard.sessions == nil {
++		shard.sessions = make(map[string]*websocketToolOutputSession)
++	}
++	session, ok := shard.sessions[sessionKey]
+ 	if !ok || session == nil {
++		sessionKey = strings.Clone(sessionKey)
+ 		session = &websocketToolOutputSession{
++			key:      sessionKey,
+ 			lastSeen: now,
+ 			outputs:  make(map[string]json.RawMessage),
+ 		}
+-		c.sessions[sessionKey] = session
++		shard.sessions[sessionKey] = session
++		shard.linkTailLocked(session)
++	} else {
++		session.lastSeen = now
++		shard.moveToTailLocked(session)
+ 	}
+-	session.lastSeen = now
+ 
+-	if _, exists := session.outputs[callID]; !exists {
++	oldSize := 0
++	if prev, exists := session.outputs[callID]; exists {
++		oldSize = len(callID) + len(prev)
++	} else {
+ 		session.order = append(session.order, callID)
+ 	}
+ 	// Do not sanitize here: client-originated items also reach this method
+ 	// (repair first pass, turn commit) and must round-trip unchanged.
+ 	// Upstream items are sanitized at their recording entry points.
+ 	session.outputs[callID] = append(json.RawMessage(nil), item...)
++	delta := itemSize - oldSize
++	session.bytes += delta
++	shard.totalBytes += int64(delta)
+ 
+-	for len(session.order) > c.maxPerSession {
++	for len(session.order) > c.maxPerSession || (c.maxSessionBytes > 0 && session.bytes > c.maxSessionBytes && len(session.order) > 1) {
+ 		evict := session.order[0]
+ 		session.order[0] = ""
+ 		session.order = session.order[1:]
+-		delete(session.outputs, evict)
++		if evicted, exists := session.outputs[evict]; exists {
++			evictSize := len(evict) + len(evicted)
++			session.bytes -= evictSize
++			shard.totalBytes -= int64(evictSize)
++			delete(session.outputs, evict)
++		}
++	}
++	if session.bytes < 0 {
++		session.bytes = 0
++	}
++	if shard.totalBytes < 0 {
++		shard.totalBytes = 0
++	}
++
++	for c.maxShardBytes > 0 && shard.totalBytes > c.maxShardBytes && shard.lruHead != nil && shard.lruHead != session {
++		shard.removeSessionLocked(shard.lruHead)
+ 	}
+ }
+ 
+@@ -104,16 +214,18 @@ func (c *websocketToolOutputCache) get(sessionKey string, callID string) (json.R
+ 	}
+ 
+ 	now := time.Now()
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
++	shard := &c.shards[websocketToolCacheShardIndex(sessionKey)]
++	shard.mu.Lock()
++	defer shard.mu.Unlock()
+ 
+-	c.cleanupLocked(now)
++	c.cleanupShardLocked(shard, now)
+ 
+-	session, ok := c.sessions[sessionKey]
++	session, ok := shard.sessions[sessionKey]
+ 	if !ok || session == nil {
+ 		return nil, false
+ 	}
+ 	session.lastSeen = now
++	shard.moveToTailLocked(session)
+ 	item, ok := session.outputs[callID]
+ 	if !ok || len(item) == 0 {
+ 		return nil, false
+@@ -121,19 +233,12 @@ func (c *websocketToolOutputCache) get(sessionKey string, callID string) (json.R
+ 	return append(json.RawMessage(nil), item...), true
+ }
+ 
+-func (c *websocketToolOutputCache) cleanupLocked(now time.Time) {
+-	if c == nil || c.ttl <= 0 {
++func (c *websocketToolOutputCache) cleanupShardLocked(shard *websocketToolOutputShard, now time.Time) {
++	if c == nil || c.ttl <= 0 || shard == nil {
+ 		return
+ 	}
+-
+-	for key, session := range c.sessions {
+-		if session == nil {
+-			delete(c.sessions, key)
+-			continue
+-		}
+-		if now.Sub(session.lastSeen) > c.ttl {
+-			delete(c.sessions, key)
+-		}
++	for shard.lruHead != nil && now.Sub(shard.lruHead.lastSeen) > c.ttl {
++		shard.removeSessionLocked(shard.lruHead)
+ 	}
+ }
+ 
+@@ -143,10 +248,13 @@ func (c *websocketToolOutputCache) deleteSession(sessionKey string) {
+ 		return
+ 	}
+ 
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
++	shard := &c.shards[websocketToolCacheShardIndex(sessionKey)]
++	shard.mu.Lock()
++	defer shard.mu.Unlock()
+ 
+-	delete(c.sessions, sessionKey)
++	if session, ok := shard.sessions[sessionKey]; ok {
++		shard.removeSessionLocked(session)
++	}
+ }
+ 
+ func websocketDownstreamSessionKey(req *http.Request) string {
+@@ -170,13 +278,17 @@ func websocketDownstreamSessionKey(req *http.Request) string {
+ 	return ""
+ }
+ 
+-type websocketToolSessionRefCounter struct {
++type websocketToolSessionRefShard struct {
+ 	mu     sync.Mutex
+ 	counts map[string]int
+ }
+ 
++type websocketToolSessionRefCounter struct {
++	shards [websocketToolOutputCacheShards]websocketToolSessionRefShard
++}
++
+ func newWebsocketToolSessionRefCounter() *websocketToolSessionRefCounter {
+-	return &websocketToolSessionRefCounter{counts: make(map[string]int)}
++	return &websocketToolSessionRefCounter{}
+ }
+ 
+ func (c *websocketToolSessionRefCounter) acquire(sessionKey string) {
+@@ -185,10 +297,14 @@ func (c *websocketToolSessionRefCounter) acquire(sessionKey string) {
+ 		return
+ 	}
+ 
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
++	shard := &c.shards[websocketToolCacheShardIndex(sessionKey)]
++	shard.mu.Lock()
++	defer shard.mu.Unlock()
+ 
+-	c.counts[sessionKey]++
++	if shard.counts == nil {
++		shard.counts = make(map[string]int)
++	}
++	shard.counts[sessionKey]++
+ }
+ 
+ func (c *websocketToolSessionRefCounter) release(sessionKey string) bool {
+@@ -197,21 +313,23 @@ func (c *websocketToolSessionRefCounter) release(sessionKey string) bool {
+ 		return false
+ 	}
+ 
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
++	shard := &c.shards[websocketToolCacheShardIndex(sessionKey)]
++	shard.mu.Lock()
++	defer shard.mu.Unlock()
+ 
+-	count := c.counts[sessionKey]
++	count := shard.counts[sessionKey]
+ 	if count <= 1 {
+-		delete(c.counts, sessionKey)
++		delete(shard.counts, sessionKey)
+ 		return true
+ 	}
+-	c.counts[sessionKey] = count - 1
++	shard.counts[sessionKey] = count - 1
+ 	return false
+ }
+ 
+ func retainResponsesWebsocketToolCaches(sessionKey string) {
+-	defaultWebsocketToolCacheTransactionMu.Lock()
+-	defer defaultWebsocketToolCacheTransactionMu.Unlock()
++	mu := websocketToolTransactionMuFor(sessionKey)
++	mu.Lock()
++	defer mu.Unlock()
+ 	if defaultWebsocketToolSessionRefs == nil {
+ 		return
+ 	}
+@@ -219,8 +337,9 @@ func retainResponsesWebsocketToolCaches(sessionKey string) {
+ }
+ 
+ func releaseResponsesWebsocketToolCaches(sessionKey string) {
+-	defaultWebsocketToolCacheTransactionMu.Lock()
+-	defer defaultWebsocketToolCacheTransactionMu.Unlock()
++	mu := websocketToolTransactionMuFor(sessionKey)
++	mu.Lock()
++	defer mu.Unlock()
+ 	if defaultWebsocketToolSessionRefs == nil {
+ 		return
+ 	}
+@@ -320,8 +439,9 @@ func (t *responsesWebsocketToolCacheTurn) commit() {
+ 	if t == nil || t.sessionKey == "" {
+ 		return
+ 	}
+-	defaultWebsocketToolCacheTransactionMu.Lock()
+-	defer defaultWebsocketToolCacheTransactionMu.Unlock()
++	mu := websocketToolTransactionMuFor(t.sessionKey)
++	mu.Lock()
++	defer mu.Unlock()
+ 	if defaultWebsocketToolOutputCache != nil {
+ 		for _, callID := range t.outputOrder {
+ 			defaultWebsocketToolOutputCache.record(t.sessionKey, callID, t.outputs[callID])
+@@ -339,15 +459,17 @@ func repairResponsesWebsocketToolCalls(sessionKey string, payload []byte) []byte
+ }
+ 
+ func repairResponsesWebsocketToolCallsWithoutRecording(sessionKey string, payload []byte) []byte {
+-	defaultWebsocketToolCacheTransactionMu.RLock()
+-	defer defaultWebsocketToolCacheTransactionMu.RUnlock()
++	mu := websocketToolTransactionMuFor(sessionKey)
++	mu.RLock()
++	defer mu.RUnlock()
+ 	return repairResponsesWebsocketToolCallsWithCachesMode(defaultWebsocketToolOutputCache, defaultWebsocketToolCallCache, sessionKey, payload, false, nil)
+ }
+ 
+ func prepareResponsesWebsocketFallbackTurn(sessionKey string, payload []byte) ([]byte, *responsesWebsocketToolCacheTurn) {
+ 	turn := newResponsesWebsocketToolCacheTurn(sessionKey)
+-	defaultWebsocketToolCacheTransactionMu.RLock()
+-	defer defaultWebsocketToolCacheTransactionMu.RUnlock()
++	mu := websocketToolTransactionMuFor(sessionKey)
++	mu.RLock()
++	defer mu.RUnlock()
+ 	payload = repairResponsesWebsocketToolCallsWithCachesMode(
+ 		defaultWebsocketToolOutputCache,
+ 		defaultWebsocketToolCallCache,
+diff --git a/sdk/cliproxy/auth/selector_guardian_affinity_test.go b/sdk/cliproxy/auth/selector_guardian_affinity_test.go
+index cf6cfb9..a210902 100644
+--- a/sdk/cliproxy/auth/selector_guardian_affinity_test.go
++++ b/sdk/cliproxy/auth/selector_guardian_affinity_test.go
+@@ -222,23 +222,14 @@ func TestSessionAffinityGuardianParentLifecycle(t *testing.T) {
+ 			guardianTestPick(t, selector, "codex", "parent-model", parentOpts, []*Auth{authB}, "auth-b")
+ 			parentKey := "codex::codex:main-thread::parent-model"
+ 
+-			selector.cache.mu.RLock()
+-			before := selector.cache.entries[parentKey].expiresAt
+-			selector.cache.mu.RUnlock()
++			before := selector.cache.expiresAtForTest(parentKey)
+ 			want := "auth-a"
+ 			switch action {
+ 			case "read_only":
+ 				want = "auth-b"
+ 			case "expired":
+ 				// Move the real binding into the past without depending on wall-clock sleeps.
+-				selector.cache.mu.Lock()
+-				entry := selector.cache.entries[parentKey]
+-				entry.expiresAt = time.Now().Add(-time.Hour)
+-				for _, alias := range entry.aliases {
+-					selector.cache.entries[alias] = entry
+-				}
+-				selector.cache.groups[entry.aliases[0]] = entry
+-				selector.cache.mu.Unlock()
++				selector.cache.expireGroupForTest(parentKey, time.Now().Add(-time.Hour))
+ 			case "invalidated":
+ 				selector.cache.Invalidate(parentKey)
+ 			case "auth_invalidated":
+@@ -246,9 +237,7 @@ func TestSessionAffinityGuardianParentLifecycle(t *testing.T) {
+ 			case "failed":
+ 				selector.OnResult(Result{AuthID: "auth-b", Success: false, Options: parentOpts})
+ 			case "evicted":
+-				selector.cache.mu.Lock()
+-				selector.cache.maxEntries = 1
+-				selector.cache.mu.Unlock()
++				selector.cache.setMaxEntriesForTest(1)
+ 				guardianTestPick(t, selector, "codex", "other-model", guardianTestOptions("unrelated", ""), []*Auth{authA}, "auth-a")
+ 			}
+ 
+@@ -258,9 +247,7 @@ func TestSessionAffinityGuardianParentLifecycle(t *testing.T) {
+ 				return
+ 			}
+ 			selector.OnResult(Result{AuthID: "auth-b", Success: true, Options: reviewOpts})
+-			selector.cache.mu.RLock()
+-			after := selector.cache.entries[parentKey].expiresAt
+-			selector.cache.mu.RUnlock()
++			after := selector.cache.expiresAtForTest(parentKey)
+ 			if !after.Equal(before) {
+ 				t.Fatalf("parent expiry changed on inheritance: before %v, after %v", before, after)
+ 			}
+diff --git a/sdk/cliproxy/auth/selector_test.go b/sdk/cliproxy/auth/selector_test.go
+index 3767868..c749694 100644
+--- a/sdk/cliproxy/auth/selector_test.go
++++ b/sdk/cliproxy/auth/selector_test.go
+@@ -1755,11 +1755,7 @@ func TestSessionAffinitySelectorPrimaryTrafficKeepsConversationAliasAlive(t *tes
+ 		t.Fatalf("combined Pick() error = %v", err)
+ 	}
+ 	conversationKey := provider + "::conv:conversation-session::" + model
+-	selector.cache.mu.Lock()
+-	conversationEntry := selector.cache.entries[conversationKey]
+-	conversationEntry.expiresAt = time.Now().Add(-time.Second)
+-	selector.cache.entries[conversationKey] = conversationEntry
+-	selector.cache.mu.Unlock()
++	selector.cache.setKeyExpiresAtForTest(conversationKey, time.Now().Add(-time.Second))
+ 
+ 	primary, err := selector.Pick(context.Background(), provider, model, cliproxyexecutor.Options{OriginalRequest: promptOnly}, auths)
+ 	if err != nil {
+@@ -1848,15 +1844,13 @@ func TestSessionCacheSharedPromptKeyCapsStableAliasesByRecency(t *testing.T) {
+ 		cache.SetAliases("auth-a", promptKey, conversation)
+ 	}
+ 
+-	cache.mu.RLock()
+-	defer cache.mu.RUnlock()
+-	if len(cache.entries) > 65 {
+-		t.Fatalf("cache entries = %d, want one prompt key plus at most 64 stable aliases", len(cache.entries))
++	if cache.Len() > 65 {
++		t.Fatalf("cache entries = %d, want one prompt key plus at most 64 stable aliases", cache.Len())
+ 	}
+-	if _, ok := cache.entries["openai::conv:conversation-127::gpt-test"]; !ok {
++	if !cache.hasKeyForTest("openai::conv:conversation-127::gpt-test") {
+ 		t.Fatal("newest conversation alias was not retained")
+ 	}
+-	if _, ok := cache.entries["openai::conv:conversation-000::gpt-test"]; ok {
++	if cache.hasKeyForTest("openai::conv:conversation-000::gpt-test") {
+ 		t.Fatal("oldest conversation alias was retained after stable-alias cap")
+ 	}
+ }
+@@ -1873,22 +1867,20 @@ func TestSessionCacheRotatingPrimaryEvictsObsoleteAliases(t *testing.T) {
+ 	latest := "openai::pck:cache-15::gpt-test"
+ 	oldest := "openai::pck:cache-00::gpt-test"
+ 
+-	cache.mu.RLock()
+-	defer cache.mu.RUnlock()
+-	if len(cache.entries) != 2 {
+-		t.Fatalf("cache entries = %d, want only latest primary and fallback", len(cache.entries))
++	if cache.Len() != 2 {
++		t.Fatalf("cache entries = %d, want only latest primary and fallback", cache.Len())
+ 	}
+-	if _, ok := cache.entries[latest]; !ok {
++	if !cache.hasKeyForTest(latest) {
+ 		t.Fatalf("latest primary %q was not retained", latest)
+ 	}
+-	if _, ok := cache.entries[fallback]; !ok {
++	if !cache.hasKeyForTest(fallback) {
+ 		t.Fatalf("fallback %q was not retained", fallback)
+ 	}
+-	if _, ok := cache.entries[oldest]; ok {
++	if cache.hasKeyForTest(oldest) {
+ 		t.Fatalf("obsolete primary %q was retained", oldest)
+ 	}
+-	if aliases := cache.entries[fallback].aliases; len(aliases) != 2 {
+-		t.Fatalf("fallback alias group = %#v, want exactly two active identifiers", aliases)
++	if aliasCount := cache.aliasCountForTest(fallback); aliasCount != 2 {
++		t.Fatalf("fallback alias group len = %d, want exactly two active identifiers", aliasCount)
+ 	}
+ }
+ 
+diff --git a/sdk/cliproxy/auth/session_affinity_lookup_test.go b/sdk/cliproxy/auth/session_affinity_lookup_test.go
+index f817efe..0a49ae0 100644
+--- a/sdk/cliproxy/auth/session_affinity_lookup_test.go
++++ b/sdk/cliproxy/auth/session_affinity_lookup_test.go
+@@ -30,13 +30,10 @@ func TestSessionAffinitySelector_LookupAffinity(t *testing.T) {
+ 
+ 	t.Run("repeated reads do not extend TTL", func(t *testing.T) {
+ 		cacheKey := "anthropic::claude:sess-alpha::claude-3-7-sonnet"
+-		selector.cache.mu.RLock()
+-		initialEntry, exists := selector.cache.entries[cacheKey]
+-		selector.cache.mu.RUnlock()
+-		if !exists {
++		if !selector.cache.hasKeyForTest(cacheKey) {
+ 			t.Fatalf("expected cache entry for %s", cacheKey)
+ 		}
+-		originalExpiresAt := initialEntry.expiresAt
++		originalExpiresAt := selector.cache.expiresAtForTest(cacheKey)
+ 
+ 		// Perform multiple lookups
+ 		for i := 0; i < 10; i++ {
+@@ -46,27 +43,20 @@ func TestSessionAffinitySelector_LookupAffinity(t *testing.T) {
+ 			}
+ 		}
+ 
+-		selector.cache.mu.RLock()
+-		afterEntry, existsAfter := selector.cache.entries[cacheKey]
+-		selector.cache.mu.RUnlock()
+-		if !existsAfter {
++		if !selector.cache.hasKeyForTest(cacheKey) {
+ 			t.Fatalf("cache entry disappeared")
+ 		}
++		afterExpiresAt := selector.cache.expiresAtForTest(cacheKey)
+ 
+-		if !afterEntry.expiresAt.Equal(originalExpiresAt) {
+-			t.Fatalf("TTL was modified by read: original=%v, after=%v", originalExpiresAt, afterEntry.expiresAt)
++		if !afterExpiresAt.Equal(originalExpiresAt) {
++			t.Fatalf("TTL was modified by read: original=%v, after=%v", originalExpiresAt, afterExpiresAt)
+ 		}
+ 	})
+ 
+ 	t.Run("expired binding returns unbound", func(t *testing.T) {
+ 		cacheKey := "anthropic::claude:sess-alpha::claude-3-7-sonnet"
+ 		// Simulate expiration by adjusting expiresAt into the past
+-		selector.cache.mu.Lock()
+-		if entry, ok := selector.cache.entries[cacheKey]; ok {
+-			entry.expiresAt = time.Now().Add(-time.Hour)
+-			selector.cache.entries[cacheKey] = entry
+-		}
+-		selector.cache.mu.Unlock()
++		selector.cache.expireGroupForTest(cacheKey, time.Now().Add(-time.Hour))
+ 
+ 		authID, status := selector.LookupAffinity("anthropic", "claude-3-7-sonnet", "sess-alpha")
+ 		if status != "unbound" || authID != "" {
+diff --git a/sdk/cliproxy/auth/session_cache.go b/sdk/cliproxy/auth/session_cache.go
+index eb34825..e4f74e6 100644
+--- a/sdk/cliproxy/auth/session_cache.go
++++ b/sdk/cliproxy/auth/session_cache.go
+@@ -1,15 +1,17 @@
+ package auth
+ 
+ import (
+-	"container/list"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ )
+ 
+ const (
+ 	maxStableSessionAliases  = 64
+-	defaultMaxSessionEntries = 65536
++	defaultMaxSessionEntries = 1 << 20
++	sessionCacheShardCount   = 256
++	sessionCacheShardMinCap  = 4096
+ )
+ 
+ // sessionBinding records selection order independently of TTL refreshes and eviction order.
+@@ -19,27 +21,339 @@ type sessionBinding struct {
+ 	sequence  uint64
+ }
+ 
+-// sessionEntry stores an auth binding, its identifier aliases, and expiration.
+-type sessionEntry struct {
+-	authID    string
+-	expiresAt time.Time
+-	aliases   []string
+-	binding   sessionBinding
++type sessionHashKey struct {
++	h1 uint64
++	h2 uint32
++}
++
++// compactSessionSlot is a pointer-free 40-byte slot stored in a dense shard arena.
++// Zero pointers mean Go's GC marks the backing slice noscan even at 1M+ sessions.
++type compactSessionSlot struct {
++	h1          uint64
++	expiresNano int64
++	h2          uint32
++	authIdx     uint32
++	groupID     uint32
++	prev        uint32
++	next        uint32
++	hashNext    uint32
++}
++
++type sessionAliasGroup struct {
++	id          uint32
++	authIdx     uint32
++	provIdx     uint16
++	expiresNano int64
++	bindSeq     uint64
++	sessionKey  sessionHashKey
++	hasBinding  bool
++	aliases     []string
++}
++
++type sessionStringInterner struct {
++	mu       sync.RWMutex
++	authToID map[string]uint32
++	idToAuth []string
++	provToID map[string]uint16
++	idToProv []string
++}
++
++func (in *sessionStringInterner) internAuth(authID string) uint32 {
++	if authID == "" {
++		return 0
++	}
++	in.mu.RLock()
++	if id, ok := in.authToID[authID]; ok {
++		in.mu.RUnlock()
++		return id
++	}
++	in.mu.RUnlock()
++
++	in.mu.Lock()
++	defer in.mu.Unlock()
++	if in.authToID == nil {
++		in.authToID = make(map[string]uint32, 32)
++		in.idToAuth = []string{""}
++	}
++	if id, ok := in.authToID[authID]; ok {
++		return id
++	}
++	cloned := strings.Clone(authID)
++	id := uint32(len(in.idToAuth))
++	in.idToAuth = append(in.idToAuth, cloned)
++	in.authToID[cloned] = id
++	return id
++}
++
++func (in *sessionStringInterner) lookupAuthID(authID string) (uint32, bool) {
++	if authID == "" {
++		return 0, false
++	}
++	in.mu.RLock()
++	id, ok := in.authToID[authID]
++	in.mu.RUnlock()
++	return id, ok
++}
++
++func (in *sessionStringInterner) authString(id uint32) string {
++	if id == 0 {
++		return ""
++	}
++	in.mu.RLock()
++	var out string
++	if int(id) < len(in.idToAuth) {
++		out = in.idToAuth[id]
++	}
++	in.mu.RUnlock()
++	return out
++}
++
++func (in *sessionStringInterner) internProvider(provider string) uint16 {
++	if provider == "" {
++		return 0
++	}
++	in.mu.RLock()
++	if id, ok := in.provToID[provider]; ok {
++		in.mu.RUnlock()
++		return id
++	}
++	in.mu.RUnlock()
++
++	in.mu.Lock()
++	defer in.mu.Unlock()
++	if in.provToID == nil {
++		in.provToID = make(map[string]uint16, 16)
++		in.idToProv = []string{""}
++	}
++	if id, ok := in.provToID[provider]; ok {
++		return id
++	}
++	cloned := strings.Clone(provider)
++	id := uint16(len(in.idToProv))
++	in.idToProv = append(in.idToProv, cloned)
++	in.provToID[cloned] = id
++	return id
++}
++
++func (in *sessionStringInterner) providerString(id uint16) string {
++	if id == 0 {
++		return ""
++	}
++	in.mu.RLock()
++	var out string
++	if int(id) < len(in.idToProv) {
++		out = in.idToProv[id]
++	}
++	in.mu.RUnlock()
++	return out
++}
++
++func hashSessionKey(s string) sessionHashKey {
++	var h1 uint64 = 14695981039346656037
++	var h2 uint64 = 0x9e3779b97f4a7c15
++	for i := 0; i < len(s); i++ {
++		c := uint64(s[i])
++		h1 ^= c
++		h1 *= 1099511628211
++		h2 ^= c + 0x9e3779b9 + (h2 << 6) + (h2 >> 2)
++		h2 *= 0xbf58476d1ce4e5b9
++	}
++	h1 ^= h1 >> 30
++	h1 *= 0xbf58476d1ce4e5b9
++	h1 ^= h1 >> 27
++	h1 *= 0x94d049bb133111eb
++	h1 ^= h1 >> 31
++
++	h2 ^= h2 >> 33
++	h2 *= 0xff51afd7ed558ccd
++	h2 ^= h2 >> 33
++	return sessionHashKey{h1: h1, h2: uint32(h2 ^ (h2 >> 32))}
++}
++
++type sessionCacheShard struct {
++	mu         sync.RWMutex
++	buckets    []uint32
++	slots      []compactSessionSlot
++	freeHead   uint32
++	head       uint32
++	tail       uint32
++	count      int
++	maxEntries int
++}
++
++func (s *sessionCacheShard) bucketIndex(h1 uint64) uint64 {
++	return (h1 >> 8) & uint64(len(s.buckets)-1)
++}
++
++func (s *sessionCacheShard) findLocked(k sessionHashKey) uint32 {
++	if len(s.buckets) == 0 {
++		return 0
++	}
++	idx := s.buckets[s.bucketIndex(k.h1)]
++	for idx != 0 {
++		sl := &s.slots[idx]
++		if sl.h1 == k.h1 && sl.h2 == k.h2 {
++			return idx
++		}
++		idx = sl.hashNext
++	}
++	return 0
++}
++
++func (s *sessionCacheShard) ensureBucketCapLocked(want int) {
++	if len(s.buckets) == 0 {
++		s.buckets = make([]uint32, 16)
++	}
++	if want*4 < len(s.buckets)*3 {
++		return
++	}
++	newSize := len(s.buckets) * 2
++	for want*4 >= newSize*3 {
++		newSize *= 2
++	}
++	s.buckets = make([]uint32, newSize)
++	mask := uint64(newSize - 1)
++	for idx := s.head; idx != 0; idx = s.slots[idx].next {
++		sl := &s.slots[idx]
++		b := (sl.h1 >> 8) & mask
++		sl.hashNext = s.buckets[b]
++		s.buckets[b] = idx
++	}
++}
++
++func (s *sessionCacheShard) allocSlotLocked() uint32 {
++	if s.freeHead != 0 {
++		idx := s.freeHead
++		s.freeHead = s.slots[idx].next
++		s.slots[idx] = compactSessionSlot{}
++		return idx
++	}
++	if len(s.slots) == 0 {
++		s.slots = make([]compactSessionSlot, 1, 16)
++	}
++	s.slots = append(s.slots, compactSessionSlot{})
++	return uint32(len(s.slots) - 1)
++}
++
++func (s *sessionCacheShard) linkTailLocked(idx uint32) {
++	sl := &s.slots[idx]
++	sl.prev = s.tail
++	sl.next = 0
++	if s.tail != 0 {
++		s.slots[s.tail].next = idx
++	} else {
++		s.head = idx
++	}
++	s.tail = idx
++}
++
++func (s *sessionCacheShard) unlinkListLocked(idx uint32) {
++	sl := &s.slots[idx]
++	if sl.prev != 0 {
++		s.slots[sl.prev].next = sl.next
++	} else if s.head == idx {
++		s.head = sl.next
++	}
++	if sl.next != 0 {
++		s.slots[sl.next].prev = sl.prev
++	} else if s.tail == idx {
++		s.tail = sl.prev
++	}
++	sl.prev = 0
++	sl.next = 0
++}
++
++func (s *sessionCacheShard) moveToTailLocked(idx uint32) {
++	if s.tail == idx {
++		return
++	}
++	s.unlinkListLocked(idx)
++	s.linkTailLocked(idx)
++}
++
++func (s *sessionCacheShard) removeSlotLocked(idx uint32, totalCount *atomic.Int64) {
++	if idx == 0 {
++		return
++	}
++	sl := &s.slots[idx]
++	if len(s.buckets) > 0 {
++		b := s.bucketIndex(sl.h1)
++		var prev uint32
++		cur := s.buckets[b]
++		for cur != 0 {
++			if cur == idx {
++				if prev != 0 {
++					s.slots[prev].hashNext = sl.hashNext
++				} else {
++					s.buckets[b] = sl.hashNext
++				}
++				break
++			}
++			prev = cur
++			cur = s.slots[cur].hashNext
++		}
++	}
++	s.unlinkListLocked(idx)
++	*sl = compactSessionSlot{next: s.freeHead}
++	s.freeHead = idx
++	if s.count > 0 {
++		s.count--
++		totalCount.Add(-1)
++	}
++}
++
++func (s *sessionCacheShard) upsertSlotLocked(k sessionHashKey, authIdx uint32, expiresNano int64, groupID uint32, totalCount *atomic.Int64) (evictedGroups []uint32) {
++	if idx := s.findLocked(k); idx != 0 {
++		sl := &s.slots[idx]
++		sl.authIdx = authIdx
++		sl.expiresNano = expiresNano
++		sl.groupID = groupID
++		s.moveToTailLocked(idx)
++	} else {
++		s.ensureBucketCapLocked(s.count + 1)
++		idx = s.allocSlotLocked()
++		sl := &s.slots[idx]
++		sl.h1 = k.h1
++		sl.h2 = k.h2
++		sl.authIdx = authIdx
++		sl.expiresNano = expiresNano
++		sl.groupID = groupID
++		b := s.bucketIndex(k.h1)
++		sl.hashNext = s.buckets[b]
++		s.buckets[b] = idx
++		s.linkTailLocked(idx)
++		s.count++
++		totalCount.Add(1)
++	}
++	for s.maxEntries > 0 && s.count > s.maxEntries && s.head != 0 {
++		oldest := s.head
++		gid := s.slots[oldest].groupID
++		s.removeSlotLocked(oldest, totalCount)
++		if gid != 0 {
++			evictedGroups = append(evictedGroups, gid)
++		}
++	}
++	return evictedGroups
+ }
+ 
+ // SessionCache provides TTL-based session to auth mapping with automatic cleanup.
++// Uses a 256-sharded pointer-free compact slot arena for 1M+ concurrent sessions.
+ type SessionCache struct {
+-	mu               sync.RWMutex
+-	entries          map[string]sessionEntry
+-	groups           map[string]sessionEntry
+-	evictionOrder    *list.List
+-	evictionElements map[string]*list.Element
+-	maxEntries       int
+-	ttl              time.Duration
+-	stopCh           chan struct{}
+-	stopOnce         sync.Once
+-	sessionGroups    map[string]map[string]struct{}
+-	bindingSequence  uint64
++	initOnce        sync.Once
++	shards          []sessionCacheShard
++	shardMask       uint64
++	interner        sessionStringInterner
++	groupMu         sync.RWMutex
++	aliasGroups     map[uint32]*sessionAliasGroup
++	sessionBindings map[sessionHashKey][]uint32
++	nextGroupID     uint32
++	bindingSequence uint64
++	maxEntries      int
++	strictGlobalCap atomic.Bool
++	totalCount      atomic.Int64
++	ttl             time.Duration
++	stopCh          chan struct{}
++	stopOnce        sync.Once
+ }
+ 
+ // NewSessionCache creates a cache with the specified TTL.
+@@ -57,34 +371,38 @@ func NewSessionCacheWithCapacity(ttl time.Duration, maxEntries int) *SessionCach
+ 		maxEntries = defaultMaxSessionEntries
+ 	}
+ 	c := &SessionCache{
+-		entries:          make(map[string]sessionEntry),
+-		groups:           make(map[string]sessionEntry),
+-		evictionOrder:    list.New(),
+-		evictionElements: make(map[string]*list.Element),
+-		maxEntries:       maxEntries,
+-		ttl:              ttl,
+-		stopCh:           make(chan struct{}),
++		maxEntries: maxEntries,
++		ttl:        ttl,
++		stopCh:     make(chan struct{}),
+ 	}
++	c.initShards()
+ 	go c.cleanupLoop()
+ 	return c
+ }
+ 
+-func (c *SessionCache) ensureInitializedLocked() {
+-	if c.sessionGroups == nil {
+-		c.sessionGroups = make(map[string]map[string]struct{})
+-	}
+-	if c.entries == nil {
+-		c.entries = make(map[string]sessionEntry)
+-	}
+-	if c.groups == nil {
+-		c.groups = make(map[string]sessionEntry)
+-	}
+-	if c.evictionOrder == nil {
+-		c.evictionOrder = list.New()
+-	}
+-	if c.evictionElements == nil {
+-		c.evictionElements = make(map[string]*list.Element)
+-	}
++func (c *SessionCache) initShards() {
++	c.initOnce.Do(func() {
++		if c.ttl <= 0 {
++			c.ttl = 30 * time.Minute
++		}
++		if c.maxEntries <= 0 {
++			c.maxEntries = defaultMaxSessionEntries
++		}
++		numShards := 1
++		if c.maxEntries >= sessionCacheShardMinCap {
++			numShards = sessionCacheShardCount
++		}
++		perShardMax := (c.maxEntries + numShards - 1) / numShards
++		c.shards = make([]sessionCacheShard, numShards)
++		for i := range c.shards {
++			c.shards[i].maxEntries = perShardMax
++		}
++		c.shardMask = uint64(numShards - 1)
++	})
++}
++
++func (c *SessionCache) shardFor(k sessionHashKey) *sessionCacheShard {
++	return &c.shards[k.h1&c.shardMask]
+ }
+ 
+ // Get retrieves the auth ID bound to a session, if still valid.
+@@ -93,29 +411,56 @@ func (c *SessionCache) Get(sessionID string) (string, bool) {
+ 	if c == nil || sessionID == "" {
+ 		return "", false
+ 	}
+-	c.mu.RLock()
+-	now := time.Now()
+-	entry, ok := c.entries[sessionID]
+-	if ok && now.Before(entry.expiresAt) {
+-		c.mu.RUnlock()
+-		return entry.authID, true
+-	}
+-	c.mu.RUnlock()
+-	if !ok {
++	c.initShards()
++	k := hashSessionKey(sessionID)
++	shard := c.shardFor(k)
++	nowNano := time.Now().UnixNano()
++
++	shard.mu.RLock()
++	idx := shard.findLocked(k)
++	if idx == 0 {
++		shard.mu.RUnlock()
+ 		return "", false
+ 	}
++	sl := shard.slots[idx]
++	shard.mu.RUnlock()
+ 
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
+-	c.ensureInitializedLocked()
+-	entry, ok = c.entries[sessionID]
+-	if !ok {
++	if nowNano < sl.expiresNano {
++		return c.interner.authString(sl.authIdx), true
++	}
++
++	// Expired path: remove standalone slot directly or full alias group under groupMu.
++	shard.mu.Lock()
++	idx = shard.findLocked(k)
++	if idx == 0 {
++		shard.mu.Unlock()
+ 		return "", false
+ 	}
+-	if time.Now().Before(entry.expiresAt) {
+-		return entry.authID, true
++	sl = shard.slots[idx]
++	if time.Now().UnixNano() < sl.expiresNano {
++		authIdx := sl.authIdx
++		shard.mu.Unlock()
++		return c.interner.authString(authIdx), true
++	}
++	gid := sl.groupID
++	if gid == 0 {
++		shard.removeSlotLocked(idx, &c.totalCount)
++		shard.mu.Unlock()
++		return "", false
++	}
++	shard.mu.Unlock()
++
++	c.groupMu.Lock()
++	if g := c.aliasGroups[gid]; g != nil && time.Now().UnixNano() >= g.expiresNano {
++		c.removeGroupByIDLocked(gid)
++	} else {
++		shard.mu.Lock()
++		if idx2 := shard.findLocked(k); idx2 != 0 && shard.slots[idx2].groupID == gid && time.Now().UnixNano() >= shard.slots[idx2].expiresNano {
++			shard.removeSlotLocked(idx2, &c.totalCount)
++		}
++		shard.mu.Unlock()
+ 	}
+-	c.removeAliasGroupLocked(entry)
++	c.groupMu.Unlock()
+ 	return "", false
+ }
+ 
+@@ -125,35 +470,138 @@ func (c *SessionCache) GetAndRefresh(sessionID string) (string, bool) {
+ 	if c == nil || sessionID == "" {
+ 		return "", false
+ 	}
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
+-	c.ensureInitializedLocked()
+-	entry, ok := c.entries[sessionID]
+-	if !ok {
++	c.initShards()
++	k := hashSessionKey(sessionID)
++	shard := c.shardFor(k)
++
++	shard.mu.Lock()
++	idx := shard.findLocked(k)
++	if idx == 0 {
++		shard.mu.Unlock()
+ 		return "", false
+ 	}
+ 	now := time.Now()
+-	if !now.Before(entry.expiresAt) {
+-		c.removeAliasGroupLocked(entry)
++	nowNano := now.UnixNano()
++	sl := &shard.slots[idx]
++	if sl.groupID == 0 {
++		if nowNano >= sl.expiresNano {
++			shard.removeSlotLocked(idx, &c.totalCount)
++			shard.mu.Unlock()
++			return "", false
++		}
++		sl.expiresNano = now.Add(c.ttl).UnixNano()
++		authIdx := sl.authIdx
++		shard.moveToTailLocked(idx)
++		shard.mu.Unlock()
++		return c.interner.authString(authIdx), true
++	}
++	gid := sl.groupID
++	shard.mu.Unlock()
++
++	c.groupMu.Lock()
++	defer c.groupMu.Unlock()
++
++	// Re-check slot under groupMu.
++	shard.mu.RLock()
++	idx = shard.findLocked(k)
++	var slotExpired bool
++	var curGID uint32
++	if idx != 0 {
++		curGID = shard.slots[idx].groupID
++		slotExpired = time.Now().UnixNano() >= shard.slots[idx].expiresNano
++	}
++	shard.mu.RUnlock()
++
++	if idx == 0 {
++		return "", false
++	}
++	if curGID == 0 {
++		shard.mu.Lock()
++		defer shard.mu.Unlock()
++		idx = shard.findLocked(k)
++		if idx == 0 {
++			return "", false
++		}
++		now = time.Now()
++		if now.UnixNano() >= shard.slots[idx].expiresNano {
++			shard.removeSlotLocked(idx, &c.totalCount)
++			return "", false
++		}
++		shard.slots[idx].expiresNano = now.Add(c.ttl).UnixNano()
++		authIdx := shard.slots[idx].authIdx
++		shard.moveToTailLocked(idx)
++		return c.interner.authString(authIdx), true
++	}
++	g := c.aliasGroups[curGID]
++	if g == nil || slotExpired || time.Now().UnixNano() >= g.expiresNano {
++		if g != nil {
++			c.removeGroupByIDLocked(curGID)
++		} else if gid != 0 {
++			c.removeGroupByIDLocked(gid)
++		}
+ 		return "", false
+ 	}
+ 
+-	aliases := compactSessionAliases(mergeSessionAliases([]string{sessionID}, entry.aliases...))
+-	c.replaceAliasGroupsLocked(entry.authID, now.Add(c.ttl), aliases, entry.binding, entry)
+-	return entry.authID, true
++	now = time.Now()
++	authID := c.interner.authString(g.authIdx)
++	aliases := compactSessionAliases(mergeSessionAliases([]string{sessionID}, g.aliases...))
++	if equalSessionAliases(aliases, g.aliases) {
++		newExp := now.Add(c.ttl).UnixNano()
++		g.expiresNano = newExp
++		for _, alias := range g.aliases {
++			ak := hashSessionKey(alias)
++			ash := c.shardFor(ak)
++			ash.mu.Lock()
++			if aidx := ash.findLocked(ak); aidx != 0 && ash.slots[aidx].groupID == g.id {
++				ash.slots[aidx].expiresNano = newExp
++				ash.moveToTailLocked(aidx)
++			}
++			ash.mu.Unlock()
++		}
++		return authID, true
++	}
++	c.replaceGroupLocked(g.authIdx, now.Add(c.ttl).UnixNano(), aliases, g.provIdx, g.sessionKey, g.hasBinding, g.bindSeq, []uint32{g.id})
++	return authID, true
+ }
+ 
+ // Set binds a session to an auth ID with TTL refresh. Existing aliases for the
+ // same logical session remain attached when the binding is refreshed or moved.
+ func (c *SessionCache) Set(sessionID, authID string) {
+-	if c == nil {
++	if c == nil || sessionID == "" || authID == "" {
++		return
++	}
++	c.initShards()
++	k := hashSessionKey(sessionID)
++	shard := c.shardFor(k)
++	authIdx := c.interner.internAuth(authID)
++	expiresNano := time.Now().Add(c.ttl).UnixNano()
++
++	shard.mu.Lock()
++	if idx := shard.findLocked(k); idx != 0 && shard.slots[idx].groupID != 0 {
++		shard.mu.Unlock()
++		c.setAliases(authID, sessionBinding{}, sessionID)
+ 		return
+ 	}
+-	c.SetAliases(authID, sessionID)
++	evicted := shard.upsertSlotLocked(k, authIdx, expiresNano, 0, &c.totalCount)
++	shard.mu.Unlock()
++
++	if len(evicted) > 0 {
++		c.cleanupEvictedGroups(evicted)
++	}
++	if c.strictGlobalCap.Load() {
++		c.enforceStrictGlobalCap(k)
++	}
+ }
+ 
+ // SetAliases binds multiple identifiers for one logical session to an auth ID.
+ func (c *SessionCache) SetAliases(authID string, sessionIDs ...string) {
++	if c == nil || authID == "" {
++		return
++	}
++	if len(sessionIDs) == 1 {
++		c.Set(sessionIDs[0], authID)
++		return
++	}
+ 	c.setAliases(authID, sessionBinding{}, sessionIDs...)
+ }
+ 
+@@ -167,118 +615,305 @@ func (c *SessionCache) setAliases(authID string, binding sessionBinding, session
+ 	if c == nil || authID == "" {
+ 		return
+ 	}
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
+-	c.ensureInitializedLocked()
++	c.initShards()
++	authIdx := c.interner.internAuth(authID)
++	aliases := mergeSessionAliases(nil, sessionIDs...)
++	if len(aliases) == 0 {
++		return
++	}
++	hasNewBinding := binding.sessionID != "" && binding.provider != ""
++
++	// Fast path: single standalone alias with no binding and no existing alias group.
++	if len(aliases) == 1 && !hasNewBinding {
++		k := hashSessionKey(aliases[0])
++		shard := c.shardFor(k)
++		expiresNano := time.Now().Add(c.ttl).UnixNano()
++		shard.mu.Lock()
++		if idx := shard.findLocked(k); idx == 0 || shard.slots[idx].groupID == 0 {
++			evicted := shard.upsertSlotLocked(k, authIdx, expiresNano, 0, &c.totalCount)
++			shard.mu.Unlock()
++			if len(evicted) > 0 {
++				c.cleanupEvictedGroups(evicted)
++			}
++			if c.strictGlobalCap.Load() {
++				c.enforceStrictGlobalCap(k)
++			}
++			return
++		}
++		shard.mu.Unlock()
++	}
++
++	c.groupMu.Lock()
++	defer c.groupMu.Unlock()
++
+ 	now := time.Now()
++	nowNano := now.UnixNano()
++	var prevGroupIDs []uint32
++	seenGroups := make(map[uint32]struct{}, len(aliases))
++	var inheritedProvIdx uint16
++	var inheritedSessKey sessionHashKey
++	var inheritedHasBinding bool
++	var inheritedBindSeq uint64
+ 
+-	aliases := mergeSessionAliases(nil, sessionIDs...)
+-	previousGroups := make([]sessionEntry, 0, len(sessionIDs))
+-	for _, sessionID := range sessionIDs {
+-		entry, ok := c.entries[sessionID]
+-		if !ok {
++	for _, sid := range sessionIDs {
++		if sid == "" {
++			continue
++		}
++		k := hashSessionKey(sid)
++		shard := c.shardFor(k)
++		shard.mu.Lock()
++		idx := shard.findLocked(k)
++		if idx == 0 {
++			shard.mu.Unlock()
++			continue
++		}
++		sl := shard.slots[idx]
++		if nowNano >= sl.expiresNano {
++			gid := sl.groupID
++			if gid == 0 {
++				shard.removeSlotLocked(idx, &c.totalCount)
++			}
++			shard.mu.Unlock()
++			if gid != 0 {
++				c.removeGroupByIDLocked(gid)
++			}
++			continue
++		}
++		gid := sl.groupID
++		if gid == 0 {
++			// Standalone slot will be atomically promoted in-place by replaceGroupLocked.
++			shard.mu.Unlock()
+ 			continue
+ 		}
+-		if !now.Before(entry.expiresAt) {
+-			c.removeAliasGroupLocked(entry)
++		shard.mu.Unlock()
++
++		if _, dup := seenGroups[gid]; dup {
+ 			continue
+ 		}
+-		previousGroups = append(previousGroups, entry)
+-		aliases = mergeSessionAliases(aliases, entry.aliases...)
++		seenGroups[gid] = struct{}{}
++		if g := c.aliasGroups[gid]; g != nil {
++			if nowNano >= g.expiresNano {
++				c.removeGroupByIDLocked(gid)
++				continue
++			}
++			prevGroupIDs = append(prevGroupIDs, gid)
++			aliases = mergeSessionAliases(aliases, g.aliases...)
++			if g.bindSeq > inheritedBindSeq {
++				inheritedBindSeq = g.bindSeq
++				inheritedProvIdx = g.provIdx
++				inheritedSessKey = g.sessionKey
++				inheritedHasBinding = g.hasBinding
++			}
++		}
+ 	}
++
+ 	aliases = compactSessionAliases(aliases)
+ 	if len(aliases) == 0 {
+ 		return
+ 	}
+-	if binding.sessionID != "" && binding.provider != "" {
++
++	var provIdx uint16
++	var sessKey sessionHashKey
++	var hasBinding bool
++	var bindSeq uint64
++	if hasNewBinding {
+ 		c.bindingSequence++
+-		binding.sequence = c.bindingSequence
+-	} else {
+-		for _, previous := range previousGroups {
+-			if previous.binding.sequence > binding.sequence {
+-				binding = previous.binding
+-			}
+-		}
++		bindSeq = c.bindingSequence
++		provIdx = c.interner.internProvider(binding.provider)
++		sessKey = hashSessionKey(binding.sessionID)
++		hasBinding = true
++	} else if inheritedHasBinding {
++		bindSeq = inheritedBindSeq
++		provIdx = inheritedProvIdx
++		sessKey = inheritedSessKey
++		hasBinding = true
+ 	}
+-	c.replaceAliasGroupsLocked(authID, now.Add(c.ttl), aliases, binding, previousGroups...)
++
++	c.replaceGroupLocked(authIdx, now.Add(c.ttl).UnixNano(), aliases, provIdx, sessKey, hasBinding, bindSeq, prevGroupIDs)
+ }
+ 
+-func (c *SessionCache) replaceAliasGroupsLocked(authID string, expiresAt time.Time, aliases []string, binding sessionBinding, previousGroups ...sessionEntry) {
+-	for _, previous := range previousGroups {
+-		c.removeAliasGroupLocked(previous)
+-	}
++func (c *SessionCache) replaceGroupLocked(
++	authIdx uint32,
++	expiresNano int64,
++	aliases []string,
++	provIdx uint16,
++	sessKey sessionHashKey,
++	hasBinding bool,
++	bindSeq uint64,
++	previousGroupIDs []uint32,
++) {
+ 	if len(aliases) == 0 {
++		for _, gid := range previousGroupIDs {
++			c.removeGroupByIDLocked(gid)
++		}
+ 		return
+ 	}
+-	primaryKey := aliases[0]
+-	if existing, ok := c.groups[primaryKey]; ok {
+-		c.removeAliasGroupLocked(existing)
+-	}
+-	entry := sessionEntry{authID: authID, expiresAt: expiresAt, aliases: append([]string(nil), aliases...), binding: binding}
+-	c.groups[primaryKey] = entry
+-	if binding.sequence != 0 {
+-		if c.sessionGroups[binding.sessionID] == nil {
+-			c.sessionGroups[binding.sessionID] = make(map[string]struct{})
++	if len(aliases) == 1 && !hasBinding {
++		k := hashSessionKey(aliases[0])
++		shard := c.shardFor(k)
++		shard.mu.Lock()
++		evicted := shard.upsertSlotLocked(k, authIdx, expiresNano, 0, &c.totalCount)
++		shard.mu.Unlock()
++		for _, gid := range previousGroupIDs {
++			c.removeGroupByIDLocked(gid)
+ 		}
+-		c.sessionGroups[binding.sessionID][primaryKey] = struct{}{}
++		for _, egid := range evicted {
++			c.removeGroupByIDLocked(egid)
++		}
++		if c.strictGlobalCap.Load() {
++			c.enforceStrictGlobalCapLocked(k)
++		}
++		return
+ 	}
+-	for _, alias := range aliases {
+-		c.entries[alias] = entry
++
++	if c.aliasGroups == nil {
++		c.aliasGroups = make(map[uint32]*sessionAliasGroup)
+ 	}
+-	c.evictionElements[primaryKey] = c.evictionOrder.PushBack(primaryKey)
+-	if c.maxEntries > 0 && len(c.entries) > c.maxEntries {
+-		c.evictExcessLocked()
++	c.nextGroupID++
++	if c.nextGroupID == 0 {
++		c.nextGroupID = 1
++	}
++	gid := c.nextGroupID
++	clonedAliases := make([]string, len(aliases))
++	for i, a := range aliases {
++		clonedAliases[i] = strings.Clone(a)
++	}
++	g := &sessionAliasGroup{
++		id:          gid,
++		authIdx:     authIdx,
++		provIdx:     provIdx,
++		expiresNano: expiresNano,
++		bindSeq:     bindSeq,
++		sessionKey:  sessKey,
++		hasBinding:  hasBinding,
++		aliases:     clonedAliases,
++	}
++	c.aliasGroups[gid] = g
++	if hasBinding && bindSeq != 0 {
++		if c.sessionBindings == nil {
++			c.sessionBindings = make(map[sessionHashKey][]uint32)
++		}
++		c.sessionBindings[sessKey] = append(c.sessionBindings[sessKey], gid)
+ 	}
+-}
+ 
+-func (c *SessionCache) evictExcessLocked() {
+-	for len(c.entries) > c.maxEntries {
+-		oldest := c.evictionOrder.Front()
+-		if oldest == nil {
+-			break
++	// Upsert all active alias slots in-place FIRST so concurrent Get/GetAndRefresh
++	// never observe a transient miss while refreshing or rebinding a live group.
++	var evicted []uint32
++	var keepKey sessionHashKey
++	for i, alias := range clonedAliases {
++		k := hashSessionKey(alias)
++		if i == 0 {
++			keepKey = k
+ 		}
+-		primaryKey, _ := oldest.Value.(string)
+-		group, ok := c.groups[primaryKey]
+-		if !ok {
+-			c.evictionOrder.Remove(oldest)
+-			delete(c.evictionElements, primaryKey)
+-			continue
++		shard := c.shardFor(k)
++		shard.mu.Lock()
++		ev := shard.upsertSlotLocked(k, authIdx, expiresNano, gid, &c.totalCount)
++		shard.mu.Unlock()
++		if len(ev) > 0 {
++			evicted = append(evicted, ev...)
++		}
++	}
++	// Now retire previous groups; removeGroupByIDLocked checks slot.groupID == oldGID
++	// so surviving aliases already owned by gid remain untouched.
++	for _, prevGID := range previousGroupIDs {
++		if prevGID != gid {
++			c.removeGroupByIDLocked(prevGID)
++		}
++	}
++	for _, egid := range evicted {
++		if egid != gid {
++			c.removeGroupByIDLocked(egid)
+ 		}
+-		c.removeAliasGroupLocked(group)
+ 	}
++	if c.strictGlobalCap.Load() {
++		c.enforceStrictGlobalCapLocked(keepKey)
++	}
++}
++
++func (c *SessionCache) cleanupEvictedGroups(evicted []uint32) {
++	c.groupMu.Lock()
++	for _, gid := range evicted {
++		c.removeGroupByIDLocked(gid)
++	}
++	c.groupMu.Unlock()
+ }
+ 
+-func (c *SessionCache) removeAliasGroupLocked(entry sessionEntry) {
+-	if len(entry.aliases) == 0 {
++func (c *SessionCache) removeGroupByIDLocked(gid uint32) {
++	g := c.aliasGroups[gid]
++	if g == nil {
+ 		return
+ 	}
+-	primaryKey := entry.aliases[0]
+-	if currentGroup, ok := c.groups[primaryKey]; ok && sameSessionEntryGroup(currentGroup, entry) {
+-		delete(c.groups, primaryKey)
+-		if groups := c.sessionGroups[entry.binding.sessionID]; groups != nil {
+-			delete(groups, primaryKey)
+-			if len(groups) == 0 {
+-				delete(c.sessionGroups, entry.binding.sessionID)
++	delete(c.aliasGroups, gid)
++	if g.hasBinding && c.sessionBindings != nil {
++		list := c.sessionBindings[g.sessionKey]
++		for i, id := range list {
++			if id == gid {
++				list[i] = list[len(list)-1]
++				list = list[:len(list)-1]
++				break
+ 			}
+ 		}
+-		if elem, ok := c.evictionElements[primaryKey]; ok {
+-			c.evictionOrder.Remove(elem)
+-			delete(c.evictionElements, primaryKey)
++		if len(list) == 0 {
++			delete(c.sessionBindings, g.sessionKey)
++		} else {
++			c.sessionBindings[g.sessionKey] = list
+ 		}
+ 	}
+-	for _, alias := range entry.aliases {
+-		current, ok := c.entries[alias]
+-		if !ok || current.authID != entry.authID || !current.expiresAt.Equal(entry.expiresAt) ||
+-			!equalSessionAliases(current.aliases, entry.aliases) {
+-			continue
++	for _, alias := range g.aliases {
++		k := hashSessionKey(alias)
++		shard := c.shardFor(k)
++		shard.mu.Lock()
++		if idx := shard.findLocked(k); idx != 0 && shard.slots[idx].groupID == gid {
++			shard.removeSlotLocked(idx, &c.totalCount)
+ 		}
+-		delete(c.entries, alias)
++		shard.mu.Unlock()
+ 	}
+ }
+ 
+-func sameSessionEntryGroup(left, right sessionEntry) bool {
+-	return left.authID == right.authID && left.expiresAt.Equal(right.expiresAt) &&
+-		equalSessionAliases(left.aliases, right.aliases)
++func (c *SessionCache) enforceStrictGlobalCap(keepKey sessionHashKey) {
++	c.groupMu.Lock()
++	c.enforceStrictGlobalCapLocked(keepKey)
++	c.groupMu.Unlock()
++}
++
++func (c *SessionCache) enforceStrictGlobalCapLocked(keepKey sessionHashKey) {
++	for int(c.totalCount.Load()) > c.maxEntries {
++		var oldestShard *sessionCacheShard
++		var oldestNano int64
++		var oldestIdx uint32
++		for i := range c.shards {
++			sh := &c.shards[i]
++			sh.mu.RLock()
++			idx := sh.head
++			for idx != 0 {
++				sl := &sh.slots[idx]
++				if sl.h1 == keepKey.h1 && sl.h2 == keepKey.h2 {
++					idx = sl.next
++					continue
++				}
++				if oldestShard == nil || sl.expiresNano < oldestNano {
++					oldestShard = sh
++					oldestNano = sl.expiresNano
++					oldestIdx = idx
++				}
++				break
++			}
++			sh.mu.RUnlock()
++		}
++		if oldestShard == nil {
++			break
++		}
++		oldestShard.mu.Lock()
++		var gid uint32
++		if oldestIdx < uint32(len(oldestShard.slots)) && oldestShard.slots[oldestIdx].authIdx != 0 {
++			gid = oldestShard.slots[oldestIdx].groupID
++			oldestShard.removeSlotLocked(oldestIdx, &c.totalCount)
++		}
++		oldestShard.mu.Unlock()
++		if gid != 0 {
++			c.removeGroupByIDLocked(gid)
++		}
++	}
+ }
+ 
+ func compactSessionAliases(aliases []string) []string {
+@@ -360,20 +995,34 @@ func (c *SessionCache) latestSessionAuth(sessionID string, providers map[string]
+ 	if c == nil || sessionID == "" || len(providers) == 0 {
+ 		return ""
+ 	}
+-	c.mu.RLock()
+-	defer c.mu.RUnlock()
+-	now := time.Now()
+-	var latest sessionEntry
+-	for key := range c.sessionGroups[sessionID] {
+-		entry := c.groups[key]
+-		if _, ok := providers[entry.binding.provider]; !ok || !now.Before(entry.expiresAt) {
++	c.initShards()
++	sessKey := hashSessionKey(sessionID)
++	nowNano := time.Now().UnixNano()
++
++	c.groupMu.RLock()
++	defer c.groupMu.RUnlock()
++
++	groupIDs := c.sessionBindings[sessKey]
++	if len(groupIDs) == 0 {
++		return ""
++	}
++	var bestSeq uint64
++	var bestAuthIdx uint32
++	for _, gid := range groupIDs {
++		g := c.aliasGroups[gid]
++		if g == nil || nowNano >= g.expiresNano {
++			continue
++		}
++		prov := c.interner.providerString(g.provIdx)
++		if _, ok := providers[prov]; !ok {
+ 			continue
+ 		}
+-		if entry.binding.sequence > latest.binding.sequence {
+-			latest = entry
++		if g.bindSeq > bestSeq {
++			bestSeq = g.bindSeq
++			bestAuthIdx = g.authIdx
+ 		}
+ 	}
+-	return latest.authID
++	return c.interner.authString(bestAuthIdx)
+ }
+ 
+ // Touch refreshes the expiration for a session binding if it currently matches expectedAuthID.
+@@ -381,16 +1030,86 @@ func (c *SessionCache) Touch(sessionID, expectedAuthID string) bool {
+ 	if c == nil || sessionID == "" || expectedAuthID == "" {
+ 		return false
+ 	}
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
+-	c.ensureInitializedLocked()
++	c.initShards()
++	expectedIdx, ok := c.interner.lookupAuthID(expectedAuthID)
++	if !ok {
++		return false
++	}
++	k := hashSessionKey(sessionID)
++	shard := c.shardFor(k)
++
++	shard.mu.Lock()
++	idx := shard.findLocked(k)
++	if idx == 0 {
++		shard.mu.Unlock()
++		return false
++	}
+ 	now := time.Now()
+-	entry, ok := c.entries[sessionID]
+-	if !ok || entry.authID != expectedAuthID || !now.Before(entry.expiresAt) {
++	nowNano := now.UnixNano()
++	sl := &shard.slots[idx]
++	if sl.authIdx != expectedIdx || nowNano >= sl.expiresNano {
++		shard.mu.Unlock()
++		return false
++	}
++	if sl.groupID == 0 {
++		sl.expiresNano = now.Add(c.ttl).UnixNano()
++		shard.moveToTailLocked(idx)
++		shard.mu.Unlock()
++		return true
++	}
++	shard.mu.Unlock()
++
++	c.groupMu.Lock()
++	defer c.groupMu.Unlock()
++
++	shard.mu.RLock()
++	idx = shard.findLocked(k)
++	var curGID uint32
++	var slotAuth uint32
++	var slotExp int64
++	if idx != 0 {
++		curGID = shard.slots[idx].groupID
++		slotAuth = shard.slots[idx].authIdx
++		slotExp = shard.slots[idx].expiresNano
++	}
++	shard.mu.RUnlock()
++
++	now = time.Now()
++	if idx == 0 || slotAuth != expectedIdx || now.UnixNano() >= slotExp {
++		return false
++	}
++	if curGID == 0 {
++		shard.mu.Lock()
++		defer shard.mu.Unlock()
++		idx = shard.findLocked(k)
++		if idx == 0 || shard.slots[idx].authIdx != expectedIdx || now.UnixNano() >= shard.slots[idx].expiresNano {
++			return false
++		}
++		shard.slots[idx].expiresNano = now.Add(c.ttl).UnixNano()
++		shard.moveToTailLocked(idx)
++		return true
++	}
++	g := c.aliasGroups[curGID]
++	if g == nil || g.authIdx != expectedIdx || now.UnixNano() >= g.expiresNano {
+ 		return false
+ 	}
+-	aliases := compactSessionAliases(mergeSessionAliases([]string{sessionID}, entry.aliases...))
+-	c.replaceAliasGroupsLocked(expectedAuthID, now.Add(c.ttl), aliases, entry.binding, entry)
++	aliases := compactSessionAliases(mergeSessionAliases([]string{sessionID}, g.aliases...))
++	if equalSessionAliases(aliases, g.aliases) {
++		newExp := now.Add(c.ttl).UnixNano()
++		g.expiresNano = newExp
++		for _, alias := range g.aliases {
++			ak := hashSessionKey(alias)
++			ash := c.shardFor(ak)
++			ash.mu.Lock()
++			if aidx := ash.findLocked(ak); aidx != 0 && ash.slots[aidx].groupID == g.id {
++				ash.slots[aidx].expiresNano = newExp
++				ash.moveToTailLocked(aidx)
++			}
++			ash.mu.Unlock()
++		}
++		return true
++	}
++	c.replaceGroupLocked(expectedIdx, now.Add(c.ttl).UnixNano(), aliases, g.provIdx, g.sessionKey, g.hasBinding, g.bindSeq, []uint32{g.id})
+ 	return true
+ }
+ 
+@@ -399,23 +1118,66 @@ func (c *SessionCache) CompareAndDelete(sessionID, expectedAuthID string) bool {
+ 	if c == nil || sessionID == "" || expectedAuthID == "" {
+ 		return false
+ 	}
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
+-	c.ensureInitializedLocked()
+-	entry, ok := c.entries[sessionID]
+-	if !ok || entry.authID != expectedAuthID {
++	c.initShards()
++	expectedIdx, ok := c.interner.lookupAuthID(expectedAuthID)
++	if !ok {
++		return false
++	}
++	k := hashSessionKey(sessionID)
++	shard := c.shardFor(k)
++
++	shard.mu.Lock()
++	idx := shard.findLocked(k)
++	if idx == 0 || shard.slots[idx].authIdx != expectedIdx {
++		shard.mu.Unlock()
+ 		return false
+ 	}
+-	c.removeAliasGroupLocked(entry)
++	if shard.slots[idx].groupID == 0 {
++		shard.removeSlotLocked(idx, &c.totalCount)
++		shard.mu.Unlock()
++		return true
++	}
++	shard.mu.Unlock()
++
++	c.groupMu.Lock()
++	defer c.groupMu.Unlock()
++
++	shard.mu.RLock()
++	idx = shard.findLocked(k)
++	var curGID uint32
++	var slotAuth uint32
++	if idx != 0 {
++		curGID = shard.slots[idx].groupID
++		slotAuth = shard.slots[idx].authIdx
++	}
++	shard.mu.RUnlock()
+ 
+-	surviving := make([]string, 0, len(entry.aliases))
+-	for _, alias := range entry.aliases {
++	if idx == 0 || slotAuth != expectedIdx {
++		return false
++	}
++	if curGID == 0 {
++		shard.mu.Lock()
++		defer shard.mu.Unlock()
++		idx = shard.findLocked(k)
++		if idx == 0 || shard.slots[idx].authIdx != expectedIdx {
++			return false
++		}
++		shard.removeSlotLocked(idx, &c.totalCount)
++		return true
++	}
++	g := c.aliasGroups[curGID]
++	if g == nil || g.authIdx != expectedIdx {
++		return false
++	}
++	c.removeGroupByIDLocked(curGID)
++	surviving := make([]string, 0, len(g.aliases))
++	for _, alias := range g.aliases {
+ 		if alias != sessionID {
+ 			surviving = append(surviving, alias)
+ 		}
+ 	}
+ 	if len(surviving) > 0 {
+-		c.replaceAliasGroupsLocked(entry.authID, entry.expiresAt, surviving, entry.binding)
++		c.replaceGroupLocked(g.authIdx, g.expiresNano, surviving, g.provIdx, g.sessionKey, g.hasBinding, g.bindSeq, nil)
+ 	}
+ 	return true
+ }
+@@ -426,23 +1188,58 @@ func (c *SessionCache) Invalidate(sessionID string) {
+ 	if c == nil || sessionID == "" {
+ 		return
+ 	}
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
+-	c.ensureInitializedLocked()
+-	entry, ok := c.entries[sessionID]
+-	if !ok {
++	c.initShards()
++	k := hashSessionKey(sessionID)
++	shard := c.shardFor(k)
++
++	shard.mu.Lock()
++	idx := shard.findLocked(k)
++	if idx == 0 {
++		shard.mu.Unlock()
++		return
++	}
++	if shard.slots[idx].groupID == 0 {
++		shard.removeSlotLocked(idx, &c.totalCount)
++		shard.mu.Unlock()
+ 		return
+ 	}
+-	c.removeAliasGroupLocked(entry)
++	shard.mu.Unlock()
++
++	c.groupMu.Lock()
++	defer c.groupMu.Unlock()
++
++	shard.mu.RLock()
++	idx = shard.findLocked(k)
++	var curGID uint32
++	if idx != 0 {
++		curGID = shard.slots[idx].groupID
++	}
++	shard.mu.RUnlock()
+ 
+-	surviving := make([]string, 0, len(entry.aliases))
+-	for _, alias := range entry.aliases {
++	if idx == 0 {
++		return
++	}
++	if curGID == 0 {
++		shard.mu.Lock()
++		if idx2 := shard.findLocked(k); idx2 != 0 && shard.slots[idx2].groupID == 0 {
++			shard.removeSlotLocked(idx2, &c.totalCount)
++		}
++		shard.mu.Unlock()
++		return
++	}
++	g := c.aliasGroups[curGID]
++	if g == nil {
++		return
++	}
++	c.removeGroupByIDLocked(curGID)
++	surviving := make([]string, 0, len(g.aliases))
++	for _, alias := range g.aliases {
+ 		if alias != sessionID {
+ 			surviving = append(surviving, alias)
+ 		}
+ 	}
+ 	if len(surviving) > 0 {
+-		c.replaceAliasGroupsLocked(entry.authID, entry.expiresAt, surviving, entry.binding)
++		c.replaceGroupLocked(g.authIdx, g.expiresNano, surviving, g.provIdx, g.sessionKey, g.hasBinding, g.bindSeq, nil)
+ 	}
+ }
+ 
+@@ -452,14 +1249,32 @@ func (c *SessionCache) InvalidateAuth(authID string) {
+ 	if c == nil || authID == "" {
+ 		return
+ 	}
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
+-	c.ensureInitializedLocked()
+-	for _, group := range c.groups {
+-		if group.authID == authID {
+-			c.removeAliasGroupLocked(group)
++	c.initShards()
++	authIdx, ok := c.interner.lookupAuthID(authID)
++	if !ok {
++		return
++	}
++
++	c.groupMu.Lock()
++	for gid, g := range c.aliasGroups {
++		if g != nil && g.authIdx == authIdx {
++			c.removeGroupByIDLocked(gid)
++		}
++	}
++	for i := range c.shards {
++		sh := &c.shards[i]
++		sh.mu.Lock()
++		idx := sh.head
++		for idx != 0 {
++			next := sh.slots[idx].next
++			if sh.slots[idx].authIdx == authIdx {
++				sh.removeSlotLocked(idx, &c.totalCount)
++			}
++			idx = next
+ 		}
++		sh.mu.Unlock()
+ 	}
++	c.groupMu.Unlock()
+ }
+ 
+ // Stop terminates the background cleanup goroutine.
+@@ -496,19 +1311,156 @@ func (c *SessionCache) Len() int {
+ 	if c == nil {
+ 		return 0
+ 	}
+-	c.mu.RLock()
+-	defer c.mu.RUnlock()
+-	return len(c.entries)
++	n := int(c.totalCount.Load())
++	if n < 0 {
++		return 0
++	}
++	return n
+ }
+ 
+ func (c *SessionCache) cleanup() {
+-	now := time.Now()
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
+-	c.ensureInitializedLocked()
+-	for _, group := range c.groups {
+-		if !now.Before(group.expiresAt) {
+-			c.removeAliasGroupLocked(group)
++	c.initShards()
++	nowNano := time.Now().UnixNano()
++
++	c.groupMu.Lock()
++	for gid, g := range c.aliasGroups {
++		if g == nil || nowNano >= g.expiresNano {
++			c.removeGroupByIDLocked(gid)
++		}
++	}
++	c.groupMu.Unlock()
++
++	for i := range c.shards {
++		sh := &c.shards[i]
++		sh.mu.Lock()
++		for sh.head != 0 && sh.slots[sh.head].groupID == 0 && nowNano >= sh.slots[sh.head].expiresNano {
++			sh.removeSlotLocked(sh.head, &c.totalCount)
++		}
++		sh.mu.Unlock()
++	}
++}
++
++// Test inspection helpers (package-internal).
++
++func (c *SessionCache) setKeyExpiresAtForTest(key string, t time.Time) {
++	if c == nil || key == "" {
++		return
++	}
++	c.initShards()
++	k := hashSessionKey(key)
++	sh := c.shardFor(k)
++	sh.mu.Lock()
++	if idx := sh.findLocked(k); idx != 0 {
++		sh.slots[idx].expiresNano = t.UnixNano()
++	}
++	sh.mu.Unlock()
++}
++
++func (c *SessionCache) expireGroupForTest(key string, t time.Time) {
++	if c == nil || key == "" {
++		return
++	}
++	c.initShards()
++	k := hashSessionKey(key)
++	c.groupMu.Lock()
++	defer c.groupMu.Unlock()
++	sh := c.shardFor(k)
++	sh.mu.Lock()
++	idx := sh.findLocked(k)
++	var gid uint32
++	if idx != 0 {
++		sh.slots[idx].expiresNano = t.UnixNano()
++		gid = sh.slots[idx].groupID
++	}
++	sh.mu.Unlock()
++	if gid != 0 {
++		if g := c.aliasGroups[gid]; g != nil {
++			g.expiresNano = t.UnixNano()
++			for _, alias := range g.aliases {
++				ak := hashSessionKey(alias)
++				ash := c.shardFor(ak)
++				ash.mu.Lock()
++				if aidx := ash.findLocked(ak); aidx != 0 && ash.slots[aidx].groupID == gid {
++					ash.slots[aidx].expiresNano = t.UnixNano()
++				}
++				ash.mu.Unlock()
++			}
++		}
++	}
++}
++
++func (c *SessionCache) expiresAtForTest(key string) time.Time {
++	if c == nil || key == "" {
++		return time.Time{}
++	}
++	c.initShards()
++	k := hashSessionKey(key)
++	sh := c.shardFor(k)
++	sh.mu.RLock()
++	defer sh.mu.RUnlock()
++	if idx := sh.findLocked(k); idx != 0 {
++		return time.Unix(0, sh.slots[idx].expiresNano)
++	}
++	return time.Time{}
++}
++
++func (c *SessionCache) hasKeyForTest(key string) bool {
++	if c == nil || key == "" {
++		return false
++	}
++	c.initShards()
++	k := hashSessionKey(key)
++	sh := c.shardFor(k)
++	sh.mu.RLock()
++	idx := sh.findLocked(k)
++	sh.mu.RUnlock()
++	return idx != 0
++}
++
++func (c *SessionCache) aliasCountForTest(key string) int {
++	if c == nil || key == "" {
++		return 0
++	}
++	c.initShards()
++	k := hashSessionKey(key)
++	c.groupMu.RLock()
++	defer c.groupMu.RUnlock()
++	sh := c.shardFor(k)
++	sh.mu.RLock()
++	idx := sh.findLocked(k)
++	var gid uint32
++	if idx != 0 {
++		gid = sh.slots[idx].groupID
++	}
++	sh.mu.RUnlock()
++	if idx == 0 {
++		return 0
++	}
++	if gid == 0 {
++		return 1
++	}
++	if g := c.aliasGroups[gid]; g != nil {
++		return len(g.aliases)
++	}
++	return 0
++}
++
++func (c *SessionCache) setMaxEntriesForTest(maxEntries int) {
++	if c == nil || maxEntries <= 0 {
++		return
++	}
++	c.initShards()
++	c.groupMu.Lock()
++	c.maxEntries = maxEntries
++	if maxEntries < len(c.shards) {
++		c.strictGlobalCap.Store(true)
++	} else {
++		perShard := (maxEntries + len(c.shards) - 1) / len(c.shards)
++		for i := range c.shards {
++			c.shards[i].mu.Lock()
++			c.shards[i].maxEntries = perShard
++			c.shards[i].mu.Unlock()
+ 		}
+ 	}
++	c.groupMu.Unlock()
+ }
+diff --git a/sdk/cliproxy/session/lcp.go b/sdk/cliproxy/session/lcp.go
+index 759cc11..5981ba2 100644
+--- a/sdk/cliproxy/session/lcp.go
++++ b/sdk/cliproxy/session/lcp.go
+@@ -1,7 +1,6 @@
+ package session
+ 
+ import (
+-	"container/list"
+ 	"crypto/sha256"
+ 	"encoding/hex"
+ 	"encoding/json"
+@@ -10,6 +9,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/MoeForge/moego/ojson"
+@@ -22,8 +22,10 @@ const (
+ 	largePartThreshold        = 16 * 1024
+ 	sparseFingerprintBytes    = 12 * 1024
+ 	defaultMatcherMaxTurns    = 1024
+-	defaultMatcherMaxGroups   = 4096
+-	defaultMatcherMaxPrefixes = 262144
++	defaultMatcherMaxGroups   = 65536
++	defaultMatcherMaxPrefixes = 1048576
++	lcpShardCount             = 64
++	lcpShardMinGroups         = 256
+ 	maxCanonicalTurns         = 4096
+ 	maxCanonicalPartsPerTurn  = 256
+ 	minCompactionOverlapTurns = 2
+@@ -343,7 +345,7 @@ func canonicalPartsFromJSON(value ojson.Result) []CanonicalPart {
+ 			return nil
+ 		}
+ 		if value.IsArray() {
+-			parts := make([]CanonicalPart, 0, maxCanonicalPartsPerTurn+1)
++			parts := make([]CanonicalPart, 0, 4)
+ 			var droppedCount int
+ 			value.ForEach(func(_, child ojson.Result) bool {
+ 				if len(parts) >= maxCanonicalPartsPerTurn {
+@@ -656,31 +658,48 @@ type MerklePrefixMatcherConfig struct {
+ // MerklePrefixMatcher stores rolling Merkle prefixes and their selected auth bindings.
+ // It ignores prefixes that contain only system instructions, because a shared system
+ // prompt is not enough evidence that two requests belong to the same conversation.
+-// It is safe for concurrent use and has no background goroutine.
++// It is safe for concurrent use, sharded by namespace, and uses compact binary keys
++// with an intrusive LRU list for low memory footprint at high concurrency.
+ type MerklePrefixMatcher struct {
+-	mu            sync.Mutex
++	initOnce      sync.Once
+ 	ttl           time.Duration
+ 	maxTurns      int
+ 	maxGroups     int
+ 	maxPrefixes   int
+ 	nowFunc       func() time.Time
+-	groups        map[string]*lcpNamespace
+-	lru           *list.List
+-	lruElements   map[*lcpGroup]*list.Element
+-	groupCount    int
+-	prefixCount   int
+-	accessCounter uint64
+-	operations    uint64
++	shards        []lcpShard
++	shardMask     uint64
++	accessCounter atomic.Uint64
++}
++
++type lcpTurnHash [16]byte
++type lcpTailKey [16]byte
++
++type lcpPrefixKey struct {
++	depth uint16
++	hash  [16]byte
++}
++
++type lcpShard struct {
++	mu          sync.Mutex
++	maxGroups   int
++	maxPrefixes int
++	groups      map[string]*lcpNamespace
++	lruHead     *lcpGroup
++	lruTail     *lcpGroup
++	groupCount  int
++	prefixCount int
++	operations  uint64
+ }
+ 
+ type lcpNamespace struct {
+-	groups   map[string]*lcpGroup
+-	prefixes map[string]map[string]*lcpGroup
+-	tails    map[string]map[*lcpGroup]struct{}
++	groups   map[lcpPrefixKey]*lcpGroup
++	prefixes map[lcpPrefixKey][]*lcpGroup
++	tails    map[lcpTailKey][]*lcpGroup
+ }
+ 
+ type lcpGroup struct {
+-	key               string
++	key               lcpPrefixKey
+ 	namespace         string
+ 	authID            string
+ 	sessionID         string
+@@ -690,11 +709,14 @@ type lcpGroup struct {
+ 	isCompaction      bool
+ 	nodeKind          string
+ 	environmentDigest string
+-	fingerprints      []string
+-	tailFingerprints  []string
+-	prefixKeys        []string
++	turnHashes        []lcpTurnHash
++	tailHashes        []lcpTurnHash
++	prefixKeys        []lcpPrefixKey
+ 	expiresAt         time.Time
+ 	lastAccessNumber  uint64
++	lruPrev           *lcpGroup
++	lruNext           *lcpGroup
++	inLRU             bool
+ }
+ 
+ // NewMerklePrefixMatcher creates a bounded matcher with a one-hour default TTL.
+@@ -723,16 +745,60 @@ func NewMerklePrefixMatcherWithConfig(cfg MerklePrefixMatcherConfig) *MerklePref
+ 	if nowFunc == nil {
+ 		nowFunc = time.Now
+ 	}
+-	return &MerklePrefixMatcher{
++	m := &MerklePrefixMatcher{
+ 		ttl:         cfg.TTL,
+ 		maxTurns:    cfg.MaxTurns,
+ 		maxGroups:   cfg.MaxGroups,
+ 		maxPrefixes: cfg.MaxPrefixes,
+ 		nowFunc:     nowFunc,
+-		groups:      make(map[string]*lcpNamespace),
+-		lru:         list.New(),
+-		lruElements: make(map[*lcpGroup]*list.Element),
+ 	}
++	m.initShards()
++	return m
++}
++
++func (m *MerklePrefixMatcher) initShards() {
++	m.initOnce.Do(func() {
++		if m.ttl <= 0 {
++			m.ttl = time.Hour
++		}
++		if m.maxTurns <= 0 {
++			m.maxTurns = defaultMatcherMaxTurns
++		}
++		if m.maxGroups <= 0 {
++			m.maxGroups = defaultMatcherMaxGroups
++		}
++		if m.maxPrefixes <= 0 {
++			m.maxPrefixes = defaultMatcherMaxPrefixes
++		}
++		numShards := 1
++		if m.maxGroups >= lcpShardMinGroups {
++			numShards = lcpShardCount
++		}
++		perShardGroups := (m.maxGroups + numShards - 1) / numShards
++		perShardPrefixes := (m.maxPrefixes + numShards - 1) / numShards
++		if perShardPrefixes < m.maxTurns {
++			perShardPrefixes = m.maxTurns
++		}
++		m.shards = make([]lcpShard, numShards)
++		for i := range m.shards {
++			m.shards[i].maxGroups = perShardGroups
++			m.shards[i].maxPrefixes = perShardPrefixes
++		}
++		m.shardMask = uint64(numShards - 1)
++	})
++}
++
++func (m *MerklePrefixMatcher) shardFor(namespace string) *lcpShard {
++	m.initShards()
++	if m.shardMask == 0 {
++		return &m.shards[0]
++	}
++	var h uint64 = 14695981039346656037
++	for i := 0; i < len(namespace); i++ {
++		h ^= uint64(namespace[i])
++		h *= 1099511628211
++	}
++	return &m.shards[h&m.shardMask]
+ }
+ 
+ func (m *MerklePrefixMatcher) now() time.Time {
+@@ -861,10 +927,11 @@ func (m *MerklePrefixMatcher) MatchFingerprintsWithContext(namespace string, fin
+ 	if fingerprints, minPrefixLength, ok = m.sanitizeFingerprints(fingerprints, minPrefixLength); !ok {
+ 		return MerklePrefixMatch{}, false
+ 	}
+-	m.mu.Lock()
+-	defer m.mu.Unlock()
+-	m.prepareLocked()
+-	match, matchOK := m.matchLocked(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, m.now())
++	shard := m.shardFor(namespace)
++	shard.mu.Lock()
++	defer shard.mu.Unlock()
++	m.prepareShardLocked(shard)
++	match, matchOK := m.matchShardLocked(shard, namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, m.now())
+ 	if !matchOK {
+ 		return MerklePrefixMatch{}, false
+ 	}
+@@ -918,10 +985,11 @@ func (m *MerklePrefixMatcher) BindFingerprintsWithContext(namespace string, fing
+ 	if fingerprints, minPrefixLength, ok = m.sanitizeFingerprints(fingerprints, minPrefixLength); !ok {
+ 		return MerklePrefixBindResult{}
+ 	}
+-	m.mu.Lock()
+-	defer m.mu.Unlock()
+-	m.prepareLocked()
+-	return m.bindLocked(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, strings.TrimSpace(authID), m.now())
++	shard := m.shardFor(namespace)
++	shard.mu.Lock()
++	defer shard.mu.Unlock()
++	m.prepareShardLocked(shard)
++	return m.bindShardLocked(shard, namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, strings.TrimSpace(authID), m.now())
+ }
+ 
+ // Touch refreshes an existing sequence or binds it to authID when it is a new extension.
+@@ -950,10 +1018,11 @@ func (m *MerklePrefixMatcher) TouchFingerprintsWithContext(namespace string, fin
+ 	if fingerprints, minPrefixLength, ok = m.sanitizeFingerprints(fingerprints, minPrefixLength); !ok {
+ 		return false
+ 	}
+-	m.mu.Lock()
+-	defer m.mu.Unlock()
+-	m.prepareLocked()
+-	return m.touchLocked(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, strings.TrimSpace(authID), m.now())
++	shard := m.shardFor(namespace)
++	shard.mu.Lock()
++	defer shard.mu.Unlock()
++	m.prepareShardLocked(shard)
++	return m.touchShardLocked(shard, namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, strings.TrimSpace(authID), m.now())
+ }
+ 
+ // Remove removes the exact request sequence when it is still bound to authID.
+@@ -980,18 +1049,19 @@ func (m *MerklePrefixMatcher) RemoveFingerprintsBefore(namespace string, fingerp
+ 	if len(fingerprints) > maxTurns {
+ 		fingerprints = fingerprints[:maxTurns]
+ 	}
+-	m.mu.Lock()
+-	defer m.mu.Unlock()
+-	m.prepareLocked()
+-	ns := m.groups[namespace]
+-	if ns == nil {
++	seqKey, _, okSeq := sequencePrefixKey(fingerprints)
++	if !okSeq {
+ 		return false
+ 	}
+-	prefixKeys := rollingPrefixKeys(fingerprints)
+-	if len(prefixKeys) == 0 {
++	shard := m.shardFor(namespace)
++	shard.mu.Lock()
++	defer shard.mu.Unlock()
++	m.prepareShardLocked(shard)
++	ns := shard.groups[namespace]
++	if ns == nil {
+ 		return false
+ 	}
+-	group := ns.groups[prefixKeys[len(prefixKeys)-1]]
++	group := ns.groups[seqKey]
+ 	if group == nil || group.authID != authID {
+ 		return false
+ 	}
+@@ -999,7 +1069,7 @@ func (m *MerklePrefixMatcher) RemoveFingerprintsBefore(namespace string, fingerp
+ 		// Entry was refreshed/touched by a newer concurrent request; preserve the active binding.
+ 		return false
+ 	}
+-	m.removeGroupLocked(group)
++	shard.removeGroupLocked(group)
+ 	return true
+ }
+ 
+@@ -1009,10 +1079,11 @@ func (m *MerklePrefixMatcher) RemoveSessionBefore(namespace, sessionID, authID s
+ 	if m == nil || namespace == "" || sessionID == "" || authID == "" {
+ 		return false
+ 	}
+-	m.mu.Lock()
+-	defer m.mu.Unlock()
+-	m.prepareLocked()
+-	ns := m.groups[namespace]
++	shard := m.shardFor(namespace)
++	shard.mu.Lock()
++	defer shard.mu.Unlock()
++	m.prepareShardLocked(shard)
++	ns := shard.groups[namespace]
+ 	if ns == nil {
+ 		return false
+ 	}
+@@ -1027,7 +1098,7 @@ func (m *MerklePrefixMatcher) RemoveSessionBefore(namespace, sessionID, authID s
+ 		toRemove = append(toRemove, group)
+ 	}
+ 	for _, group := range toRemove {
+-		m.removeGroupLocked(group)
++		shard.removeGroupLocked(group)
+ 	}
+ 	return len(toRemove) > 0
+ }
+@@ -1037,14 +1108,18 @@ func (m *MerklePrefixMatcher) InvalidateAuth(authID string) {
+ 	if m == nil || authID == "" {
+ 		return
+ 	}
+-	m.mu.Lock()
+-	defer m.mu.Unlock()
+-	for _, namespace := range m.groups {
+-		for _, group := range namespace.groups {
+-			if group.authID == authID {
+-				m.removeGroupLocked(group)
++	m.initShards()
++	for i := range m.shards {
++		shard := &m.shards[i]
++		shard.mu.Lock()
++		for _, namespace := range shard.groups {
++			for _, group := range namespace.groups {
++				if group.authID == authID {
++					shard.removeGroupLocked(group)
++				}
+ 			}
+ 		}
++		shard.mu.Unlock()
+ 	}
+ }
+ 
+@@ -1053,16 +1128,20 @@ func (m *MerklePrefixMatcher) Clear() {
+ 	if m == nil {
+ 		return
+ 	}
+-	m.mu.Lock()
+-	m.groups = make(map[string]*lcpNamespace)
+-	m.lru = list.New()
+-	m.lruElements = make(map[*lcpGroup]*list.Element)
+-	m.groupCount = 0
+-	m.prefixCount = 0
++	m.initShards()
++	for i := range m.shards {
++		shard := &m.shards[i]
++		shard.mu.Lock()
++		shard.groups = nil
++		shard.lruHead = nil
++		shard.lruTail = nil
++		shard.groupCount = 0
++		shard.prefixCount = 0
++		shard.mu.Unlock()
++	}
+ 	// Do NOT reset accessCounter to 0. Keeping accessCounter monotonically increasing
+ 	// across Clear() ensures that in-flight requests with pre-clear generations cannot
+ 	// accidentally evict newly created post-clear bindings.
+-	m.mu.Unlock()
+ }
+ 
+ // LookupSession observes the bound authIDs for an LCP sessionID without side effects or TTL refresh.
+@@ -1071,48 +1150,51 @@ func (m *MerklePrefixMatcher) LookupSession(sessionID string) (authIDs []string,
+ 	if m == nil || sessionID == "" {
+ 		return nil, "", false
+ 	}
+-	m.mu.Lock()
+-	defer m.mu.Unlock()
++	m.initShards()
+ 	now := m.now()
+ 
+-	var expired []*lcpGroup
+-	var active []*lcpGroup
++	var foundNS string
++	seen := make(map[string]struct{})
++	var result []string
+ 
+-	for _, ns := range m.groups {
+-		if ns == nil {
+-			continue
+-		}
+-		for _, group := range ns.groups {
+-			if group == nil || group.sessionID != sessionID {
++	for i := range m.shards {
++		shard := &m.shards[i]
++		shard.mu.Lock()
++		var expired []*lcpGroup
++		for _, ns := range shard.groups {
++			if ns == nil {
+ 				continue
+ 			}
+-			if now.Before(group.expiresAt) {
+-				active = append(active, group)
+-			} else {
+-				expired = append(expired, group)
++			for _, group := range ns.groups {
++				if group == nil || group.sessionID != sessionID {
++					continue
++				}
++				if now.Before(group.expiresAt) {
++					if foundNS == "" {
++						foundNS = group.namespace
++					}
++					if group.authID != "" {
++						if _, exists := seen[group.authID]; !exists {
++							seen[group.authID] = struct{}{}
++							result = append(result, group.authID)
++						}
++					}
++				} else {
++					expired = append(expired, group)
++				}
+ 			}
+ 		}
++		for _, exp := range expired {
++			shard.removeGroupLocked(exp)
++		}
++		shard.mu.Unlock()
+ 	}
+ 
+-	for _, exp := range expired {
+-		m.removeGroupLocked(exp)
+-	}
+-
+-	if len(active) == 0 {
++	if len(result) == 0 {
+ 		return nil, "", false
+ 	}
+-
+-	ns := active[0].namespace
+-	seen := make(map[string]struct{})
+-	var result []string
+-	for _, grp := range active {
+-		if _, exists := seen[grp.authID]; !exists && grp.authID != "" {
+-			seen[grp.authID] = struct{}{}
+-			result = append(result, grp.authID)
+-		}
+-	}
+ 	sort.Strings(result)
+-	return result, ns, len(result) > 0
++	return result, foundNS, true
+ }
+ 
+ func (m *MerklePrefixMatcher) fingerprints(turns []CanonicalTurn) []string {
+@@ -1130,43 +1212,79 @@ func (m *MerklePrefixMatcher) fingerprints(turns []CanonicalTurn) []string {
+ 	return fingerprints
+ }
+ 
+-func (m *MerklePrefixMatcher) prepareLocked() {
+-	if m.groups == nil {
+-		m.groups = make(map[string]*lcpNamespace)
+-	}
+-	if m.lru == nil {
+-		m.lru = list.New()
+-	}
+-	if m.lruElements == nil {
+-		m.lruElements = make(map[*lcpGroup]*list.Element)
++func (m *MerklePrefixMatcher) prepareShardLocked(shard *lcpShard) {
++	if shard.groups == nil {
++		shard.groups = make(map[string]*lcpNamespace)
+ 	}
+-	m.operations++
+-	if m.operations%128 == 0 {
+-		m.cleanupLocked(m.now())
++	shard.operations++
++	if shard.operations%128 == 0 {
++		shard.cleanupLocked(m.now())
+ 	}
+ }
+ 
+-func (m *MerklePrefixMatcher) namespaceLocked(namespace string) *lcpNamespace {
+-	result := m.groups[namespace]
++func (s *lcpShard) namespaceLocked(namespace string) *lcpNamespace {
++	result := s.groups[namespace]
+ 	if result == nil {
+ 		result = &lcpNamespace{
+-			groups:   make(map[string]*lcpGroup),
+-			prefixes: make(map[string]map[string]*lcpGroup),
+-			tails:    make(map[string]map[*lcpGroup]struct{}),
++			groups:   make(map[lcpPrefixKey]*lcpGroup),
++			prefixes: make(map[lcpPrefixKey][]*lcpGroup),
++			tails:    make(map[lcpTailKey][]*lcpGroup),
+ 		}
+-		m.groups[namespace] = result
++		s.groups[namespace] = result
+ 	}
+ 	return result
+ }
+ 
+-func (m *MerklePrefixMatcher) touchLocked(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID string, now time.Time) bool {
+-	ns := m.namespaceLocked(namespace)
+-	key := sequenceKey(fingerprints)
++func (s *lcpShard) linkTailLocked(g *lcpGroup) {
++	g.lruPrev = s.lruTail
++	g.lruNext = nil
++	if s.lruTail != nil {
++		s.lruTail.lruNext = g
++	} else {
++		s.lruHead = g
++	}
++	s.lruTail = g
++	g.inLRU = true
++}
++
++func (s *lcpShard) unlinkLRULocked(g *lcpGroup) {
++	if !g.inLRU {
++		return
++	}
++	if g.lruPrev != nil {
++		g.lruPrev.lruNext = g.lruNext
++	} else if s.lruHead == g {
++		s.lruHead = g.lruNext
++	}
++	if g.lruNext != nil {
++		g.lruNext.lruPrev = g.lruPrev
++	} else if s.lruTail == g {
++		s.lruTail = g.lruPrev
++	}
++	g.lruPrev = nil
++	g.lruNext = nil
++	g.inLRU = false
++}
++
++func (s *lcpShard) moveToTailLocked(g *lcpGroup) {
++	if s.lruTail == g && g.inLRU {
++		return
++	}
++	s.unlinkLRULocked(g)
++	s.linkTailLocked(g)
++}
++
++func (m *MerklePrefixMatcher) touchShardLocked(shard *lcpShard, namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID string, now time.Time) bool {
++	ns := shard.namespaceLocked(namespace)
++	key, _, okSeq := sequencePrefixKey(fingerprints)
++	if !okSeq {
++		return false
++	}
+ 	if existing := ns.groups[key]; existing != nil {
+ 		if !now.Before(existing.expiresAt) {
+ 			// Entry is expired; remove it and re-bind.
+-			m.removeGroupLocked(existing)
+-			m.bindLocked(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, now)
++			shard.removeGroupLocked(existing)
++			m.bindShardLocked(shard, namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, now)
+ 			return true
+ 		}
+ 		if existing.authID != authID {
+@@ -1179,31 +1297,38 @@ func (m *MerklePrefixMatcher) touchLocked(namespace string, fingerprints, tailFi
+ 			}
+ 		}
+ 		existing.expiresAt = now.Add(m.ttl)
+-		existing.lastAccessNumber = m.nextAccessNumberLocked()
++		existing.lastAccessNumber = m.nextAccessNumber()
+ 		existing.environmentDigest = envDigest
+-		if len(tailFingerprints) > 0 && !equalStrings(existing.tailFingerprints, tailFingerprints) {
+-			m.removeGroupLocked(existing)
+-			existing.tailFingerprints = tailFingerprints
+-			m.addGroupLocked(existing)
+-		}
+-		if element := m.lruElements[existing]; element != nil {
+-			m.lru.MoveToBack(element)
++		newTailHashes := hashTurnFingerprints(tailFingerprints)
++		if len(newTailHashes) > 0 && !equalTurnHashes(existing.effectiveTailHashes(), newTailHashes) {
++			shard.removeGroupLocked(existing)
++			existing.tailHashes = compactTailHashes(existing.turnHashes, newTailHashes)
++			shard.addGroupLocked(existing, m.nextAccessNumber())
++		} else {
++			shard.moveToTailLocked(existing)
+ 		}
+ 		return true
+ 	}
+-	m.bindLocked(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, now)
++	m.bindShardLocked(shard, namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, now)
+ 	return true
+ }
+ 
+-func (m *MerklePrefixMatcher) bindLocked(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID string, now time.Time) MerklePrefixBindResult {
++func (m *MerklePrefixMatcher) bindShardLocked(shard *lcpShard, namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID string, now time.Time) MerklePrefixBindResult {
+ 	if len(tailFingerprints) == 0 {
+ 		tailFingerprints = extractTailFingerprints(fingerprints)
+ 	}
+ 	if envDigest == "" {
+ 		envDigest = environmentDigest(fingerprints, minPrefixLength)
+ 	}
+-	ns := m.namespaceLocked(namespace)
+-	key := sequenceKey(fingerprints)
++	ns := shard.namespaceLocked(namespace)
++	prefixKeys, digests := rollingPrefixKeysAndDigests(fingerprints)
++	if len(prefixKeys) == 0 {
++		return MerklePrefixBindResult{}
++	}
++	key := prefixKeys[len(prefixKeys)-1]
++	turnHashes := hashTurnFingerprints(fingerprints)
++	tailHashes := compactTailHashes(turnHashes, hashTurnFingerprints(tailFingerprints))
++
+ 	if existing := ns.groups[key]; existing != nil {
+ 		if now.Before(existing.expiresAt) {
+ 			sessionID := existing.sessionID
+@@ -1211,7 +1336,7 @@ func (m *MerklePrefixMatcher) bindLocked(namespace string, fingerprints, tailFin
+ 			isFork := existing.isFork
+ 			isCompaction := existing.isCompaction
+ 			nodeKind := existing.nodeKind
+-			m.removeGroupLocked(existing)
++			shard.removeGroupLocked(existing)
+ 			reboundGroup := &lcpGroup{
+ 				key:               key,
+ 				namespace:         namespace,
+@@ -1223,13 +1348,12 @@ func (m *MerklePrefixMatcher) bindLocked(namespace string, fingerprints, tailFin
+ 				isCompaction:      isCompaction,
+ 				nodeKind:          nodeKind,
+ 				environmentDigest: envDigest,
+-				fingerprints:      append([]string(nil), fingerprints...),
+-				tailFingerprints:  tailFingerprints,
++				turnHashes:        turnHashes,
++				tailHashes:        tailHashes,
+ 				prefixKeys:        existing.prefixKeys,
+ 				expiresAt:         now.Add(m.ttl),
+-				lastAccessNumber:  m.nextAccessNumberLocked(),
+ 			}
+-			m.addGroupLocked(reboundGroup)
++			shard.addGroupLocked(reboundGroup, m.nextAccessNumber())
+ 			return MerklePrefixBindResult{
+ 				SessionID:       sessionID,
+ 				ParentSessionID: parentSessionID,
+@@ -1239,7 +1363,7 @@ func (m *MerklePrefixMatcher) bindLocked(namespace string, fingerprints, tailFin
+ 				AccessNumber:    reboundGroup.lastAccessNumber,
+ 			}
+ 		}
+-		m.removeGroupLocked(existing)
++		shard.removeGroupLocked(existing)
+ 	}
+ 
+ 	sessionID := ""
+@@ -1247,7 +1371,7 @@ func (m *MerklePrefixMatcher) bindLocked(namespace string, fingerprints, tailFin
+ 	isFork := false
+ 	isCompaction := false
+ 	nodeKind := ""
+-	if match, ok := m.matchLocked(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, now); ok {
++	if match, ok := m.matchShardLocked(shard, namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, now); ok {
+ 		sessionID = match.SessionID
+ 		parentSessionID = match.ParentSessionID
+ 		isFork = match.IsFork
+@@ -1257,15 +1381,14 @@ func (m *MerklePrefixMatcher) bindLocked(namespace string, fingerprints, tailFin
+ 			authID = match.AuthID
+ 		}
+ 	}
+-	prefixKeys := rollingPrefixKeys(fingerprints)
+ 	if sessionID == "" {
+ 		firstKey := ""
+-		if len(prefixKeys) > 0 {
++		if len(digests) > 0 {
+ 			targetIndex := 0
+-			if minPrefixLength > 0 && minPrefixLength <= len(prefixKeys) {
++			if minPrefixLength > 0 && minPrefixLength <= len(digests) {
+ 				targetIndex = minPrefixLength - 1
+ 			}
+-			firstKey = prefixKeys[targetIndex]
++			firstKey = formatPrefixKey(targetIndex+1, digests[targetIndex])
+ 		}
+ 		sessionID = newLCPSessionID(namespace, firstKey)
+ 	}
+@@ -1280,13 +1403,12 @@ func (m *MerklePrefixMatcher) bindLocked(namespace string, fingerprints, tailFin
+ 		isCompaction:      isCompaction,
+ 		nodeKind:          nodeKind,
+ 		environmentDigest: envDigest,
+-		fingerprints:      append([]string(nil), fingerprints...),
+-		tailFingerprints:  tailFingerprints,
++		turnHashes:        turnHashes,
++		tailHashes:        tailHashes,
+ 		prefixKeys:        prefixKeys,
+ 		expiresAt:         now.Add(m.ttl),
+-		lastAccessNumber:  m.nextAccessNumberLocked(),
+ 	}
+-	m.addGroupLocked(createdGroup)
++	shard.addGroupLocked(createdGroup, m.nextAccessNumber())
+ 	return MerklePrefixBindResult{
+ 		SessionID:       sessionID,
+ 		ParentSessionID: parentSessionID,
+@@ -1297,117 +1419,127 @@ func (m *MerklePrefixMatcher) bindLocked(namespace string, fingerprints, tailFin
+ 	}
+ }
+ 
+-func (m *MerklePrefixMatcher) addGroupLocked(group *lcpGroup) {
+-	ns := m.namespaceLocked(group.namespace)
+-	if len(group.prefixKeys) == 0 {
+-		group.prefixKeys = rollingPrefixKeys(group.fingerprints)
++func (g *lcpGroup) effectiveTailHashes() []lcpTurnHash {
++	if len(g.tailHashes) > 0 {
++		return g.tailHashes
+ 	}
+-	ns.groups[group.key] = group
+-	for _, prefix := range group.prefixKeys {
+-		bucket := ns.prefixes[prefix]
+-		if bucket == nil {
+-			bucket = make(map[string]*lcpGroup)
+-			ns.prefixes[prefix] = bucket
++	if len(g.turnHashes) > maxCompactionProbeWindow {
++		return g.turnHashes[len(g.turnHashes)-maxCompactionProbeWindow:]
++	}
++	return g.turnHashes
++}
++
++func appendGroupToSlice(slice []*lcpGroup, g *lcpGroup) []*lcpGroup {
++	for i, existing := range slice {
++		if existing == g || (existing != nil && existing.key == g.key) {
++			slice[i] = g
++			return slice
++		}
++	}
++	return append(slice, g)
++}
++
++func removeGroupFromSlice(slice []*lcpGroup, g *lcpGroup) []*lcpGroup {
++	for i, existing := range slice {
++		if existing == g {
++			last := len(slice) - 1
++			slice[i] = slice[last]
++			slice[last] = nil
++			return slice[:last]
+ 		}
+-		bucket[group.key] = group
+ 	}
+-	tails := group.tailFingerprints
+-	if len(tails) == 0 {
+-		tails = group.fingerprints
++	return slice
++}
++
++func (s *lcpShard) addGroupLocked(group *lcpGroup, accessNum uint64) {
++	ns := s.namespaceLocked(group.namespace)
++	ns.groups[group.key] = group
++	for _, prefix := range group.prefixKeys {
++		ns.prefixes[prefix] = appendGroupToSlice(ns.prefixes[prefix], group)
+ 	}
++	tails := group.effectiveTailHashes()
+ 	if len(tails) >= minCompactionOverlapTurns {
+-		tailKey := tails[len(tails)-2] + "\x00" + tails[len(tails)-1]
++		tailKey := lcpTailKeyOf(tails[len(tails)-2], tails[len(tails)-1])
+ 		if ns.tails == nil {
+-			ns.tails = make(map[string]map[*lcpGroup]struct{})
++			ns.tails = make(map[lcpTailKey][]*lcpGroup)
+ 		}
+-		bucket := ns.tails[tailKey]
+-		if bucket == nil {
+-			bucket = make(map[*lcpGroup]struct{})
+-			ns.tails[tailKey] = bucket
+-		}
+-		bucket[group] = struct{}{}
++		ns.tails[tailKey] = appendGroupToSlice(ns.tails[tailKey], group)
+ 	}
+-	group.lastAccessNumber = m.nextAccessNumberLocked()
+-	m.lruElements[group] = m.lru.PushBack(group)
+-	m.groupCount++
+-	m.prefixCount += len(group.prefixKeys)
+-	for m.groupCount > m.maxGroups || m.prefixCount > m.maxPrefixes {
+-		oldest := m.lru.Front()
++	group.lastAccessNumber = accessNum
++	s.linkTailLocked(group)
++	s.groupCount++
++	s.prefixCount += len(group.prefixKeys)
++	for s.groupCount > s.maxGroups || s.prefixCount > s.maxPrefixes {
++		oldest := s.lruHead
+ 		if oldest == nil {
+ 			break
+ 		}
+-		oldGroup, _ := oldest.Value.(*lcpGroup)
+-		if oldGroup == nil {
+-			m.lru.Remove(oldest)
+-			continue
+-		}
+-		m.removeGroupLocked(oldGroup)
++		s.removeGroupLocked(oldest)
+ 	}
+ }
+ 
+-func (m *MerklePrefixMatcher) removeGroupLocked(group *lcpGroup) {
++func (s *lcpShard) removeGroupLocked(group *lcpGroup) {
+ 	if group == nil {
+ 		return
+ 	}
+-	ns := m.groups[group.namespace]
++	ns := s.groups[group.namespace]
+ 	if ns != nil {
+ 		if current := ns.groups[group.key]; current == group {
+ 			delete(ns.groups, group.key)
+ 		}
+ 		for _, prefix := range group.prefixKeys {
+ 			bucket := ns.prefixes[prefix]
+-			if bucket == nil {
++			if len(bucket) == 0 {
+ 				continue
+ 			}
+-			delete(bucket, group.key)
++			bucket = removeGroupFromSlice(bucket, group)
+ 			if len(bucket) == 0 {
+ 				delete(ns.prefixes, prefix)
++			} else {
++				ns.prefixes[prefix] = bucket
+ 			}
+ 		}
+-		tails := group.tailFingerprints
+-		if len(tails) == 0 {
+-			tails = group.fingerprints
+-		}
++		tails := group.effectiveTailHashes()
+ 		if len(tails) >= minCompactionOverlapTurns && ns.tails != nil {
+-			tailKey := tails[len(tails)-2] + "\x00" + tails[len(tails)-1]
+-			if bucket := ns.tails[tailKey]; bucket != nil {
+-				delete(bucket, group)
++			tailKey := lcpTailKeyOf(tails[len(tails)-2], tails[len(tails)-1])
++			if bucket := ns.tails[tailKey]; len(bucket) > 0 {
++				bucket = removeGroupFromSlice(bucket, group)
+ 				if len(bucket) == 0 {
+ 					delete(ns.tails, tailKey)
++				} else {
++					ns.tails[tailKey] = bucket
+ 				}
+ 			}
+ 		}
+ 		if len(ns.groups) == 0 {
+-			delete(m.groups, group.namespace)
++			delete(s.groups, group.namespace)
+ 		}
+ 	}
+-	if element := m.lruElements[group]; element != nil {
+-		m.lru.Remove(element)
+-		delete(m.lruElements, group)
+-	}
+-	if m.groupCount > 0 {
+-		m.groupCount--
++	s.unlinkLRULocked(group)
++	if s.groupCount > 0 {
++		s.groupCount--
+ 	}
+-	if m.prefixCount >= len(group.prefixKeys) {
+-		m.prefixCount -= len(group.prefixKeys)
++	if s.prefixCount >= len(group.prefixKeys) {
++		s.prefixCount -= len(group.prefixKeys)
+ 	} else {
+-		m.prefixCount = 0
++		s.prefixCount = 0
+ 	}
+ }
+ 
+-func (m *MerklePrefixMatcher) matchLocked(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, now time.Time) (MerklePrefixMatch, bool) {
+-	ns := m.groups[namespace]
++func (m *MerklePrefixMatcher) matchShardLocked(shard *lcpShard, namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, now time.Time) (MerklePrefixMatch, bool) {
++	ns := shard.groups[namespace]
+ 	if ns == nil || len(fingerprints) == 0 || minPrefixLength <= 0 || minPrefixLength > len(fingerprints) {
+ 		return MerklePrefixMatch{}, false
+ 	}
+-	prefixKeys := rollingPrefixKeys(fingerprints)
++	prefixKeys, digests := rollingPrefixKeysAndDigests(fingerprints)
++	turnHashes := hashTurnFingerprints(fingerprints)
+ 	low, high := minPrefixLength, len(fingerprints)
+ 	var best *lcpGroup
+ 	bestLength := 0
+ 	for low <= high {
+ 		middle := low + (high-low)/2
+ 		prefix := prefixKeys[middle-1]
+-		candidate := newestMatchingGroup(ns.prefixes[prefix], fingerprints[:middle], now)
++		candidate := newestMatchingGroup(ns.prefixes[prefix], turnHashes[:middle], now)
+ 		if candidate == nil {
+ 			high = middle - 1
+ 			continue
+@@ -1418,10 +1550,8 @@ func (m *MerklePrefixMatcher) matchLocked(namespace string, fingerprints, tailFi
+ 	}
+ 	if best != nil {
+ 		best.expiresAt = now.Add(m.ttl)
+-		best.lastAccessNumber = m.nextAccessNumberLocked()
+-		if element := m.lruElements[best]; element != nil {
+-			m.lru.MoveToBack(element)
+-		}
++		best.lastAccessNumber = m.nextAccessNumber()
++		shard.moveToTailLocked(best)
+ 
+ 		sessionID := best.sessionID
+ 		parentSessionID := best.parentSessionID
+@@ -1431,17 +1561,17 @@ func (m *MerklePrefixMatcher) matchLocked(namespace string, fingerprints, tailFi
+ 		// Divergence check:
+ 		// A request represents a true fork if the longest matched common prefix is strictly
+ 		// shorter than the matched group's trajectory, and the request extends past that prefix.
+-		if bestLength < len(best.fingerprints) && len(fingerprints) > bestLength {
++		if bestLength < len(best.turnHashes) && len(fingerprints) > bestLength {
+ 			// Before declaring this a divergent fork, check if the candidate request preserves
+ 			// a trailing subsequence of the parent trajectory (in-place compaction milestone).
+-			if compactionMatch, okCompaction := m.matchCompactionLocked(ns, namespace, fingerprints, tailFingerprints, envDigest, prefixKeys, minPrefixLength, bestLength, now); okCompaction {
++			if compactionMatch, okCompaction := m.matchCompactionShardLocked(shard, ns, namespace, fingerprints, tailFingerprints, envDigest, digests, minPrefixLength, bestLength, now); okCompaction {
+ 				return compactionMatch, true
+ 			}
+ 
+ 			isFork = true
+ 			nodeKind = "fork"
+-			parentSessionID = newLCPSessionID(namespace, prefixKeys[bestLength-1])
+-			sessionID = newLCPSessionID(namespace, prefixKeys[bestLength])
++			parentSessionID = newLCPSessionID(namespace, formatPrefixKey(bestLength, digests[bestLength-1]))
++			sessionID = newLCPSessionID(namespace, formatPrefixKey(bestLength+1, digests[bestLength]))
+ 		}
+ 
+ 		return MerklePrefixMatch{
+@@ -1456,14 +1586,15 @@ func (m *MerklePrefixMatcher) matchLocked(namespace string, fingerprints, tailFi
+ 		}, true
+ 	}
+ 
+-	return m.matchCompactionLocked(ns, namespace, fingerprints, tailFingerprints, envDigest, prefixKeys, minPrefixLength, 0, now)
++	return m.matchCompactionShardLocked(shard, ns, namespace, fingerprints, tailFingerprints, envDigest, digests, minPrefixLength, 0, now)
+ }
+ 
+-func (m *MerklePrefixMatcher) matchCompactionLocked(ns *lcpNamespace, namespace string, fingerprints, tailFingerprints []string, envDigest string, prefixKeys []string, minPrefixLength int, bestLength int, now time.Time) (MerklePrefixMatch, bool) {
+-	candTail := tailFingerprints
+-	if len(candTail) == 0 {
+-		candTail = extractTailFingerprints(fingerprints)
++func (m *MerklePrefixMatcher) matchCompactionShardLocked(shard *lcpShard, ns *lcpNamespace, namespace string, fingerprints, tailFingerprints []string, envDigest string, digests [][32]byte, minPrefixLength int, bestLength int, now time.Time) (MerklePrefixMatch, bool) {
++	candTailStr := tailFingerprints
++	if len(candTailStr) == 0 {
++		candTailStr = extractTailFingerprints(fingerprints)
+ 	}
++	candTail := hashTurnFingerprints(candTailStr)
+ 	n := len(candTail)
+ 	if n < minCompactionOverlapTurns {
+ 		return MerklePrefixMatch{}, false
+@@ -1475,42 +1606,42 @@ func (m *MerklePrefixMatcher) matchCompactionLocked(ns *lcpNamespace, namespace
+ 
+ 	minEnd := minCompactionOverlapTurns - 1
+ 	for candEnd := n - 1; candEnd >= minEnd; candEnd-- {
+-		tailKey := candTail[candEnd-1] + "\x00" + candTail[candEnd]
++		tailKey := lcpTailKeyOf(candTail[candEnd-1], candTail[candEnd])
+ 		candidateGroups := ns.tails[tailKey]
+ 		if len(candidateGroups) == 0 {
+ 			continue
+ 		}
+ 		// Lazy prune expired entries from the bucket and count live active groups
+-		activeCount := 0
+-		for group := range candidateGroups {
++		live := candidateGroups[:0]
++		for _, group := range candidateGroups {
+ 			if group == nil || !now.Before(group.expiresAt) {
+-				delete(candidateGroups, group)
+ 				continue
+ 			}
+-			activeCount++
++			live = append(live, group)
+ 		}
+-		if len(candidateGroups) == 0 {
++		for k := len(live); k < len(candidateGroups); k++ {
++			candidateGroups[k] = nil
++		}
++		if len(live) == 0 {
+ 			delete(ns.tails, tailKey)
+ 			continue
+ 		}
+-		if activeCount > maxTailsPerKey {
++		ns.tails[tailKey] = live
++		if len(live) > maxTailsPerKey {
+ 			hasOverflow = true
+ 			continue
+ 		}
+-		for group := range candidateGroups {
++		for _, group := range live {
+ 			if group.environmentDigest != envDigest {
+ 				continue
+ 			}
+-			tails := group.tailFingerprints
+-			if len(tails) == 0 {
+-				tails = group.fingerprints
+-			}
++			tails := group.effectiveTailHashes()
+ 			tLen := len(tails)
+ 			if tLen < minCompactionOverlapTurns {
+ 				continue
+ 			}
+-			overlap := calculateOverlap(candTail, tails, candEnd, tLen-1)
+-			if overlap >= minCompactionOverlapTurns && isCompactionOverlap(len(fingerprints), len(candTail), candEnd, len(group.fingerprints), tLen, tLen-1, overlap, minPrefixLength, bestLength) {
++			overlap := calculateHashOverlap(candTail, tails, candEnd, tLen-1)
++			if overlap >= minCompactionOverlapTurns && isCompactionOverlap(len(fingerprints), len(candTail), candEnd, len(group.turnHashes), tLen, tLen-1, overlap, minPrefixLength, bestLength) {
+ 				if overlap > bestOverlap {
+ 					bestOverlap = overlap
+ 					maxCandidates = []*lcpGroup{group}
+@@ -1557,13 +1688,14 @@ func (m *MerklePrefixMatcher) matchCompactionLocked(ns *lcpNamespace, namespace
+ 	best := leaves[0]
+ 
+ 	best.expiresAt = now.Add(m.ttl)
+-	best.lastAccessNumber = m.nextAccessNumberLocked()
+-	if element := m.lruElements[best]; element != nil {
+-		m.lru.MoveToBack(element)
+-	}
++	best.lastAccessNumber = m.nextAccessNumber()
++	shard.moveToTailLocked(best)
+ 
+ 	parentSessionID := best.sessionID
+-	seqKey := sequenceKey(fingerprints)
++	seqKey := ""
++	if len(digests) > 0 {
++		seqKey = formatPrefixKey(len(digests), digests[len(digests)-1])
++	}
+ 	sessionID := newLCPCompactionSessionID(namespace, parentSessionID, seqKey)
+ 
+ 	return MerklePrefixMatch{
+@@ -1647,7 +1779,7 @@ func newLCPCompactionSessionID(namespace, parentSessionID, seqKey string) string
+ 	return "lcp:v1:" + hex.EncodeToString(sum[:])
+ }
+ 
+-func calculateOverlap(cand, parent []string, candEnd, parentEnd int) int {
++func calculateHashOverlap(cand, parent []lcpTurnHash, candEnd, parentEnd int) int {
+ 	overlap := 0
+ 	for overlap < maxCompactionProbeWindow &&
+ 		candEnd-overlap >= 0 &&
+@@ -1658,16 +1790,16 @@ func calculateOverlap(cand, parent []string, candEnd, parentEnd int) int {
+ 	return overlap
+ }
+ 
+-func newestMatchingGroup(bucket map[string]*lcpGroup, fingerprints []string, now time.Time) *lcpGroup {
++func newestMatchingGroup(bucket []*lcpGroup, turnHashes []lcpTurnHash, now time.Time) *lcpGroup {
+ 	var best *lcpGroup
+ 	for _, group := range bucket {
+-		if group == nil || !now.Before(group.expiresAt) || group.minPrefixLength > len(fingerprints) || len(group.fingerprints) < len(fingerprints) || !equalStrings(group.fingerprints[:len(fingerprints)], fingerprints) {
++		if group == nil || !now.Before(group.expiresAt) || group.minPrefixLength > len(turnHashes) || len(group.turnHashes) < len(turnHashes) || !equalTurnHashes(group.turnHashes[:len(turnHashes)], turnHashes) {
+ 			continue
+ 		}
+ 		// Prefer the longest known trajectory so an exact prefix match on an earlier turn
+ 		// does not mask a deeper divergent fork. Break ties by recency of access.
+-		if best == nil || len(group.fingerprints) > len(best.fingerprints) ||
+-			(len(group.fingerprints) == len(best.fingerprints) &&
++		if best == nil || len(group.turnHashes) > len(best.turnHashes) ||
++			(len(group.turnHashes) == len(best.turnHashes) &&
+ 				(group.lastAccessNumber > best.lastAccessNumber ||
+ 					(group.lastAccessNumber == best.lastAccessNumber && group.expiresAt.After(best.expiresAt)))) {
+ 			best = group
+@@ -1676,18 +1808,13 @@ func newestMatchingGroup(bucket map[string]*lcpGroup, fingerprints []string, now
+ 	return best
+ }
+ 
+-func (m *MerklePrefixMatcher) nextAccessNumberLocked() uint64 {
+-	m.accessCounter++
+-	return m.accessCounter
++func (m *MerklePrefixMatcher) nextAccessNumber() uint64 {
++	return m.accessCounter.Add(1)
+ }
+ 
+-func (m *MerklePrefixMatcher) cleanupLocked(now time.Time) {
+-	for _, namespace := range m.groups {
+-		for _, group := range namespace.groups {
+-			if !now.Before(group.expiresAt) {
+-				m.removeGroupLocked(group)
+-			}
+-		}
++func (s *lcpShard) cleanupLocked(now time.Time) {
++	for s.lruHead != nil && !now.Before(s.lruHead.expiresAt) {
++		s.removeGroupLocked(s.lruHead)
+ 	}
+ }
+ 
+@@ -1700,29 +1827,121 @@ func minimumAffinityPrefixLength(turns []CanonicalTurn) int {
+ 	return 0
+ }
+ 
+-func rollingPrefixKeys(fingerprints []string) []string {
+-	keys := make([]string, 0, len(fingerprints))
++func hexNibble(b byte) (byte, bool) {
++	switch {
++	case b >= '0' && b <= '9':
++		return b - '0', true
++	case b >= 'a' && b <= 'f':
++		return b - 'a' + 10, true
++	case b >= 'A' && b <= 'F':
++		return b - 'A' + 10, true
++	default:
++		return 0, false
++	}
++}
++
++func hashTurnFingerprint(fp string) lcpTurnHash {
++	var out lcpTurnHash
++	if len(fp) == 64 {
++		valid := true
++		for i := 0; i < 16; i++ {
++			hi, ok1 := hexNibble(fp[i*2])
++			lo, ok2 := hexNibble(fp[i*2+1])
++			if !ok1 || !ok2 {
++				valid = false
++				break
++			}
++			out[i] = (hi << 4) | lo
++		}
++		if valid {
++			return out
++		}
++	}
++	sum := sha256.Sum256([]byte(fp))
++	copy(out[:], sum[:16])
++	return out
++}
++
++func hashTurnFingerprints(fps []string) []lcpTurnHash {
++	if len(fps) == 0 {
++		return nil
++	}
++	out := make([]lcpTurnHash, len(fps))
++	for i, fp := range fps {
++		out[i] = hashTurnFingerprint(fp)
++	}
++	return out
++}
++
++func compactTailHashes(turnHashes, tailHashes []lcpTurnHash) []lcpTurnHash {
++	if len(tailHashes) == 0 {
++		return nil
++	}
++	start := 0
++	if len(turnHashes) > maxCompactionProbeWindow {
++		start = len(turnHashes) - maxCompactionProbeWindow
++	}
++	if equalTurnHashes(turnHashes[start:], tailHashes) {
++		return nil
++	}
++	return tailHashes
++}
++
++func lcpTailKeyOf(a, b lcpTurnHash) lcpTailKey {
++	var buf [32]byte
++	copy(buf[:16], a[:])
++	copy(buf[16:], b[:])
++	sum := sha256.Sum256(buf[:])
++	var key lcpTailKey
++	copy(key[:], sum[:16])
++	return key
++}
++
++func rollingPrefixKeysAndDigests(fingerprints []string) ([]lcpPrefixKey, [][32]byte) {
++	keys := make([]lcpPrefixKey, len(fingerprints))
++	digests := make([][32]byte, len(fingerprints))
+ 	var previous [32]byte
++	hash := sha256.New()
++	var sep = [1]byte{0}
+ 	for index, fingerprint := range fingerprints {
+-		hash := sha256.New()
++		hash.Reset()
+ 		_, _ = hash.Write(previous[:])
+-		_, _ = hash.Write([]byte("\x00"))
++		_, _ = hash.Write(sep[:])
+ 		_, _ = hash.Write([]byte(fingerprint))
+-		sum := hash.Sum(nil)
+-		for offset, value := range sum {
+-			previous[offset] = value
+-		}
+-		keys = append(keys, strconv.Itoa(index+1)+":"+hex.EncodeToString(previous[:]))
++		var sum [32]byte
++		hash.Sum(sum[:0])
++		previous = sum
++		digests[index] = sum
++		keys[index].depth = uint16(index + 1)
++		copy(keys[index].hash[:], sum[:16])
+ 	}
+-	return keys
++	return keys, digests
+ }
+ 
+-func sequenceKey(fingerprints []string) string {
+-	keys := rollingPrefixKeys(fingerprints)
+-	if len(keys) == 0 {
+-		return ""
++func sequencePrefixKey(fingerprints []string) (lcpPrefixKey, [32]byte, bool) {
++	if len(fingerprints) == 0 {
++		return lcpPrefixKey{}, [32]byte{}, false
+ 	}
+-	return keys[len(keys)-1]
++	var previous [32]byte
++	hash := sha256.New()
++	var sep = [1]byte{0}
++	for _, fingerprint := range fingerprints {
++		hash.Reset()
++		_, _ = hash.Write(previous[:])
++		_, _ = hash.Write(sep[:])
++		_, _ = hash.Write([]byte(fingerprint))
++		var sum [32]byte
++		hash.Sum(sum[:0])
++		previous = sum
++	}
++	var key lcpPrefixKey
++	key.depth = uint16(len(fingerprints))
++	copy(key.hash[:], previous[:16])
++	return key, previous, true
++}
++
++func formatPrefixKey(depth int, digest [32]byte) string {
++	return strconv.Itoa(depth) + ":" + hex.EncodeToString(digest[:])
+ }
+ 
+ func newLCPSessionID(namespace, firstPrefix string) string {
+@@ -1730,7 +1949,7 @@ func newLCPSessionID(namespace, firstPrefix string) string {
+ 	return "lcp:v1:" + hex.EncodeToString(sum[:])
+ }
+ 
+-func equalStrings(left, right []string) bool {
++func equalTurnHashes(left, right []lcpTurnHash) bool {
+ 	if len(left) != len(right) {
+ 		return false
+ 	}
+@@ -1741,3 +1960,62 @@ func equalStrings(left, right []string) bool {
+ 	}
+ 	return true
+ }
++
++// Test inspection helpers (package-internal).
++
++func (m *MerklePrefixMatcher) lookupGroupForTest(namespace string, fingerprints []string) *lcpGroup {
++	key, _, ok := sequencePrefixKey(fingerprints)
++	if !ok {
++		return nil
++	}
++	shard := m.shardFor(namespace)
++	shard.mu.Lock()
++	defer shard.mu.Unlock()
++	ns := shard.groups[namespace]
++	if ns == nil {
++		return nil
++	}
++	return ns.groups[key]
++}
++
++func (m *MerklePrefixMatcher) setGroupExpiresAtForTest(namespace string, fingerprints []string, t time.Time) bool {
++	key, _, ok := sequencePrefixKey(fingerprints)
++	if !ok {
++		return false
++	}
++	shard := m.shardFor(namespace)
++	shard.mu.Lock()
++	defer shard.mu.Unlock()
++	ns := shard.groups[namespace]
++	if ns == nil {
++		return false
++	}
++	g := ns.groups[key]
++	if g == nil {
++		return false
++	}
++	g.expiresAt = t
++	return true
++}
++
++func (m *MerklePrefixMatcher) injectGroupForTest(namespace, authID, sessionID string, fingerprints []string, expiresAt time.Time) {
++	prefixKeys, _ := rollingPrefixKeysAndDigests(fingerprints)
++	if len(prefixKeys) == 0 {
++		return
++	}
++	shard := m.shardFor(namespace)
++	shard.mu.Lock()
++	defer shard.mu.Unlock()
++	m.prepareShardLocked(shard)
++	g := &lcpGroup{
++		key:             prefixKeys[len(prefixKeys)-1],
++		namespace:       namespace,
++		authID:          authID,
++		sessionID:       sessionID,
++		minPrefixLength: 1,
++		turnHashes:      hashTurnFingerprints(fingerprints),
++		prefixKeys:      prefixKeys,
++		expiresAt:       expiresAt,
++	}
++	shard.addGroupLocked(g, m.nextAccessNumber())
++}
+diff --git a/sdk/cliproxy/session/lcp_lookup_test.go b/sdk/cliproxy/session/lcp_lookup_test.go
+index e407d5d..7c067af 100644
+--- a/sdk/cliproxy/session/lcp_lookup_test.go
++++ b/sdk/cliproxy/session/lcp_lookup_test.go
+@@ -28,26 +28,17 @@ func TestMerklePrefixMatcher_LookupSession_PartialExpiration_ControllableClock(t
+ 	}
+ 
+ 	// Record group 2 state
+-	matcher.mu.Lock()
+-	nsObj := matcher.groups[ns]
+-	group2 := nsObj.groups[sequenceKey([]string{"turn1", "turn2"})]
++	group2 := matcher.lookupGroupForTest(ns, []string{"turn1", "turn2"})
+ 	if group2 == nil {
+-		matcher.mu.Unlock()
+ 		t.Fatalf("expected group2 to exist")
+ 	}
+ 	expectedExpiresAt := group2.expiresAt
+ 	expectedAccessNumber := group2.lastAccessNumber
+-	matcher.mu.Unlock()
+ 
+ 	// 3. Explicitly expire group 1 while keeping group 2 active
+-	matcher.mu.Lock()
+-	group1 := nsObj.groups[sequenceKey([]string{"turn1"})]
+-	if group1 == nil {
+-		matcher.mu.Unlock()
++	if !matcher.setGroupExpiresAtForTest(ns, []string{"turn1"}, mockNow.Add(-time.Minute)) {
+ 		t.Fatalf("expected group1 to exist")
+ 	}
+-	group1.expiresAt = mockNow.Add(-time.Minute)
+-	matcher.mu.Unlock()
+ 
+ 	// 4. LookupSession: must return auth-1 without error, must not report false/unbound
+ 	authIDs, nsResult, ok := matcher.LookupSession(sessionID)
+@@ -62,11 +53,10 @@ func TestMerklePrefixMatcher_LookupSession_PartialExpiration_ControllableClock(t
+ 	}
+ 
+ 	// 5. Assert group 1 was removed and group 2 was NOT mutated (TTL/accessNumber untouched)
+-	matcher.mu.Lock()
+-	if nsObj.groups[sequenceKey([]string{"turn1"})] != nil {
++	if matcher.lookupGroupForTest(ns, []string{"turn1"}) != nil {
+ 		t.Fatalf("expected expired group1 to be removed by LookupSession")
+ 	}
+-	group2After := nsObj.groups[sequenceKey([]string{"turn1", "turn2"})]
++	group2After := matcher.lookupGroupForTest(ns, []string{"turn1", "turn2"})
+ 	if group2After == nil {
+ 		t.Fatalf("expected active group2 to still exist")
+ 	}
+@@ -76,7 +66,6 @@ func TestMerklePrefixMatcher_LookupSession_PartialExpiration_ControllableClock(t
+ 	if group2After.lastAccessNumber != expectedAccessNumber {
+ 		t.Fatalf("group2 lastAccessNumber was modified: original=%d, after=%d", expectedAccessNumber, group2After.lastAccessNumber)
+ 	}
+-	matcher.mu.Unlock()
+ 
+ 	// 6. Advance clock past group 2 expiration
+ 	mockNow = mockNow.Add(15 * time.Minute)
+@@ -94,20 +83,7 @@ func TestMerklePrefixMatcher_LookupSession_ConflictingTrajectories(t *testing.T)
+ 	sessionID := bindRes1.SessionID
+ 
+ 	// Manually inject a second group with different authID sharing the same sessionID
+-	matcher.mu.Lock()
+-	groupConflict := &lcpGroup{
+-		key:              sequenceKey([]string{"turnA", "turnB"}),
+-		namespace:        ns,
+-		authID:           "auth-b",
+-		sessionID:        sessionID,
+-		minPrefixLength:  1,
+-		fingerprints:     []string{"turnA", "turnB"},
+-		prefixKeys:       rollingPrefixKeys([]string{"turnA", "turnB"}),
+-		expiresAt:        time.Now().Add(10 * time.Minute),
+-		lastAccessNumber: matcher.nextAccessNumberLocked(),
+-	}
+-	matcher.addGroupLocked(groupConflict)
+-	matcher.mu.Unlock()
++	matcher.injectGroupForTest(ns, "auth-b", sessionID, []string{"turnA", "turnB"}, time.Now().Add(10*time.Minute))
+ 
+ 	authIDs, _, ok := matcher.LookupSession(sessionID)
+ 	if !ok {

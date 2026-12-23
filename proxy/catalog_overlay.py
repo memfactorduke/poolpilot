@@ -11,7 +11,6 @@ Use an account without Ultrafast; the hub adds Ultrafast per account itself. Poi
 the results with `models.catalog` and `models.codex-catalog` in its configuration.
 """
 import argparse
-import copy
 import json
 import re
 import time
@@ -39,9 +38,8 @@ def merge_client_models(upstream, live):
     """OpenAI's live entries win; upstream-only entries (older or baseline models) stay."""
     fresh = []
     for model in live['models']:
-        model = copy.deepcopy(model)
-        model['service_tiers'] = [tier for tier in model.get('service_tiers') or [] if tier.get('id') != 'ultrafast']
-        fresh.append(model)
+        tiers = [tier for tier in model.get('service_tiers') or [] if tier.get('id') != 'ultrafast']
+        fresh.append({**model, 'service_tiers': tiers})
     known = {model['slug'] for model in fresh}
     return {'models': fresh + [model for model in upstream['models'] if model['slug'] not in known]}
 
@@ -71,10 +69,13 @@ def add_claude_56(entries):
 
 def merge_models(upstream, live, now=None):
     """Add each listed live chat model missing from a paid section, cloned from its family's newest entry."""
-    merged = copy.deepcopy(upstream)
+    merged = dict(upstream)
+    if 'claude' in merged:
+        merged['claude'] = list(merged['claude'])
     added = []
     for section in PAID_SECTIONS:
-        entries = merged[section]
+        entries = list(merged[section])
+        merged[section] = entries
         present = {entry['id'] for entry in entries}
         position = 0
         for model in live['models']:
@@ -84,9 +85,15 @@ def merge_models(upstream, live, now=None):
             peers = [entry for entry in entries if family(entry['id']) == family(slug)]
             if not peers:
                 continue
-            entry = copy.deepcopy(max(peers, key=lambda peer: peer.get('created', 0)))
-            entry.update(id=slug, display_name=display_name(slug), description=model['description'],
-                         created=int(now or time.time()), context_length=model['context_window'])
+            template = max(peers, key=lambda peer: peer.get('created', 0))
+            entry = {
+                **template,
+                'id': slug,
+                'display_name': display_name(slug),
+                'description': model['description'],
+                'created': int(now or time.time()),
+                'context_length': model['context_window'],
+            }
             # New models lead the section, in the live catalog's order, as the newest ones.
             entries.insert(position, entry)
             position += 1
