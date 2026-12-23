@@ -119,6 +119,58 @@ class SpeedsTest(unittest.TestCase):
             speeds.open_turns(Path(root), since, cache)
             self.assertLessEqual(len(cache), 2)
 
+    def test_open_turns_resumes_mid_write_oversize_request_and_completed_lines(self):
+        now = int(datetime.now(timezone.utc).timestamp())
+        t_ask = datetime.fromtimestamp(now - 5, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        t_done = datetime.fromtimestamp(now - 2, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        req_line = (f'Timestamp: {t_ask}\nEvent: websocket.request\n'
+                    + json.dumps({"type": "response.create", "model": "gpt-6.1-sol", "input": "A" * 300000},
+                                 separators=(",", ":")) + "\n")
+        # Turn 1: 300 KiB "output" BEFORE "usage" (split right across "usage" before '\n').
+        done_tail_usage = (
+            f'Timestamp: {t_done}\nEvent: websocket.response\n'
+            + json.dumps({
+                "type": "response.completed",
+                "response": {"model": "gpt-6.1-sol", "output": [{"text": "B" * 300000}],
+                             "usage": completed(420, 75, "default", 15000, 12000)["response"]["usage"]},
+            }, separators=(",", ":")) + "\n"
+        )
+        # Turn 2: "usage" BEFORE 300 KiB "output" (split mid-output before '\n').
+        comp_early = completed(180, 25, "default", 5000, 3000)
+        comp_early["response"]["output"] = [{"text": "C" * 300000}]
+        done_early_usage = (f'Timestamp: {t_done}\nEvent: websocket.response\n'
+                            + json.dumps(comp_early, separators=(",", ":")) + "\n")
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "request-log-parts-websocket-timeline-split"
+            folder.mkdir()
+            f = folder / "request-1.tmp"
+            oc = speeds.OpenTurnCache()
+            # 1. Split >256 KiB response.create line mid-write before its trailing '\n'.
+            f.write_text(req_line[:-20])
+            self.assertEqual(speeds.open_turns_summary(Path(root), now - 300, oc)["turns"], 0)
+            # 2. Finish response.create and write >256 KiB response.completed split mid-"usage" before '\n'.
+            with open(f, "a") as fh:
+                fh.write(req_line[-20:] + done_tail_usage[:-30])
+            self.assertEqual(speeds.open_turns_summary(Path(root), now - 300, oc)["turns"], 0)
+            # 3. Flush the remaining 30 bytes + '\n' of Turn 1 and start Turn 2 split mid-output.
+            with open(f, "a") as fh:
+                fh.write(done_tail_usage[-30:] + req_line + done_early_usage[:-50])
+            s3 = speeds.open_turns_summary(Path(root), now - 300, oc)
+            self.assertEqual((s3["turns"], s3["input_tokens"], s3["cached_input_tokens"],
+                              s3["output_tokens"], s3["reasoning_tokens"]),
+                             (1, 15000, 12000, 420, 75))
+            # 4. Finish Turn 2 -> both turns counted and compact long-line state fully cleared.
+            with open(f, "a") as fh:
+                fh.write(done_early_usage[-50:])
+            s4 = speeds.open_turns_summary(Path(root), now - 300, oc)
+            self.assertEqual((s4["turns"], s4["input_tokens"], s4["cached_input_tokens"],
+                              s4["output_tokens"], s4["reasoning_tokens"]),
+                             (2, 20000, 15000, 600, 100))
+            state = next(iter(oc.values()))
+            self.assertIsNone(state.long_kind)
+            self.assertIsNone(state.long_tail)
+            self.assertIsNone(state.long_usage)
+
     def test_live_burn_ring_and_open_turns_summary_subtract_closed_sessions(self):
         ring = speeds.LiveBurnRing(slots=300)
         ring.add(1000, 100, 80, 20, 5)

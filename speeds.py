@@ -662,7 +662,7 @@ class _OpenFileState:
 
     __slots__ = (
         "ino", "offset", "mtime_ns", "stamp_us", "event", "asked_us",
-        "prewarm", "in_turn", "turn_seq", "turns", "gen",
+        "prewarm", "in_turn", "turn_seq", "turns", "gen", "long_kind", "long_tail", "long_usage",
     )
 
     def __init__(self, ino, gen):
@@ -677,6 +677,9 @@ class _OpenFileState:
         self.turn_seq = 0
         self.turns = None  # lazily allocated array('q'): 6 int64s per turn
         self.gen = gen
+        self.long_kind = None  # str while mid-write inside an unterminated >256 KiB line
+        self.long_tail = None  # <= 32 KiB bytearray only while mid-write inside a >256 KiB _DONE line
+        self.long_usage = None  # tiny parsed usage dict if found before trailing >256 KiB output
 
     def add_turn(self, asked_ms, done_us, inp, cached, out, reas):
         self.turn_seq += 1
@@ -696,6 +699,9 @@ class _OpenFileState:
         self.in_turn = False
         self.turn_seq = 0
         self.turns = None
+        self.long_kind = None
+        self.long_tail = None
+        self.long_usage = None
 
     def prune_before(self, since_us):
         turns = self.turns
@@ -795,10 +801,12 @@ def _advance_open_file(path_str, state, meta, since_us, on_turn):
         fh.seek(state.offset)
         pos = state.offset
         pending = bytearray()
-        # Long-line streaming state so a 20 MiB response.create or completion line never blows RAM.
-        long_mode = False
-        long_kind = ""
-        long_tail = bytearray()
+        # Long-line streaming state so a 20 MiB response.create or completion line never blows RAM,
+        # persisted compactly on `state` across EOF if a >256 KiB line is still mid-write.
+        long_mode = state.long_kind is not None
+        long_kind = state.long_kind or ""
+        long_tail = state.long_tail if state.long_tail is not None else bytearray()
+        long_usage = state.long_usage
         while True:
             chunk = fh.read(_OPEN_READ_BLOCK)
             if not chunk:
@@ -826,10 +834,16 @@ def _advance_open_file(path_str, state, meta, since_us, on_turn):
                             # Classify the huge line from its prefix and stream the remainder bounded.
                             match = _TYPE.match(pending)
                             long_kind = match.group(1).decode() if match else ""
+                            long_usage = None
                             if long_kind == "response.created" and state.in_turn and state.event == _EV_RESP:
                                 state.prewarm = b'"id":"resp_prewarm' in pending[:4096]
+                                long_tail.clear()
                             elif long_kind in _DONE and state.in_turn and state.event == _EV_RESP:
-                                long_tail = bytearray(pending[-_OPEN_TAIL_WINDOW:])
+                                long_usage = _extract_usage_obj(pending) or None
+                                if long_usage is not None:
+                                    long_tail.clear()
+                                else:
+                                    long_tail = bytearray(pending[-_OPEN_TAIL_WINDOW:])
                             else:
                                 long_tail.clear()
                             pos += len(pending)
@@ -840,10 +854,14 @@ def _advance_open_file(path_str, state, meta, since_us, on_turn):
                     seg = chunk[cpos:end]
                     pos += len(seg)
                     cpos = end
-                    if long_kind in _DONE and state.in_turn and state.event == _EV_RESP:
+                    if long_kind in _DONE and state.in_turn and state.event == _EV_RESP and long_usage is None:
                         long_tail.extend(seg)
                         if len(long_tail) > _OPEN_TAIL_WINDOW * 2:
-                            del long_tail[:-_OPEN_TAIL_WINDOW]
+                            long_usage = _extract_usage_obj(long_tail) or None
+                            if long_usage is not None:
+                                long_tail.clear()
+                            else:
+                                del long_tail[:-_OPEN_TAIL_WINDOW]
                     if nl >= 0:
                         if state.event == _EV_REQ and long_kind == "response.create":
                             state.asked_us = state.stamp_us
@@ -851,7 +869,8 @@ def _advance_open_file(path_str, state, meta, since_us, on_turn):
                             state.in_turn = True
                         elif state.in_turn and state.event == _EV_RESP:
                             if long_kind in _DONE:
-                                output, reasoning, _, _, inp, cached = _usage(_extract_usage_obj(long_tail))
+                                usage_obj = long_usage if long_usage is not None else _extract_usage_obj(long_tail)
+                                output, reasoning, _, _, inp, cached = _usage(usage_obj)
                                 if output and not state.prewarm and state.asked_us is not None and state.stamp_us is not None:
                                     if state.stamp_us >= since_us:
                                         on_turn(state.asked_us // 1000, state.stamp_us, inp, cached, output, reasoning)
@@ -859,14 +878,29 @@ def _advance_open_file(path_str, state, meta, since_us, on_turn):
                             elif long_kind in _FAILED:
                                 state.in_turn = False
                         long_tail.clear()
+                        long_usage = None
                         long_kind = ""
                         long_mode = False
-        # Do not advance `state.offset` past an unterminated trailing line; it will be read cleanly once complete.
-        if not long_mode:
-            state.offset = pos
+        # Do not advance `state.offset` past an unterminated short line; for an unterminated >256 KiB
+        # line, persist its compact streaming state so the next poll resumes cleanly at `pos`.
+        state.offset = pos
+        if long_mode:
+            state.long_kind = long_kind
+            if long_kind in _DONE and state.in_turn and state.event == _EV_RESP:
+                state.long_usage = long_usage
+                if long_usage is None:
+                    if len(long_tail) > _OPEN_TAIL_WINDOW:
+                        del long_tail[:-_OPEN_TAIL_WINDOW]
+                    state.long_tail = long_tail
+                else:
+                    state.long_tail = None
+            else:
+                state.long_tail = None
+                state.long_usage = None
         else:
-            # Mid-write huge line: keep offset before it only if small; if already past limit, track exact offset.
-            state.offset = pos
+            state.long_kind = None
+            state.long_tail = None
+            state.long_usage = None
     state.mtime_ns = meta.st_mtime_ns
 
 
