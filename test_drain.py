@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import tempfile
 import unittest
 
 import drain
@@ -81,3 +83,41 @@ class DrainTest(unittest.TestCase):
         order = drain.plan([claude('ai', (100, 16)), claude('data', (26, 100))], NOW)
         self.assertEqual(positions(order), ['data'])
         self.assertTrue(0 < order['ai']['priority'] < order['data']['priority'])
+
+    def test_single_pass_reply_headers_collector_signals_and_prune(self):
+        raw = (
+            b"=== API RESPONSE 1 ===\nHeaders:\n"
+            b"Anthropic-Ratelimit-Unified-Overage-In-Use: true\n"
+            b"Anthropic-Ratelimit-Unified-7d-Utilization: 0.99\n"
+            b"Anthropic-Ratelimit-Unified-7d-Reset: 1798500000\n\nBody:\nfirst\n"
+            b"=== API RESPONSE 2 ===\nHeaders:\n"
+            b"Anthropic-Ratelimit-Unified-Overage-In-Use: true\n"
+            b"Anthropic-Ratelimit-Unified-Overage-Utilization: 0.4\n"
+            b"Anthropic-Ratelimit-Unified-7d-Utilization: 0.22\n"
+            b"Anthropic-Ratelimit-Unified-7d-Reset: 1798600000\n\nBody:\n"
+            b"Anthropic-Ratelimit-Unified-7d-Utilization: 0.99\n"
+        )
+        col = drain.ReplyHeadersCollector()
+        for line in raw.splitlines(keepends=True):
+            col.feed_line(line)
+        self.assertEqual(col.result.strip(), drain.reply_headers(raw).strip())
+        self.assertEqual(drain.reply_headers(raw.decode()), drain.reply_headers(raw))
+        (was_billed, share), weekly = drain.reply_signals(raw)
+        self.assertEqual((was_billed, share), (True, 0.4))
+        self.assertAlmostEqual(weekly[0], 22.0)
+        self.assertEqual(drain.reply_signals(type("V", (), {"reply_headers": col.result})()),
+                         ((True, 0.4), weekly))
+
+        with tempfile.TemporaryDirectory() as td:
+            rf = drain.ReserveFlags(Path(td))
+            rf.set("keep.json", True)
+            rf.set("gone.json", True)
+            self.assertEqual(rf.prune(["keep.json"]), 1)
+            self.assertTrue(rf.peek("keep.json"))
+            self.assertFalse(rf.peek("gone.json"))
+            ho = drain.HeldOut(Path(td))
+            ho.set("keep.json", True)
+            ho.set("gone.json", True)
+            self.assertEqual(ho.prune(["keep.json"]), 1)
+            self.assertIn("keep.json", ho)
+            self.assertNotIn("gone.json", ho)
