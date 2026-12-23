@@ -72,21 +72,31 @@ class ReauthTest(unittest.TestCase):
             result = self.broker.status(session['id'], 'owner')
         self.assertEqual((result['status'], result['reason']), ('error', 'not_saved'))
 
-    def test_session_uses_slots_and_reauth_enforces_hard_cap(self):
+    def test_session_uses_slots_caps_finished_only_and_rejects_over_active_ceiling(self):
         sample = Session('owner', 'acct', 'n.json', 'a', 'codex', 'st', 'https://auth.openai.com/x', 100.0)
         self.assertFalse(hasattr(sample, '__dict__'))
         self.assertTrue(hasattr(Session, '__slots__'))
-        capped = Reauth(self.proxy, lambda _: {'name': 'existing.json', 'provider': 'codex'}, lambda: None, max_sessions=4)
-        ids = []
-        for i in range(6):
-            created = capped.create('codex', f'Account {i}', 'owner')
-            ids.append(created['id'])
+        proxy = FakeProxy()
+        capped = Reauth(proxy, lambda _: {'name': 'existing.json', 'provider': 'codex'}, lambda: None,
+                        max_sessions=2, max_active_sessions=4)
+        active_ids = [capped.create('codex', f'Active {i}', 'owner')['id'] for i in range(4)]
+        # All 4 active 'wait' sessions survive beyond max_sessions=2 with ZERO proxy cancels.
         self.assertEqual(len(capped.sessions), 4)
-        self.assertNotIn(ids[0], capped.sessions)
-        self.assertNotIn(ids[1], capped.sessions)
-        self.assertIn(ids[-1], capped.sessions)
-        # Cancels were sent to the proxy for the evicted waiting sessions.
-        self.assertGreaterEqual(sum(1 for c in self.proxy.calls if c.startswith('/oauth/session?')), 2)
+        self.assertTrue(all(sid in capped.sessions for sid in active_ids))
+        self.assertEqual(sum(1 for c in proxy.calls if c.startswith('/oauth/session?')), 0)
+        # Hitting max_active_sessions rejects the NEW request with HTTP 429 without sabotaging active logins.
+        with self.assertRaises(ReauthError) as raised:
+            capped.create('codex', 'Active 4', 'owner')
+        self.assertEqual(raised.exception.status, 429)
+        self.assertEqual(sum(1 for c in proxy.calls if c.startswith('/oauth/session?')), 0)
+        self.assertTrue(all(capped.sessions[sid].status == 'wait' for sid in active_ids))
+        # Finished sessions ARE capped to max_sessions=2 (keeping the most recent finished sessions).
+        for sid in active_ids[:3]:
+            capped.cancel(sid, 'owner')
+        finished = [sid for sid, s in capped.sessions.items() if s.status != 'wait']
+        self.assertEqual(len(finished), 2)
+        self.assertIn(active_ids[3], capped.sessions)
+        self.assertEqual(capped.sessions[active_ids[3]].status, 'wait')
 
     def test_native_callback_reaches_original_host(self):
         for mode, expected, session_id in (

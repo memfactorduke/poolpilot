@@ -1,3 +1,4 @@
+import gzip
 import json
 import os
 import sys
@@ -48,20 +49,32 @@ class NoticeTest(unittest.TestCase):
         self.run_(at(7, 8, 52), "delivered", "--message-id", "t198s676")
         self.assertTrue(self.failed(at(7, 9, 3)).startswith("SILENT: today's notice was delivered"))
 
-    def test_checks_jsonl_is_bounded_by_entry_count_and_size(self):
+    def test_checks_jsonl_append_only_and_lossless_gzip_rotation(self):
         directory = Path(os.environ["POOLPILOT_NOTICE_DIR"])
+        self.assertEqual(poolpilot_notice.ROTATE_LOG_BYTES, 4 * 1024 * 1024)
+        self.assertEqual(poolpilot_notice.ROTATE_CHUNK_BYTES, 65536)
         book = poolpilot_notice.Book(directory)
         self.addCleanup(book.lock.close)
-        for i in range(poolpilot_notice.MAX_LOG_ENTRIES + 250):
+        # Never destructively trims entries past 1,000 lines: all 1,300 lines remain verbatim.
+        for i in range(1300):
             book.log({"at": f"2026-11-06T00:00:{i % 60:02d}Z", "ok": True, "seq": i})
         lines = (directory / "checks.jsonl").read_text().splitlines()
-        self.assertLessEqual(len(lines), poolpilot_notice.MAX_LOG_ENTRIES)
-        self.assertEqual(json.loads(lines[-1])["seq"], poolpilot_notice.MAX_LOG_ENTRIES + 249)
-        # Also verify hard byte-size cap produces valid JSONL containing the newest entry.
+        self.assertEqual(len(lines), 1300)
+        self.assertEqual((json.loads(lines[0])["seq"], json.loads(lines[-1])["seq"]), (0, 1299))
+
+        # When active log exceeds rotation threshold, stream-rotates losslessly into checks.YYYY-MM.jsonl.gz.
+        rot_dir = directory / "rot"
+        rot_book = poolpilot_notice.Book(rot_dir, rotate_bytes=128 * 1024)
+        self.addCleanup(rot_book.lock.close)
         big_error = "E" * 8000
-        for i in range(90):
-            book.log({"at": "2026-11-07T00:00:00Z", "ok": False, "seq": i, "error": big_error})
-        raw = (directory / "checks.jsonl").read_bytes()
-        self.assertLessEqual(len(raw), poolpilot_notice.MAX_LOG_BYTES)
-        parsed = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
-        self.assertEqual(parsed[-1]["seq"], 89)
+        for i in range(40):  # ~320 KiB -> triggers 2 rotations in the same month + active remainder
+            rot_book.log({"at": "2026-11-07T00:00:00Z", "ok": False, "seq": i, "error": big_error})
+        archive = rot_dir / "checks.2026-11.jsonl.gz"
+        self.assertTrue(archive.exists())
+        self.assertLessEqual((rot_dir / "checks.jsonl").stat().st_size, 128 * 1024)
+        recovered = []
+        with gzip.open(archive, "rt", encoding="utf-8") as stream:
+            recovered.extend(json.loads(line)["seq"] for line in stream if line.strip())
+        active_raw = (rot_dir / "checks.jsonl").read_text(encoding="utf-8")
+        recovered.extend(json.loads(line)["seq"] for line in active_raw.splitlines() if line.strip())
+        self.assertEqual(recovered, list(range(40)))
