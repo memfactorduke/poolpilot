@@ -86,7 +86,9 @@ def paid_usage(body):
 
 _RESPONSE = b"\n=== API RESPONSE "
 _RESPONSE_STR = "\n=== API RESPONSE "
-_HEADER_CAP = 16384
+_NEXT_SECTION = b"\n=== "
+_NEXT_SECTION_STR = "\n=== "
+_RATE_PREFIX = b"anthropic-ratelimit-unified-"
 _OVERAGE_IN_USE = re.compile(rb"^Anthropic-Ratelimit-Unified-Overage-In-Use:\s*true\s*$", re.I | re.M)
 _OVERAGE_SHARE = re.compile(rb"^Anthropic-Ratelimit-Unified-Overage-Utilization:\s*([0-9.]+)\s*$", re.I | re.M)
 
@@ -96,13 +98,19 @@ _WEEK_RESET = re.compile(rb"^Anthropic-Ratelimit-Unified-7d-Reset:\s*([0-9]+)\s*
 
 
 class ReplyHeadersCollector:
-    """Single-pass streaming collector for the last `=== API RESPONSE ...` header block (<= 16 KiB)."""
-    __slots__ = ("_buf", "_capturing", "_saw")
+    """Single-pass O(1)-RAM collector for rate-limit headers in the last `=== API RESPONSE ...` block.
+
+    Matches only the four `Anthropic-Ratelimit-Unified-*` header lines per-line until `Body:` (or the next
+    section marker) with no header-block byte cap (~200 B RAM regardless of header block size)."""
+    __slots__ = ("_capturing", "_saw", "_overage_in_use", "_overage_share", "_week_share", "_week_reset")
 
     def __init__(self):
-        self._buf = bytearray()
         self._capturing = False
         self._saw = False
+        self._overage_in_use = None
+        self._overage_share = None
+        self._week_share = None
+        self._week_reset = None
 
     def feed_line(self, line, normalized=None):
         """Consume one trace line during streaming ingestion."""
@@ -110,9 +118,11 @@ class ReplyHeadersCollector:
             normalized = line.rstrip(b"\r\n")
         if normalized.startswith(b"=== "):
             if normalized.startswith(b"=== API RESPONSE "):
-                self._buf.clear()
-                self._buf.extend(line[:_HEADER_CAP])
-                self._capturing = len(self._buf) < _HEADER_CAP
+                self._overage_in_use = None
+                self._overage_share = None
+                self._week_share = None
+                self._week_reset = None
+                self._capturing = True
                 self._saw = True
             else:
                 self._capturing = False
@@ -122,19 +132,36 @@ class ReplyHeadersCollector:
         if normalized == b"Body:":
             self._capturing = False
             return
-        remaining = _HEADER_CAP - len(self._buf)
-        if remaining <= 0:
-            self._capturing = False
+        if len(normalized) < 35 or normalized[:28].lower() != _RATE_PREFIX:
             return
-        if len(line) <= remaining:
-            self._buf.extend(line)
-        else:
-            self._buf.extend(line[:remaining])
-            self._capturing = False
+        if self._overage_in_use is None and _OVERAGE_IN_USE.fullmatch(normalized):
+            self._overage_in_use = normalized
+        elif self._overage_share is None and _OVERAGE_SHARE.fullmatch(normalized):
+            self._overage_share = normalized
+        elif self._week_share is None and _WEEK_SHARE.fullmatch(normalized):
+            self._week_share = normalized
+        elif self._week_reset is None and _WEEK_RESET.fullmatch(normalized):
+            self._week_reset = normalized
 
     @property
     def result(self):
-        return bytes(self._buf) if self._saw else None
+        if not self._saw:
+            return None
+        lines = [
+            line for line in (self._overage_in_use, self._overage_share, self._week_share, self._week_reset)
+            if line is not None
+        ]
+        return b"\n".join(lines) + (b"\n" if lines else b"")
+
+
+def _header_block_end(raw, start, body_marker, section_marker):
+    body_end = raw.find(body_marker, start)
+    next_sec = raw.find(section_marker, start + len(_RESPONSE_STR) - 1)
+    if body_end >= 0 and (next_sec < 0 or body_end < next_sec):
+        return body_end
+    if next_sec >= 0:
+        return next_sec
+    return len(raw)
 
 
 def reply_headers(raw):
@@ -148,16 +175,16 @@ def reply_headers(raw):
         if start < 0 and not raw.startswith(_RESPONSE_STR[1:]):
             return None
         start = max(start, 0)
-        end = raw.find("\nBody:", start)
-        return raw[start:end if end >= 0 else start + _HEADER_CAP].encode("utf-8", "replace")
+        end = _header_block_end(raw, start, "\nBody:", _NEXT_SECTION_STR)
+        return raw[start:end].encode("utf-8", "replace")
     if isinstance(raw, memoryview):
         raw = raw.tobytes()
     start = raw.rfind(_RESPONSE)
     if start < 0 and not raw.startswith(_RESPONSE[1:]):
         return None
     start = max(start, 0)
-    end = raw.find(b"\nBody:", start)
-    return bytes(raw[start:end if end >= 0 else start + _HEADER_CAP])
+    end = _header_block_end(raw, start, b"\nBody:", _NEXT_SECTION)
+    return bytes(raw[start:end])
 
 
 def _weekly_from_headers(headers):
@@ -361,8 +388,14 @@ class ReserveFlags:
             self._save()
 
     def prune(self, active_names):
-        """Drop saved reserve choices for credentials that no longer exist."""
+        """Drop saved reserve choices for credentials that no longer exist.
+
+        Safe no-op when `active_names` is empty so transient empty inventory never wipes operator choices."""
+        if not active_names:
+            return 0
         keep = set(active_names)
+        if not keep:
+            return 0
         with self.lock:
             stale = [name for name in self.flags if name not in keep]
             if not stale:
@@ -413,8 +446,14 @@ class HeldOut:
             temporary.replace(self.path)
 
     def prune(self, active_names):
-        """Drop held-out markers for credentials that no longer exist."""
+        """Drop held-out markers for credentials that no longer exist.
+
+        Safe no-op when `active_names` is empty so transient empty inventory never wipes held-out state."""
+        if not active_names:
+            return 0
         keep = set(active_names)
+        if not keep:
+            return 0
         with self.lock:
             stale = self.names - keep
             if not stale:

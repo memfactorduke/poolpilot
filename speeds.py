@@ -9,14 +9,17 @@ a total time only. `served_speed` is what the provider reported back (OpenAI's `
 """
 
 from array import array
+import base64
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
+import tempfile
 import threading
 import time
+import weakref
 
 import trace_chunks
 
@@ -71,14 +74,20 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # Bounded open-turn spool scanning constants.
 RING_SLOTS = 300  # 5 minutes at 1-second granularity (12 KiB of UInt64 counters)
 _RING_STRIDE = 5  # turns, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens
-OPEN_TURN_CACHE_MAX = 4096  # bounded LRU active spool file offset entries
+OPEN_TURN_CACHE_MAX = None  # lossless SQLite-backed store: no LRU eviction cap
 _OPEN_READ_BLOCK = 65536
 _OPEN_JSON_PARSE_LIMIT = 262144
-_OPEN_TAIL_WINDOW = 32768
-_OPEN_RECENT_CAP = 2048
 _TURN_RECORD_WIDTH = 6  # asked_ms, done_us, input, cached, output, reasoning
-_BLOOM_BYTES = 16384  # 128 Kbit per generation (allocated lazily only when LRU evicts)
+_DEDUP_BATCH_SIZE = 500
 _KEYSET_LIMIT = 1000
+
+_JSON_NON_WS = re.compile(rb"[^\s]")
+_JSON_STR_SCAN = re.compile(rb'["\\]')
+_JSON_STRUCT_SCAN = re.compile(rb'["{}\[\]]')
+_JSON_VAL_END = re.compile(rb"[,}\]\s]")
+_OPEN_NESTED_KEYS = {b"response", b"message"}
+_OPEN_CAPTURE_D1 = {b"type", b"usage"}
+_OPEN_CAPTURE_D2 = {b"id", b"usage", b"model", b"service_tier", b"serviceTier", b"speed"}
 
 _EV_NONE = 0
 _EV_REQ = 1
@@ -185,37 +194,442 @@ def _usage(event):
             *_input(usage))
 
 
-def _extract_usage_obj(buf):
-    """Extract the trailing `"usage":{...}` object from a bounded tail slice of a giant JSON completion line."""
-    pos = buf.rfind(b'"usage":')
-    if pos < 0:
-        return {}
-    brace = buf.find(b"{", pos + 8)
-    if brace < 0:
-        return {}
-    depth = 0
-    in_str = False
-    esc = False
-    for idx in range(brace, len(buf)):
-        ch = buf[idx]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == 92:  # '\\'
-                esc = True
-            elif ch == 34:  # '"'
-                in_str = False
-        else:
-            if ch == 34:
-                in_str = True
-            elif ch == 123:  # '{'
-                depth += 1
-            elif ch == 125:  # '}'
-                depth -= 1
-                if depth == 0:
-                    usage = _json(bytes(buf[brace:idx + 1]))
-                    return {"usage": usage} if usage else {}
-    return {}
+class _OpenJsonStream:
+    """Depth-aware, resumable O(1)-RAM streaming JSON extractor for >256 KiB WebSocket spool lines.
+
+    Captures only top-level `type`/`usage` and depth-2 `response`/`message` `id`/`usage` metadata while
+    skipping arbitrarily large nested `tools`/`input`/`output` arrays so nested `"usage"` keys inside
+    tool schemas or outputs can never shadow `response.usage`. Fully serializable to a compact SQLite BLOB
+    when paused mid-write across polls."""
+
+    _M_START = 0
+    _M_EXPECT_KEY = 1
+    _M_READ_KEY = 2
+    _M_EXPECT_COLON = 3
+    _M_MAYBE_NESTED = 4
+    _M_CAP_START = 5
+    _M_CAP_STR = 6
+    _M_CAP_STRUCT = 7
+    _M_CAP_PRIM = 8
+    _M_SKIP_START = 9
+    _M_SKIP_STR = 10
+    _M_SKIP_STRUCT = 11
+    _M_SKIP_PRIM = 12
+
+    __slots__ = (
+        "mode", "depth", "done", "failed", "top", "in_nested_key", "pending_nested",
+        "key_buf", "key_overflow", "esc", "cap_key", "cap_in_nested", "cap_target",
+        "cap_limit", "cap_buf", "cap_depth", "cap_in_str", "cap_overflow",
+        "skip_depth", "skip_in_str",
+    )
+
+    def __init__(self):
+        self.mode = self._M_START
+        self.depth = 0
+        self.done = False
+        self.failed = False
+        self.top = {}
+        self.in_nested_key = None
+        self.pending_nested = None
+        self.key_buf = bytearray()
+        self.key_overflow = False
+        self.esc = False
+        self.cap_key = ""
+        self.cap_in_nested = None
+        self.cap_target = None
+        self.cap_limit = 0
+        self.cap_buf = bytearray()
+        self.cap_depth = 0
+        self.cap_in_str = False
+        self.cap_overflow = False
+        self.skip_depth = 0
+        self.skip_in_str = False
+
+    def to_blob(self):
+        payload = {
+            "m": self.mode, "d": self.depth, "dn": self.done, "fl": self.failed,
+            "t": self.top, "nk": self.in_nested_key, "pn": self.pending_nested,
+            "kb": base64.b64encode(bytes(self.key_buf)).decode("ascii"), "ko": self.key_overflow,
+            "e": self.esc, "ck": self.cap_key, "cn": self.cap_in_nested, "cl": self.cap_limit,
+            "cb": base64.b64encode(bytes(self.cap_buf)).decode("ascii"), "cd": self.cap_depth,
+            "cs": self.cap_in_str, "co": self.cap_overflow,
+            "sd": self.skip_depth, "ss": self.skip_in_str,
+        }
+        return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+    @classmethod
+    def from_blob(cls, blob):
+        st = cls()
+        if not blob:
+            st.failed = True
+            return st
+        try:
+            data = json.loads(blob.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            st.failed = True
+            return st
+        st.mode = int(data["m"])
+        st.depth = int(data["d"])
+        st.done = bool(data["dn"])
+        st.failed = bool(data["fl"])
+        st.top = data["t"] if isinstance(data.get("t"), dict) else {}
+        st.in_nested_key = data.get("nk")
+        st.pending_nested = data.get("pn")
+        st.key_buf = bytearray(base64.b64decode(data.get("kb") or ""))
+        st.key_overflow = bool(data.get("ko"))
+        st.esc = bool(data.get("e"))
+        st.cap_key = data.get("ck") or ""
+        st.cap_in_nested = data.get("cn")
+        if st.cap_in_nested is not None:
+            st.cap_target = st.top.setdefault(st.cap_in_nested, {})
+        elif st.cap_key:
+            st.cap_target = st.top
+        st.cap_limit = int(data.get("cl") or 0)
+        st.cap_buf = bytearray(base64.b64decode(data.get("cb") or ""))
+        st.cap_depth = int(data.get("cd") or 0)
+        st.cap_in_str = bool(data.get("cs"))
+        st.cap_overflow = bool(data.get("co"))
+        st.skip_depth = int(data.get("sd") or 0)
+        st.skip_in_str = bool(data.get("ss"))
+        return st
+
+    def _finish_capture(self):
+        if not self.cap_overflow and self.cap_buf and self.cap_target is not None:
+            try:
+                val = json.loads(self.cap_buf)
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                val = None
+            if val is not None or self.cap_buf == b"null":
+                self.cap_target[self.cap_key] = val
+        self.cap_buf.clear()
+        self.cap_overflow = False
+        self.cap_key = ""
+        self.cap_in_nested = None
+        self.cap_target = None
+        self.mode = self._M_EXPECT_KEY
+
+    def feed(self, chunk):
+        if self.done or self.failed or not chunk:
+            return
+        pos = 0
+        n = len(chunk)
+        while pos < n and not self.done and not self.failed:
+            mode = self.mode
+            if mode == self._M_START:
+                m = _JSON_NON_WS.search(chunk, pos)
+                if m is None:
+                    return
+                pos = m.start()
+                if chunk[pos] == 123:  # '{'
+                    self.depth = 1
+                    self.mode = self._M_EXPECT_KEY
+                    pos += 1
+                else:
+                    self.failed = True
+                    return
+
+            elif mode == self._M_EXPECT_KEY:
+                m = _JSON_NON_WS.search(chunk, pos)
+                if m is None:
+                    return
+                pos = m.start()
+                b = chunk[pos]
+                if b == 44:  # ','
+                    pos += 1
+                elif b == 125:  # '}'
+                    pos += 1
+                    self.depth -= 1
+                    if self.depth == 1:
+                        self.in_nested_key = None
+                    elif self.depth <= 0:
+                        self.done = True
+                        return
+                elif b == 34:  # '"'
+                    pos += 1
+                    self.key_buf.clear()
+                    self.key_overflow = False
+                    self.esc = False
+                    self.mode = self._M_READ_KEY
+                else:
+                    self.failed = True
+                    return
+
+            elif mode == self._M_READ_KEY:
+                if self.esc:
+                    if len(self.key_buf) < 64:
+                        self.key_buf.append(chunk[pos])
+                    else:
+                        self.key_overflow = True
+                    self.esc = False
+                    pos += 1
+                    continue
+                m = _JSON_STR_SCAN.search(chunk, pos)
+                if m is None:
+                    if len(self.key_buf) < 64:
+                        rem = 64 - len(self.key_buf)
+                        self.key_buf.extend(chunk[pos:pos + rem])
+                        if n - pos > rem:
+                            self.key_overflow = True
+                    else:
+                        self.key_overflow = True
+                    return
+                end = m.start()
+                if end > pos:
+                    if len(self.key_buf) < 64:
+                        rem = 64 - len(self.key_buf)
+                        self.key_buf.extend(chunk[pos:min(end, pos + rem)])
+                        if end - pos > rem:
+                            self.key_overflow = True
+                    else:
+                        self.key_overflow = True
+                if chunk[end] == 92:  # '\\'
+                    self.esc = True
+                    pos = end + 1
+                else:  # '"'
+                    pos = end + 1
+                    self.mode = self._M_EXPECT_COLON
+
+            elif mode == self._M_EXPECT_COLON:
+                m = _JSON_NON_WS.search(chunk, pos)
+                if m is None:
+                    return
+                pos = m.start()
+                if chunk[pos] != 58:  # ':'
+                    self.failed = True
+                    return
+                pos += 1
+                key = b"" if self.key_overflow else bytes(self.key_buf)
+                if self.depth == 1 and key in _OPEN_NESTED_KEYS:
+                    self.pending_nested = key.decode("ascii")
+                    self.mode = self._M_MAYBE_NESTED
+                elif self.depth == 1 and key in _OPEN_CAPTURE_D1:
+                    self.cap_key = key.decode("ascii")
+                    self.cap_in_nested = None
+                    self.cap_target = self.top
+                    self.cap_limit = 16384 if key == b"usage" else 256
+                    self.cap_buf.clear()
+                    self.cap_overflow = False
+                    self.mode = self._M_CAP_START
+                elif self.depth == 2 and key in _OPEN_CAPTURE_D2:
+                    self.cap_key = key.decode("ascii")
+                    self.cap_in_nested = self.in_nested_key
+                    self.cap_target = self.top[self.in_nested_key]
+                    self.cap_limit = 16384 if key == b"usage" else 256
+                    self.cap_buf.clear()
+                    self.cap_overflow = False
+                    self.mode = self._M_CAP_START
+                else:
+                    self.mode = self._M_SKIP_START
+
+            elif mode == self._M_MAYBE_NESTED:
+                m = _JSON_NON_WS.search(chunk, pos)
+                if m is None:
+                    return
+                pos = m.start()
+                if chunk[pos] == 123:  # '{'
+                    pos += 1
+                    self.depth = 2
+                    self.in_nested_key = self.pending_nested
+                    self.top[self.in_nested_key] = {}
+                    self.mode = self._M_EXPECT_KEY
+                else:
+                    self.mode = self._M_SKIP_START
+
+            elif mode == self._M_CAP_START:
+                m = _JSON_NON_WS.search(chunk, pos)
+                if m is None:
+                    return
+                pos = m.start()
+                b = chunk[pos]
+                if b == 34:  # '"'
+                    self.cap_buf.append(34)
+                    self.esc = False
+                    self.mode = self._M_CAP_STR
+                    pos += 1
+                elif b in (123, 91):  # '{' or '['
+                    self.cap_buf.append(b)
+                    self.cap_depth = 1
+                    self.cap_in_str = False
+                    self.esc = False
+                    self.mode = self._M_CAP_STRUCT
+                    pos += 1
+                else:
+                    self.mode = self._M_CAP_PRIM
+
+            elif mode == self._M_CAP_STR:
+                if self.esc:
+                    if not self.cap_overflow and len(self.cap_buf) < self.cap_limit:
+                        self.cap_buf.append(chunk[pos])
+                    else:
+                        self.cap_overflow = True
+                    self.esc = False
+                    pos += 1
+                    continue
+                m = _JSON_STR_SCAN.search(chunk, pos)
+                if m is None:
+                    if not self.cap_overflow:
+                        if len(self.cap_buf) + (n - pos) <= self.cap_limit:
+                            self.cap_buf.extend(chunk[pos:])
+                        else:
+                            self.cap_overflow = True
+                    return
+                end = m.start()
+                if not self.cap_overflow:
+                    if len(self.cap_buf) + (end - pos + 1) <= self.cap_limit:
+                        self.cap_buf.extend(chunk[pos:end + 1])
+                    else:
+                        self.cap_overflow = True
+                if chunk[end] == 92:
+                    self.esc = True
+                    pos = end + 1
+                else:
+                    pos = end + 1
+                    self._finish_capture()
+
+            elif mode == self._M_CAP_STRUCT:
+                if self.cap_in_str:
+                    if self.esc:
+                        if not self.cap_overflow and len(self.cap_buf) < self.cap_limit:
+                            self.cap_buf.append(chunk[pos])
+                        else:
+                            self.cap_overflow = True
+                        self.esc = False
+                        pos += 1
+                        continue
+                    m = _JSON_STR_SCAN.search(chunk, pos)
+                    if m is None:
+                        if not self.cap_overflow:
+                            if len(self.cap_buf) + (n - pos) <= self.cap_limit:
+                                self.cap_buf.extend(chunk[pos:])
+                            else:
+                                self.cap_overflow = True
+                        return
+                    end = m.start()
+                    if not self.cap_overflow:
+                        if len(self.cap_buf) + (end - pos + 1) <= self.cap_limit:
+                            self.cap_buf.extend(chunk[pos:end + 1])
+                        else:
+                            self.cap_overflow = True
+                    if chunk[end] == 92:
+                        self.esc = True
+                    else:
+                        self.cap_in_str = False
+                    pos = end + 1
+                else:
+                    m = _JSON_STRUCT_SCAN.search(chunk, pos)
+                    if m is None:
+                        if not self.cap_overflow:
+                            if len(self.cap_buf) + (n - pos) <= self.cap_limit:
+                                self.cap_buf.extend(chunk[pos:])
+                            else:
+                                self.cap_overflow = True
+                        return
+                    end = m.start()
+                    if not self.cap_overflow:
+                        if len(self.cap_buf) + (end - pos + 1) <= self.cap_limit:
+                            self.cap_buf.extend(chunk[pos:end + 1])
+                        else:
+                            self.cap_overflow = True
+                    b = chunk[end]
+                    pos = end + 1
+                    if b == 34:
+                        self.cap_in_str = True
+                        self.esc = False
+                    elif b in (123, 91):
+                        self.cap_depth += 1
+                    else:
+                        self.cap_depth -= 1
+                        if self.cap_depth == 0:
+                            self._finish_capture()
+
+            elif mode == self._M_CAP_PRIM:
+                m = _JSON_VAL_END.search(chunk, pos)
+                end = n if m is None else m.start()
+                if not self.cap_overflow:
+                    if len(self.cap_buf) + (end - pos) <= self.cap_limit:
+                        self.cap_buf.extend(chunk[pos:end])
+                    else:
+                        self.cap_overflow = True
+                pos = end
+                if m is not None:
+                    self._finish_capture()
+
+            elif mode == self._M_SKIP_START:
+                m = _JSON_NON_WS.search(chunk, pos)
+                if m is None:
+                    return
+                pos = m.start()
+                b = chunk[pos]
+                if b == 34:
+                    self.esc = False
+                    self.mode = self._M_SKIP_STR
+                    pos += 1
+                elif b in (123, 91):
+                    self.skip_depth = 1
+                    self.skip_in_str = False
+                    self.esc = False
+                    self.mode = self._M_SKIP_STRUCT
+                    pos += 1
+                else:
+                    self.mode = self._M_SKIP_PRIM
+
+            elif mode == self._M_SKIP_STR:
+                if self.esc:
+                    self.esc = False
+                    pos += 1
+                    continue
+                m = _JSON_STR_SCAN.search(chunk, pos)
+                if m is None:
+                    return
+                end = m.start()
+                if chunk[end] == 92:
+                    self.esc = True
+                    pos = end + 1
+                else:
+                    pos = end + 1
+                    self.mode = self._M_EXPECT_KEY
+
+            elif mode == self._M_SKIP_STRUCT:
+                if self.skip_in_str:
+                    if self.esc:
+                        self.esc = False
+                        pos += 1
+                        continue
+                    m = _JSON_STR_SCAN.search(chunk, pos)
+                    if m is None:
+                        return
+                    end = m.start()
+                    if chunk[end] == 92:
+                        self.esc = True
+                    else:
+                        self.skip_in_str = False
+                    pos = end + 1
+                else:
+                    m = _JSON_STRUCT_SCAN.search(chunk, pos)
+                    if m is None:
+                        return
+                    end = m.start()
+                    b = chunk[end]
+                    pos = end + 1
+                    if b == 34:
+                        self.skip_in_str = True
+                        self.esc = False
+                    elif b in (123, 91):
+                        self.skip_depth += 1
+                    else:
+                        self.skip_depth -= 1
+                        if self.skip_depth == 0:
+                            self.mode = self._M_EXPECT_KEY
+
+            else:  # _M_SKIP_PRIM
+                m = _JSON_VAL_END.search(chunk, pos)
+                if m is None:
+                    return
+                pos = m.start()
+                self.mode = self._M_EXPECT_KEY
+
+    def result(self):
+        return self.top if self.done and not self.failed else {}
 
 
 def _attempts(raw):
@@ -598,74 +1012,28 @@ class LiveBurnRing:
         }
 
 
-class _RotatingBloom:
-    """Tiny fixed-size (32 KiB) 2-generation Bloom filter preventing double-counts only if LRU evictions occur."""
-
-    __slots__ = ("_cur", "_prev", "_rotated_at", "_window")
-
-    def __init__(self, window=RING_SLOTS):
-        self._cur = bytearray(_BLOOM_BYTES)
-        self._prev = bytearray(_BLOOM_BYTES)
-        self._rotated_at = 0
-        self._window = max(1, int(window))
-
-    def _rotate(self, now_s):
-        if self._rotated_at == 0:
-            self._rotated_at = now_s
-        elif now_s - self._rotated_at >= self._window:
-            self._prev = self._cur
-            self._cur = bytearray(_BLOOM_BYTES)
-            self._rotated_at = now_s
-
-    def _bits(self, ino, turn_seq, asked_ms, done_us, inp, out):
-        raw = f"{ino}:{turn_seq}:{asked_ms}:{done_us}:{inp}:{out}".encode()
-        digest_bytes = hashlib.blake2b(raw, digest_size=8).digest()
-        h1 = int.from_bytes(digest_bytes[:4], "little")
-        h2 = int.from_bytes(digest_bytes[4:], "little")
-        mask = (_BLOOM_BYTES * 8) - 1
-        return (h1 & mask, h2 & mask, ((h1 ^ (h2 >> 3)) & mask))
-
-    def test_and_add(self, now_s, ino, turn_seq, asked_ms, done_us, inp, out):
-        self._rotate(int(now_s))
-        bits = self._bits(ino, turn_seq, asked_ms, done_us, inp, out)
-        cur = self._cur
-        prev = self._prev
-        in_cur = all(cur[b >> 3] & (1 << (b & 7)) for b in bits)
-        in_prev = all(prev[b >> 3] & (1 << (b & 7)) for b in bits)
-        seen = in_cur or in_prev
-        if not in_cur:
-            for b in bits:
-                cur[b >> 3] |= 1 << (b & 7)
-        return seen
-
-
-class OpenTurnCache(dict):
-    """Bounded LRU spool-file offset cache paired with an O(1) 300-slot `LiveBurnRing`.
-
-    Subclasses `dict` so keys remain active spool `Path` objects (`set(cache)` contains only active files)."""
-
-    def __init__(self, max_entries=OPEN_TURN_CACHE_MAX, slots=RING_SLOTS):
-        super().__init__()
-        self.max_entries = max(1, int(max_entries))
-        self.ring = LiveBurnRing(slots=slots)
-        self.evictions = 0
-        self._bloom = None
-
-    def _mark_seen_on_eviction(self, now_s, ino, turn_seq, asked_ms, done_us, inp, out):
-        if self._bloom is None:
-            self._bloom = _RotatingBloom(self.ring.slots)
-        return self._bloom.test_and_add(now_s, ino, turn_seq, asked_ms, done_us, inp, out)
+def _cleanup_open_turn_cache(db, tmpdir):
+    try:
+        db.close()
+    except Exception:
+        pass
+    if tmpdir is not None:
+        try:
+            tmpdir.cleanup()
+        except Exception:
+            pass
 
 
 class _OpenFileState:
     """Compact incremental streaming state for one open WebSocket spool file."""
 
     __slots__ = (
-        "ino", "offset", "mtime_ns", "stamp_us", "event", "asked_us",
-        "prewarm", "in_turn", "turn_seq", "turns", "gen", "long_kind", "long_tail", "long_usage",
+        "dev", "ino", "offset", "mtime_ns", "stamp_us", "event", "asked_us",
+        "prewarm", "in_turn", "turn_seq", "turns", "gen", "long_state",
     )
 
-    def __init__(self, ino, gen):
+    def __init__(self, dev, ino, gen):
+        self.dev = dev
         self.ino = ino
         self.offset = 0
         self.mtime_ns = 0
@@ -675,11 +1043,23 @@ class _OpenFileState:
         self.prewarm = False
         self.in_turn = False
         self.turn_seq = 0
-        self.turns = None  # lazily allocated array('q'): 6 int64s per turn
+        self.turns = None  # used only for plain-dict callers; OpenTurnCache persists turns in SQLite
         self.gen = gen
-        self.long_kind = None  # str while mid-write inside an unterminated >256 KiB line
-        self.long_tail = None  # <= 32 KiB bytearray only while mid-write inside a >256 KiB _DONE line
-        self.long_usage = None  # tiny parsed usage dict if found before trailing >256 KiB output
+        self.long_state = None  # bytes BLOB only while mid-write inside an unterminated >256 KiB line
+
+    @classmethod
+    def from_row(cls, dev, ino, gen, row):
+        st = cls(dev, ino, gen)
+        st.offset = int(row[0])
+        st.mtime_ns = int(row[1])
+        st.stamp_us = row[2]
+        st.event = int(row[3])
+        st.asked_us = row[4]
+        st.prewarm = bool(row[5])
+        st.in_turn = bool(row[6])
+        st.turn_seq = int(row[7])
+        st.long_state = bytes(row[8]) if row[8] is not None else None
+        return st
 
     def add_turn(self, asked_ms, done_us, inp, cached, out, reas):
         self.turn_seq += 1
@@ -688,7 +1068,8 @@ class _OpenFileState:
         self.turns.extend((asked_ms, done_us, inp, cached, out, reas))
         return self.turn_seq
 
-    def reset(self, ino):
+    def reset(self, dev, ino):
+        self.dev = dev
         self.ino = ino
         self.offset = 0
         self.mtime_ns = 0
@@ -699,9 +1080,7 @@ class _OpenFileState:
         self.in_turn = False
         self.turn_seq = 0
         self.turns = None
-        self.long_kind = None
-        self.long_tail = None
-        self.long_usage = None
+        self.long_state = None
 
     def prune_before(self, since_us):
         turns = self.turns
@@ -717,12 +1096,334 @@ class _OpenFileState:
         if keep is not None:
             self.turns = keep if keep else None
 
-    def subtract_from_ring(self, ring):
-        turns = self.turns
-        if not turns:
-            return
-        for idx in range(0, len(turns), _TURN_RECORD_WIDTH):
-            ring.subtract(turns[idx + 1] // 1_000_000, turns[idx + 2], turns[idx + 3], turns[idx + 4], turns[idx + 5])
+
+class OpenTurnCache:
+    """Lossless SQLite WAL-backed open-session offset and turn cache (`PRAGMA cache_size = -512`).
+
+    Tracks `(dev, ino) -> (offset, mtime_ns, parser_state)` and `open_turns(dev, ino, turn_seq, done_us,
+    asked_ms, inp, cached, out, reas)` on disk so 1M concurrent open WebSocket sessions stay <= 512 KiB RAM
+    with zero LRU evictions, zero Bloom drops, zero byte-0 re-reads, and exact `DELETE WHERE dev=? AND ino=?`
+    on session close."""
+
+    def __init__(self, state_dir=None, *, path=None, max_entries=None, slots=RING_SLOTS):
+        self.max_entries = max_entries
+        self.ring = LiveBurnRing(slots=slots)
+        self.evictions = 0
+        self.lock = threading.Lock()
+        self._tmpdir = None
+        if path is not None:
+            db_path = Path(path)
+            db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        elif state_dir is not None:
+            db_path = Path(state_dir) / "open-turns.sqlite3"
+            db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        else:
+            self._tmpdir = tempfile.TemporaryDirectory(prefix="poolpilot-open-turns-")
+            db_path = Path(self._tmpdir.name) / "open-turns.sqlite3"
+        self.path = db_path
+        fd = os.open(db_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        os.fchmod(fd, 0o600)
+        os.close(fd)
+        self.db = sqlite3.connect(db_path, timeout=30, check_same_thread=False, isolation_level=None)
+        self.db.execute("PRAGMA journal_mode = WAL")
+        self.db.execute("PRAGMA synchronous = NORMAL")
+        self.db.execute("PRAGMA cache_size = -512")
+        self.db.execute("PRAGMA temp_store = FILE")
+        self.db.execute("PRAGMA journal_size_limit = 4194304")
+        self.db.execute("PRAGMA busy_timeout = 5000")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS open_files ("
+            "dev INTEGER NOT NULL, "
+            "ino INTEGER NOT NULL, "
+            "offset INTEGER NOT NULL, "
+            "mtime_ns INTEGER NOT NULL, "
+            "gen INTEGER NOT NULL, "
+            "stamp_us INTEGER, "
+            "event INTEGER NOT NULL, "
+            "asked_us INTEGER, "
+            "prewarm INTEGER NOT NULL, "
+            "in_turn INTEGER NOT NULL, "
+            "turn_seq INTEGER NOT NULL, "
+            "long_state BLOB, "
+            "PRIMARY KEY (dev, ino)"
+            ") WITHOUT ROWID"
+        )
+        self.db.execute("CREATE INDEX IF NOT EXISTS open_files_gen ON open_files(gen)")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS open_turns ("
+            "dev INTEGER NOT NULL, "
+            "ino INTEGER NOT NULL, "
+            "turn_seq INTEGER NOT NULL, "
+            "done_us INTEGER NOT NULL, "
+            "asked_ms INTEGER NOT NULL, "
+            "inp INTEGER NOT NULL, "
+            "cached INTEGER NOT NULL, "
+            "out INTEGER NOT NULL, "
+            "reas INTEGER NOT NULL, "
+            "PRIMARY KEY (dev, ino, turn_seq)"
+            ") WITHOUT ROWID"
+        )
+        self.db.execute("CREATE INDEX IF NOT EXISTS open_turns_done ON open_turns(done_us, inp, cached, out, reas)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS open_turns_asked ON open_turns(asked_ms, dev, ino, turn_seq)")
+        row = self.db.execute("SELECT COALESCE(MAX(gen), 0) FROM open_files").fetchone()
+        self._gen = int(row[0]) if row else 0
+        self._finalizer = weakref.finalize(self, _cleanup_open_turn_cache, self.db, self._tmpdir)
+
+    def close(self):
+        with self.lock:
+            self._finalizer()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def _resolve_key(self, key):
+        if isinstance(key, tuple) and len(key) == 2:
+            return int(key[0]), int(key[1])
+        if isinstance(key, (Path, str)):
+            try:
+                st = os.stat(key)
+            except OSError:
+                return None
+            return st.st_dev, st.st_ino
+        return None
+
+    def __len__(self):
+        with self.lock:
+            row = self.db.execute("SELECT COUNT(*) FROM open_files").fetchone()
+            return int(row[0]) if row else 0
+
+    def __contains__(self, key):
+        resolved = self._resolve_key(key)
+        if resolved is None:
+            return False
+        with self.lock:
+            row = self.db.execute(
+                "SELECT 1 FROM open_files WHERE dev = ? AND ino = ?", resolved
+            ).fetchone()
+            return row is not None
+
+    def get(self, key, default=None):
+        resolved = self._resolve_key(key)
+        if resolved is None:
+            return default
+        with self.lock:
+            row = self.db.execute(
+                "SELECT offset, mtime_ns, stamp_us, event, asked_us, prewarm, in_turn, turn_seq, long_state, gen "
+                "FROM open_files WHERE dev = ? AND ino = ?",
+                resolved,
+            ).fetchone()
+        if row is None:
+            return default
+        return _OpenFileState.from_row(resolved[0], resolved[1], int(row[9]), row)
+
+    def __getitem__(self, key):
+        found = self.get(key)
+        if found is None:
+            raise KeyError(key)
+        return found
+
+    def __iter__(self):
+        cursor = None
+        while True:
+            with self.lock:
+                if cursor is None:
+                    rows = self.db.execute(
+                        "SELECT dev, ino FROM open_files ORDER BY dev, ino LIMIT 500"
+                    ).fetchall()
+                else:
+                    rows = self.db.execute(
+                        "SELECT dev, ino FROM open_files WHERE (dev, ino) > (?, ?) ORDER BY dev, ino LIMIT 500",
+                        cursor,
+                    ).fetchall()
+            if not rows:
+                break
+            for dev, ino in rows:
+                yield (dev, ino)
+            if len(rows) < 500:
+                break
+            cursor = rows[-1]
+
+    def keys(self):
+        return iter(self)
+
+    def values(self):
+        cursor = None
+        while True:
+            with self.lock:
+                if cursor is None:
+                    rows = self.db.execute(
+                        "SELECT dev, ino, offset, mtime_ns, stamp_us, event, asked_us, prewarm, in_turn, "
+                        "turn_seq, long_state, gen FROM open_files ORDER BY dev, ino LIMIT 500"
+                    ).fetchall()
+                else:
+                    rows = self.db.execute(
+                        "SELECT dev, ino, offset, mtime_ns, stamp_us, event, asked_us, prewarm, in_turn, "
+                        "turn_seq, long_state, gen FROM open_files WHERE (dev, ino) > (?, ?) "
+                        "ORDER BY dev, ino LIMIT 500",
+                        cursor,
+                    ).fetchall()
+            if not rows:
+                break
+            for row in rows:
+                yield _OpenFileState.from_row(row[0], row[1], int(row[11]), row[2:11])
+            if len(rows) < 500:
+                break
+            cursor = (rows[-1][0], rows[-1][1])
+
+    def items(self):
+        for st in self.values():
+            yield (st.dev, st.ino), st
+
+    def scan(self, logs_dir, since):
+        """Advance all active spool files in `logs_dir` and delete closed sessions & expired turns."""
+        since_us = int(float(since) * 1_000_000)
+        with self.lock:
+            self._gen += 1
+            gen = self._gen
+            cur = self.db.cursor()
+            cur.execute("BEGIN")
+            try:
+                for entry in _iter_open_turn_entries(logs_dir):
+                    try:
+                        meta = entry.stat()
+                    except OSError:
+                        continue
+                    if meta.st_mtime < since:
+                        continue
+                    dev, ino = meta.st_dev, meta.st_ino
+                    row = cur.execute(
+                        "SELECT offset, mtime_ns, stamp_us, event, asked_us, prewarm, in_turn, turn_seq, long_state "
+                        "FROM open_files WHERE dev = ? AND ino = ?",
+                        (dev, ino),
+                    ).fetchone()
+                    if row is not None and row[0] == meta.st_size and row[1] == meta.st_mtime_ns:
+                        cur.execute("UPDATE open_files SET gen = ? WHERE dev = ? AND ino = ?", (gen, dev, ino))
+                        continue
+                    if row is not None and meta.st_size >= row[0]:
+                        state = _OpenFileState.from_row(dev, ino, gen, row)
+                    else:
+                        if row is not None:
+                            cur.execute("DELETE FROM open_turns WHERE dev = ? AND ino = ?", (dev, ino))
+                        state = _OpenFileState(dev, ino, gen)
+                    pending_turns = []
+                    flushed_new = False
+
+                    def record(asked_ms, done_us, inp, cached, out, reas, _st=state, _buf=pending_turns):
+                        nonlocal flushed_new
+                        _st.turn_seq += 1
+                        _buf.append((dev, ino, _st.turn_seq, done_us, asked_ms, inp, cached, out, reas))
+                        if len(_buf) >= 256:
+                            cur.executemany(
+                                "INSERT OR REPLACE INTO open_turns "
+                                "(dev, ino, turn_seq, done_us, asked_ms, inp, cached, out, reas) "
+                                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                _buf,
+                            )
+                            _buf.clear()
+                            flushed_new = True
+
+                    try:
+                        _advance_open_file(entry.path, state, meta, since_us, record)
+                    except OSError:
+                        if row is None and flushed_new:
+                            cur.execute("DELETE FROM open_turns WHERE dev = ? AND ino = ?", (dev, ino))
+                        continue
+                    if pending_turns:
+                        cur.executemany(
+                            "INSERT OR REPLACE INTO open_turns "
+                            "(dev, ino, turn_seq, done_us, asked_ms, inp, cached, out, reas) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            pending_turns,
+                        )
+                        pending_turns.clear()
+                    cur.execute(
+                        "INSERT OR REPLACE INTO open_files "
+                        "(dev, ino, offset, mtime_ns, gen, stamp_us, event, asked_us, prewarm, in_turn, turn_seq, long_state) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (dev, ino, state.offset, state.mtime_ns, gen, state.stamp_us, state.event,
+                         state.asked_us, 1 if state.prewarm else 0, 1 if state.in_turn else 0,
+                         state.turn_seq, state.long_state),
+                    )
+
+                # Exact subtraction on session close: delete vanished/stale sessions in O(closed) batches.
+                while True:
+                    stale = cur.execute(
+                        "SELECT dev, ino FROM open_files WHERE gen < ? LIMIT 500", (gen,)
+                    ).fetchall()
+                    if not stale:
+                        break
+                    cur.executemany("DELETE FROM open_turns WHERE dev = ? AND ino = ?", stale)
+                    cur.executemany("DELETE FROM open_files WHERE dev = ? AND ino = ?", stale)
+
+                # Drop turns older than the active window.
+                cur.execute("DELETE FROM open_turns WHERE done_us < ?", (since_us,))
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+
+    def totals(self, since):
+        since_us = int(float(since) * 1_000_000)
+        with self.lock:
+            row = self.db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(inp), 0), COALESCE(SUM(cached), 0), "
+                "COALESCE(SUM(out), 0), COALESCE(SUM(reas), 0) "
+                "FROM open_turns WHERE done_us >= ?",
+                (since_us,),
+            ).fetchone()
+        return {
+            "turns": int(row[0]),
+            "input_tokens": int(row[1]),
+            "cached_input_tokens": int(row[2]),
+            "output_tokens": int(row[3]),
+            "reasoning_tokens": int(row[4]),
+        }
+
+    def iter_turn_batches(self, since, batch_size=_DEDUP_BATCH_SIZE):
+        """Stream all turns with `done >= since` in indexed `(asked_ms, dev, ino, turn_seq)` keyset batches."""
+        since_us = int(float(since) * 1_000_000)
+        limit = max(1, int(batch_size))
+        cursor = None
+        while True:
+            with self.lock:
+                if cursor is None:
+                    rows = self.db.execute(
+                        "SELECT asked_ms, dev, ino, turn_seq, done_us, inp, cached, out, reas "
+                        "FROM open_turns WHERE done_us >= ? "
+                        "ORDER BY asked_ms, dev, ino, turn_seq LIMIT ?",
+                        (since_us, limit),
+                    ).fetchall()
+                else:
+                    rows = self.db.execute(
+                        "SELECT asked_ms, dev, ino, turn_seq, done_us, inp, cached, out, reas "
+                        "FROM open_turns WHERE done_us >= ? AND (asked_ms, dev, ino, turn_seq) > (?, ?, ?, ?) "
+                        "ORDER BY asked_ms, dev, ino, turn_seq LIMIT ?",
+                        (since_us, cursor[0], cursor[1], cursor[2], cursor[3], limit),
+                    ).fetchall()
+            if not rows:
+                break
+            yield [
+                {
+                    "key": turn_key(asked_ms, inp, out),
+                    "done": done_us / 1_000_000.0,
+                    "input_tokens": inp,
+                    "cached_input_tokens": cached,
+                    "output_tokens": out,
+                    "reasoning_tokens": reas,
+                }
+                for asked_ms, _dev, _ino, _seq, done_us, inp, cached, out, reas in rows
+            ]
+            if len(rows) < limit:
+                break
+            last = rows[-1]
+            cursor = (last[0], last[1], last[2], last[3])
+
+    def iter_turns(self, since, batch_size=_DEDUP_BATCH_SIZE):
+        for batch in self.iter_turn_batches(since, batch_size=batch_size):
+            yield from batch
 
 
 def _iter_open_turn_entries(logs_dir):
@@ -757,6 +1458,29 @@ def turn_key(asked_ms, input_tokens, output_tokens):
     return int(asked_ms), int(input_tokens), int(output_tokens)
 
 
+def _apply_open_event(state, kind, body, since_us, on_turn):
+    if not kind:
+        return
+    if state.event == _EV_REQ and kind == "response.create":
+        state.asked_us = state.stamp_us
+        state.prewarm = False
+        state.in_turn = True
+    elif not state.in_turn or state.event != _EV_RESP:
+        return
+    elif kind == "response.created":
+        created = (body.get("response") if isinstance(body, dict) else None) or {}
+        if isinstance(created, dict):
+            state.prewarm = str(created.get("id", "")).startswith("resp_prewarm")
+    elif kind in _DONE:
+        output, reasoning, _, _, inp, cached = _usage(body if isinstance(body, dict) else {})
+        if output and not state.prewarm and state.asked_us is not None and state.stamp_us is not None:
+            if state.stamp_us >= since_us:
+                on_turn(state.asked_us // 1000, state.stamp_us, inp, cached, output, reasoning)
+        state.in_turn = False
+    elif kind in _FAILED:
+        state.in_turn = False
+
+
 def _handle_open_line(state, line, since_us, on_turn):
     """Process one complete short line (<= _OPEN_JSON_PARSE_LIMIT) from an open WebSocket spool file."""
     line = line.rstrip(b"\r\n")
@@ -770,27 +1494,18 @@ def _handle_open_line(state, line, since_us, on_turn):
         state.event = _EV_REQ if ev.endswith(b"request") else _EV_RESP if ev.endswith(b"response") else _EV_NONE
         return
     match = _TYPE.match(line)
-    if not match:
-        return
-    kind = match.group(1).decode()
-    if state.event == _EV_REQ and kind == "response.create":
-        state.asked_us = state.stamp_us
-        state.prewarm = False
-        state.in_turn = True
-    elif not state.in_turn or state.event != _EV_RESP:
-        return
-    elif kind == "response.created":
-        created = _json(line).get("response") or {}
-        if isinstance(created, dict):
-            state.prewarm = str(created.get("id", "")).startswith("resp_prewarm")
-    elif kind in _DONE:
-        output, reasoning, _, _, inp, cached = _usage(_json(line))
-        if output and not state.prewarm and state.asked_us is not None and state.stamp_us is not None:
-            if state.stamp_us >= since_us:
-                on_turn(state.asked_us // 1000, state.stamp_us, inp, cached, output, reasoning)
-        state.in_turn = False
-    elif kind in _FAILED:
-        state.in_turn = False
+    if match:
+        kind = match.group(1).decode()
+        if kind == "response.created" or kind in _DONE:
+            body = _json(line)
+        else:
+            body = {}
+        _apply_open_event(state, kind, body, since_us, on_turn)
+    elif line.startswith(b"{") and b'"type"' in line:
+        body = _json(line)
+        kind = body.get("type") if isinstance(body.get("type"), str) else ""
+        if kind:
+            _apply_open_event(state, kind, body, since_us, on_turn)
 
 
 def _advance_open_file(path_str, state, meta, since_us, on_turn):
@@ -801,12 +1516,12 @@ def _advance_open_file(path_str, state, meta, since_us, on_turn):
         fh.seek(state.offset)
         pos = state.offset
         pending = bytearray()
-        # Long-line streaming state so a 20 MiB response.create or completion line never blows RAM,
-        # persisted compactly on `state` across EOF if a >256 KiB line is still mid-write.
-        long_mode = state.long_kind is not None
-        long_kind = state.long_kind or ""
-        long_tail = state.long_tail if state.long_tail is not None else bytearray()
-        long_usage = state.long_usage
+        # Depth-aware streaming JSON state so a >256 KiB response.create or completion line never blows RAM
+        # and nested `"usage"` objects inside `tools`/`input`/`output` never shadow `response.usage`.
+        long_mode = state.long_state is not None
+        long_stream = None
+        if long_mode and state.long_state:
+            long_stream = _OpenJsonStream.from_blob(state.long_state)
         while True:
             chunk = fh.read(_OPEN_READ_BLOCK)
             if not chunk:
@@ -831,21 +1546,12 @@ def _advance_open_file(path_str, state, meta, since_us, on_turn):
                         pending.extend(chunk[cpos:])
                         cpos = clen
                         if len(pending) > _OPEN_JSON_PARSE_LIMIT:
-                            # Classify the huge line from its prefix and stream the remainder bounded.
-                            match = _TYPE.match(pending)
-                            long_kind = match.group(1).decode() if match else ""
-                            long_usage = None
-                            if long_kind == "response.created" and state.in_turn and state.event == _EV_RESP:
-                                state.prewarm = b'"id":"resp_prewarm' in pending[:4096]
-                                long_tail.clear()
-                            elif long_kind in _DONE and state.in_turn and state.event == _EV_RESP:
-                                long_usage = _extract_usage_obj(pending) or None
-                                if long_usage is not None:
-                                    long_tail.clear()
-                                else:
-                                    long_tail = bytearray(pending[-_OPEN_TAIL_WINDOW:])
+                            lstrip = bytes(pending).lstrip()
+                            if lstrip.startswith(b"{"):
+                                long_stream = _OpenJsonStream()
+                                long_stream.feed(lstrip)
                             else:
-                                long_tail.clear()
+                                long_stream = None
                             pos += len(pending)
                             pending.clear()
                             long_mode = True
@@ -854,216 +1560,191 @@ def _advance_open_file(path_str, state, meta, since_us, on_turn):
                     seg = chunk[cpos:end]
                     pos += len(seg)
                     cpos = end
-                    if long_kind in _DONE and state.in_turn and state.event == _EV_RESP and long_usage is None:
-                        long_tail.extend(seg)
-                        if len(long_tail) > _OPEN_TAIL_WINDOW * 2:
-                            long_usage = _extract_usage_obj(long_tail) or None
-                            if long_usage is not None:
-                                long_tail.clear()
-                            else:
-                                del long_tail[:-_OPEN_TAIL_WINDOW]
+                    if long_stream is not None:
+                        long_stream.feed(seg)
                     if nl >= 0:
-                        if state.event == _EV_REQ and long_kind == "response.create":
-                            state.asked_us = state.stamp_us
-                            state.prewarm = False
-                            state.in_turn = True
-                        elif state.in_turn and state.event == _EV_RESP:
-                            if long_kind in _DONE:
-                                usage_obj = long_usage if long_usage is not None else _extract_usage_obj(long_tail)
-                                output, reasoning, _, _, inp, cached = _usage(usage_obj)
-                                if output and not state.prewarm and state.asked_us is not None and state.stamp_us is not None:
-                                    if state.stamp_us >= since_us:
-                                        on_turn(state.asked_us // 1000, state.stamp_us, inp, cached, output, reasoning)
-                                state.in_turn = False
-                            elif long_kind in _FAILED:
-                                state.in_turn = False
-                        long_tail.clear()
-                        long_usage = None
-                        long_kind = ""
+                        if long_stream is not None:
+                            ev = long_stream.result()
+                            kind = ev.get("type") if isinstance(ev.get("type"), str) else ""
+                            _apply_open_event(state, kind, ev, since_us, on_turn)
+                        long_stream = None
                         long_mode = False
         # Do not advance `state.offset` past an unterminated short line; for an unterminated >256 KiB
-        # line, persist its compact streaming state so the next poll resumes cleanly at `pos`.
+        # line, persist its compact depth-aware JSON parser state so the next poll resumes cleanly at `pos`.
         state.offset = pos
         if long_mode:
-            state.long_kind = long_kind
-            if long_kind in _DONE and state.in_turn and state.event == _EV_RESP:
-                state.long_usage = long_usage
-                if long_usage is None:
-                    if len(long_tail) > _OPEN_TAIL_WINDOW:
-                        del long_tail[:-_OPEN_TAIL_WINDOW]
-                    state.long_tail = long_tail
-                else:
-                    state.long_tail = None
-            else:
-                state.long_tail = None
-                state.long_usage = None
+            state.long_state = long_stream.to_blob() if long_stream is not None else b""
         else:
-            state.long_kind = None
-            state.long_tail = None
-            state.long_usage = None
+            state.long_state = None
     state.mtime_ns = meta.st_mtime_ns
 
 
-def _touch_lru(cache, key, state, max_entries):
-    if key in cache:
-        del cache[key]
-    cache[key] = state
-    evicted = 0
-    while len(cache) > max_entries:
-        oldest = next(iter(cache))
-        del cache[oldest]
-        evicted += 1
-    return evicted
-
-
-def open_turns(logs_dir, since, cache):
-    """Turns finished at or after `since` (Unix seconds) in WebSocket sessions that are still open.
-
-    Each is a dict with `key` (see `turn_key`), `done` (Unix seconds) and the token counts. `cache` maps an
-    active spool file `Path` to its compact incremental offset state (LRU-bounded to 4,096 entries) so unchanged
-    bytes are never re-read and vanished files drop out automatically."""
+def _scan_dict_cache(logs_dir, since, cache):
+    """Advance all active spool files using a plain `dict` keyed by `(dev, ino)`."""
     since_us = int(float(since) * 1_000_000)
     gen = _next_gen()
-    is_ring_cache = isinstance(cache, OpenTurnCache)
-    max_entries = cache.max_entries if is_ring_cache else OPEN_TURN_CACHE_MAX
-    ring = cache.ring if is_ring_cache else None
-    now_s = int(time.time())
-
-    turns = []
     for entry in _iter_open_turn_entries(logs_dir):
         try:
             meta = entry.stat()
             if meta.st_mtime < since:
                 continue
-            path = Path(entry.path)
-            existing = cache.get(path)
+            key = (meta.st_dev, meta.st_ino)
+            existing = cache.get(key)
             if isinstance(existing, _OpenFileState):
                 state = existing
-                if state.ino != meta.st_ino or meta.st_size < state.offset:
-                    if ring is not None:
-                        state.subtract_from_ring(ring)
-                    state.reset(meta.st_ino)
+                if state.dev != meta.st_dev or state.ino != meta.st_ino or meta.st_size < state.offset:
+                    state.reset(meta.st_dev, meta.st_ino)
                 state.gen = gen
             else:
-                state = _OpenFileState(meta.st_ino, gen)
-            evicted = _touch_lru(cache, path, state, max_entries)
-            if is_ring_cache and evicted:
-                cache.evictions += evicted
+                state = _OpenFileState(meta.st_dev, meta.st_ino, gen)
+                cache[key] = state
 
             def record(asked_ms, done_us, inp, cached, out, reas, _state=state):
-                seq = _state.add_turn(asked_ms, done_us, inp, cached, out, reas)
-                if ring is not None:
-                    if not cache.evictions or not cache._mark_seen_on_eviction(now_s, _state.ino, seq, asked_ms, done_us, inp, out):
-                        ring.add(done_us // 1_000_000, inp, cached, out, reas)
+                _state.add_turn(asked_ms, done_us, inp, cached, out, reas)
 
             _advance_open_file(entry.path, state, meta, since_us, record)
             state.prune_before(since_us)
         except OSError:  # the session closed and the proxy removed its spool
             continue
 
-        arr = state.turns
-        if arr:
-            for idx in range(0, len(arr), _TURN_RECORD_WIDTH):
-                done_us = arr[idx + 1]
-                if done_us < since_us:
-                    continue
-                asked_ms, inp, cached, out, reas = arr[idx], arr[idx + 2], arr[idx + 3], arr[idx + 4], arr[idx + 5]
-                turns.append({
-                    "key": turn_key(asked_ms, inp, out),
-                    "done": done_us / 1_000_000.0,
-                    "input_tokens": inp,
-                    "cached_input_tokens": cached,
-                    "output_tokens": out,
-                    "reasoning_tokens": reas,
-                })
+    stale = [k for k, st in cache.items() if not isinstance(st, _OpenFileState) or st.gen != gen]
+    for k in stale:
+        cache.pop(k, None)
 
-    stale = [path for path, st in cache.items() if not isinstance(st, _OpenFileState) or st.gen != gen]
-    for path in stale:
-        dropped = cache.pop(path, None)
-        if ring is not None and isinstance(dropped, _OpenFileState):
-            dropped.subtract_from_ring(ring)
+
+def _subtract_stored_batches(totals, batches, check_stored):
+    last_ms = None
+    deduped_at_ms = set()
+    for batch in batches:
+        if not batch:
+            continue
+        known = check_stored(batch)
+        if not known:
+            continue
+        for turn in batch:
+            key = turn["key"]
+            asked_ms = key[0]
+            if asked_ms != last_ms:
+                last_ms = asked_ms
+                deduped_at_ms.clear()
+            if key in known and key not in deduped_at_ms:
+                deduped_at_ms.add(key)
+                totals["turns"] = max(0, totals["turns"] - 1)
+                totals["input_tokens"] = max(0, totals["input_tokens"] - turn["input_tokens"])
+                totals["cached_input_tokens"] = max(0, totals["cached_input_tokens"] - turn["cached_input_tokens"])
+                totals["output_tokens"] = max(0, totals["output_tokens"] - turn["output_tokens"])
+                totals["reasoning_tokens"] = max(0, totals["reasoning_tokens"] - turn["reasoning_tokens"])
+
+
+def open_turns(logs_dir, since, cache):
+    """Turns finished at or after `since` (Unix seconds) in WebSocket sessions that are still open.
+
+    Each is a dict with `key` (see `turn_key`), `done` (Unix seconds) and the token counts. `cache` is either
+    a lossless SQLite-backed `OpenTurnCache` or a plain `dict` keyed by `(dev, ino)` so unchanged bytes are
+    never re-read and vanished files drop out automatically."""
+    if isinstance(cache, OpenTurnCache):
+        cache.scan(logs_dir, since)
+        return list(cache.iter_turns(since))
+
+    _scan_dict_cache(logs_dir, since, cache)
+    since_us = int(float(since) * 1_000_000)
+    turns = []
+    for state in cache.values():
+        arr = state.turns
+        if not arr:
+            continue
+        for idx in range(0, len(arr), _TURN_RECORD_WIDTH):
+            done_us = arr[idx + 1]
+            if done_us < since_us:
+                continue
+            asked_ms, inp, cached, out, reas = arr[idx], arr[idx + 2], arr[idx + 3], arr[idx + 4], arr[idx + 5]
+            turns.append({
+                "key": turn_key(asked_ms, inp, out),
+                "done": done_us / 1_000_000.0,
+                "input_tokens": inp,
+                "cached_input_tokens": cached,
+                "output_tokens": out,
+                "reasoning_tokens": reas,
+            })
     return turns
 
 
-def open_turns_summary(logs_dir, since, cache=None, overlap_seconds=15):
-    """O(1)-memory summary of finished turns in open WebSocket sessions since `since` (Unix seconds).
+def open_turns_summary(logs_dir, since, cache=None, overlap_seconds=None, check_stored=None):
+    """Lossless O(1)-RAM summary of finished turns in open WebSocket sessions since `since` (Unix seconds).
 
-    Uses an `OpenTurnCache` (bounded 4,096-entry LRU offset cache + 300-slot 1-second `LiveBurnRing` = ~14 KiB).
-    Top-level totals (`turns`, `input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_tokens`)
-    include `recent_turns`; callers combining with SQL-aggregated `turn_speeds` should subtract any turn in
-    `recent_turns` (bounded to the last `overlap_seconds`, capped at 2,048 entries) already recorded in
-    `turn_speeds`."""
-    if cache is None:
+    Uses a SQLite WAL-backed `OpenTurnCache` (`PRAGMA cache_size = -512`, unified `(dev, ino)` keys) with
+    zero LRU evictions, zero Bloom false positives, and exact session-close subtraction. When `check_stored`
+    is provided (e.g. `dashboard._stored_turn_keys`), deduplicates all in-window open turns in streaming
+    500-row keyset batches (no 15s or 2,048 cap) and returns already-deduplicated totals with
+    `recent_turns: []`. Without `check_stored`, returns exact totals plus `recent_turns`."""
+    owns_cache = cache is None
+    if owns_cache:
         cache = OpenTurnCache()
-    since_us = int(float(since) * 1_000_000)
-    now_f = time.time()
-    overlap_us = int(max(float(since), now_f - max(0.0, float(overlap_seconds))) * 1_000_000)
-    gen = _next_gen()
-    is_ring_cache = isinstance(cache, OpenTurnCache)
-    max_entries = cache.max_entries if is_ring_cache else OPEN_TURN_CACHE_MAX
-    ring = cache.ring if is_ring_cache else LiveBurnRing()
-    now_s = int(now_f)
-    recent = []
-
-    for entry in _iter_open_turn_entries(logs_dir):
-        try:
-            meta = entry.stat()
-            if meta.st_mtime < since:
-                continue
-            cache_key = (meta.st_dev << 64) | meta.st_ino if is_ring_cache else Path(entry.path)
-            existing = cache.get(cache_key)
-            if isinstance(existing, _OpenFileState):
-                state = existing
-                if state.ino != meta.st_ino or meta.st_size < state.offset:
-                    if is_ring_cache:
-                        state.subtract_from_ring(ring)
-                    state.reset(meta.st_ino)
-                state.gen = gen
+    try:
+        if isinstance(cache, OpenTurnCache):
+            cache.scan(logs_dir, since)
+            totals = cache.totals(since)
+            if check_stored is not None:
+                if totals["turns"] > 0:
+                    _subtract_stored_batches(totals, cache.iter_turn_batches(since), check_stored)
+                totals["recent_turns"] = []
+                return totals
+            if overlap_seconds is not None:
+                cutoff = max(float(since), time.time() - max(0.0, float(overlap_seconds)))
             else:
-                state = _OpenFileState(meta.st_ino, gen)
-            evicted = _touch_lru(cache, cache_key, state, max_entries)
-            if is_ring_cache and evicted:
-                cache.evictions += evicted
+                cutoff = float(since)
+            totals["recent_turns"] = list(cache.iter_turns(cutoff))
+            return totals
 
-            def record(asked_ms, done_us, inp, cached, out, reas, _state=state):
-                seq = _state.add_turn(asked_ms, done_us, inp, cached, out, reas)
-                if is_ring_cache:
-                    if not cache.evictions or not cache._mark_seen_on_eviction(now_s, _state.ino, seq, asked_ms, done_us, inp, out):
-                        ring.add(done_us // 1_000_000, inp, cached, out, reas)
-
-            _advance_open_file(entry.path, state, meta, since_us, record)
-            state.prune_before(since_us)
-        except OSError:
-            continue
-
-        arr = state.turns
-        if arr:
+        # Plain-dict fallback keyed by `(dev, ino)`
+        _scan_dict_cache(logs_dir, since, cache)
+        since_us = int(float(since) * 1_000_000)
+        cutoff_us = (
+            int(max(float(since), time.time() - max(0.0, float(overlap_seconds))) * 1_000_000)
+            if overlap_seconds is not None else since_us
+        )
+        totals = {"turns": 0, "input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0}
+        all_turns = []
+        recent = []
+        for state in cache.values():
+            arr = state.turns
+            if not arr:
+                continue
             for idx in range(0, len(arr), _TURN_RECORD_WIDTH):
                 done_us = arr[idx + 1]
                 if done_us < since_us:
                     continue
                 asked_ms, inp, cached, out, reas = arr[idx], arr[idx + 2], arr[idx + 3], arr[idx + 4], arr[idx + 5]
-                if not is_ring_cache:
-                    ring.add(done_us // 1_000_000, inp, cached, out, reas)
-                if done_us >= overlap_us and len(recent) < _OPEN_RECENT_CAP:
-                    recent.append({
+                totals["turns"] += 1
+                totals["input_tokens"] += inp
+                totals["cached_input_tokens"] += cached
+                totals["output_tokens"] += out
+                totals["reasoning_tokens"] += reas
+                if check_stored is not None or done_us >= cutoff_us:
+                    item = {
                         "key": turn_key(asked_ms, inp, out),
                         "done": done_us / 1_000_000.0,
                         "input_tokens": inp,
                         "cached_input_tokens": cached,
                         "output_tokens": out,
                         "reasoning_tokens": reas,
-                    })
-
-    stale = [path for path, st in cache.items() if not isinstance(st, _OpenFileState) or st.gen != gen]
-    for path in stale:
-        dropped = cache.pop(path, None)
-        if is_ring_cache and isinstance(dropped, _OpenFileState):
-            dropped.subtract_from_ring(ring)
-
-    totals = ring.totals(since)
-    totals["recent_turns"] = recent
-    return totals
+                    }
+                    if check_stored is not None:
+                        all_turns.append(item)
+                    else:
+                        recent.append(item)
+        if check_stored is not None:
+            if all_turns:
+                all_turns.sort(key=lambda t: t["key"][0])
+                batches = (all_turns[i:i + _DEDUP_BATCH_SIZE] for i in range(0, len(all_turns), _DEDUP_BATCH_SIZE))
+                _subtract_stored_batches(totals, batches, check_stored)
+            totals["recent_turns"] = []
+            return totals
+        totals["recent_turns"] = recent
+        return totals
+    finally:
+        if owns_cache:
+            cache.close()
 
 
 def insert(db, rows):

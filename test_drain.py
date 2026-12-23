@@ -85,12 +85,14 @@ class DrainTest(unittest.TestCase):
         self.assertTrue(0 < order['ai']['priority'] < order['data']['priority'])
 
     def test_single_pass_reply_headers_collector_signals_and_prune(self):
+        big_padding = b"".join(f"X-Pad-{i:04d}: {'v' * 120}\n".encode() for i in range(300))  # > 38 KiB
         raw = (
             b"=== API RESPONSE 1 ===\nHeaders:\n"
             b"Anthropic-Ratelimit-Unified-Overage-In-Use: true\n"
             b"Anthropic-Ratelimit-Unified-7d-Utilization: 0.99\n"
             b"Anthropic-Ratelimit-Unified-7d-Reset: 1798500000\n\nBody:\nfirst\n"
             b"=== API RESPONSE 2 ===\nHeaders:\n"
+            + big_padding +
             b"Anthropic-Ratelimit-Unified-Overage-In-Use: true\n"
             b"Anthropic-Ratelimit-Unified-Overage-Utilization: 0.4\n"
             b"Anthropic-Ratelimit-Unified-7d-Utilization: 0.22\n"
@@ -100,7 +102,8 @@ class DrainTest(unittest.TestCase):
         col = drain.ReplyHeadersCollector()
         for line in raw.splitlines(keepends=True):
             col.feed_line(line)
-        self.assertEqual(col.result.strip(), drain.reply_headers(raw).strip())
+        # Collector keeps only the 4 rate-limit headers (~200 B RAM) even past >38 KiB of preceding headers.
+        self.assertLess(len(col.result), 300)
         self.assertEqual(drain.reply_headers(raw.decode()), drain.reply_headers(raw))
         (was_billed, share), weekly = drain.reply_signals(raw)
         self.assertEqual((was_billed, share), (True, 0.4))
@@ -108,16 +111,33 @@ class DrainTest(unittest.TestCase):
         self.assertEqual(drain.reply_signals(type("V", (), {"reply_headers": col.result})()),
                          ((True, 0.4), weekly))
 
+        # A later API RESPONSE without rate-limit headers clears earlier attempt headers.
+        raw_cleared = raw + b"=== API RESPONSE 3 ===\nHeaders:\nContent-Type: application/json\n\nBody:\n{}\n"
+        col2 = drain.ReplyHeadersCollector()
+        for line in raw_cleared.splitlines(keepends=True):
+            col2.feed_line(line)
+        self.assertEqual(drain.reply_signals(type("V", (), {"reply_headers": col2.result})()), ((False, None), None))
+
         with tempfile.TemporaryDirectory() as td:
             rf = drain.ReserveFlags(Path(td))
             rf.set("keep.json", True)
             rf.set("gone.json", True)
+            # Empty active_names must be a safe no-op (never wipe persisted operator choices).
+            for empty in ([], set(), None, (x for x in ())):
+                self.assertEqual(rf.prune(empty), 0)
+            self.assertTrue(rf.peek("keep.json"))
+            self.assertTrue(rf.peek("gone.json"))
             self.assertEqual(rf.prune(["keep.json"]), 1)
             self.assertTrue(rf.peek("keep.json"))
             self.assertFalse(rf.peek("gone.json"))
+
             ho = drain.HeldOut(Path(td))
             ho.set("keep.json", True)
             ho.set("gone.json", True)
+            for empty in ([], set(), None, (x for x in ())):
+                self.assertEqual(ho.prune(empty), 0)
+            self.assertIn("keep.json", ho)
+            self.assertIn("gone.json", ho)
             self.assertEqual(ho.prune(["keep.json"]), 1)
             self.assertIn("keep.json", ho)
             self.assertNotIn("gone.json", ho)
