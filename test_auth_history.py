@@ -1,7 +1,7 @@
-import json, stat, tempfile, unittest
+import json, stat, tempfile, time, unittest
 from pathlib import Path
 
-from auth_history import AuthHistory
+from auth_history import AuthHistory, ROUTINE_RETENTION_SECONDS
 from reauth import Reauth
 from test_reauth import FakeProxy
 
@@ -57,3 +57,67 @@ class AuthHistoryTest(unittest.TestCase):
         self.assertEqual((detail['previous_sign_out_at'], detail['message'], detail['last_refresh_at'],
                           self.history.alerts(0)[0]['detail']['code']),
                          (signed_in + 600, 'not json', signed_in + 700, 'unauthorized'))
+
+    def test_partial_indexes_version_tracking_and_lossless_retention(self):
+        aid = 'b' * 24
+        obs_only = 'c' * 24
+        with self.history.connect() as db:
+            indexes = {row['name'] for row in db.execute('PRAGMA index_list(events)')}
+            self.assertTrue({'events_attempt', 'events_observed_at', 'events_lifecycle', 'events_alerts'}.issubset(indexes))
+            self.assertEqual(db.execute('PRAGMA cache_size').fetchone()[0], -256)
+            self.assertEqual(db.execute('PRAGMA journal_size_limit').fetchone()[0], 4194304)
+            plan_summary = ' '.join(row['detail'] for row in db.execute(
+                """EXPLAIN QUERY PLAN SELECT account_id, sum(event = 'completed' AND action = 'reauth' AND observed_at >= ?)
+                   FROM events WHERE account_id IS NOT NULL AND event IN ('completed', 'sign_in_required')
+                   GROUP BY account_id""", (0.0,)))
+            plan_alerts = ' '.join(row['detail'] for row in db.execute(
+                """EXPLAIN QUERY PLAN SELECT id FROM events
+                   WHERE observed_at > ? AND event IN ('sign_in_required', 'sign_in_restored', 'failed')
+                   ORDER BY +id DESC LIMIT 100""", (0.0,)))
+            self.assertIn('events_lifecycle', plan_summary)
+            self.assertIn('events_alerts', plan_alerts)
+
+        v0 = self.history._version
+        self.assertIsInstance(v0, int)
+        # Reads do not bump _version.
+        self.history.summary()
+        self.history.alerts(0)
+        self.history.events()
+        self.assertEqual(self.history._version, v0)
+
+        self.history.record('att1', 'completed', aid, 'codex', 'Work', 'reauth', 'web')
+        v1 = self.history._version
+        self.assertGreater(v1, v0)
+        first, _ = self.history.summary()
+        self.assertEqual(first[aid]['reauth_count_30d'], 1)
+        # Cached hit serves from RAM without re-reading SQLite, and a write invalidates it immediately.
+        self.assertIsNotNone(self.history._summary_cache)
+        second, _ = self.history.summary()
+        self.assertEqual(second[aid]['reauth_count_30d'], 1)
+        self.history.record('att2', 'completed', aid, 'codex', 'Work', 'reauth', 'web')
+        self.assertGreater(self.history._version, v1)
+        self.assertIsNone(self.history._summary_cache)
+        third, _ = self.history.summary()
+        self.assertEqual(third[aid]['reauth_count_30d'], 2)
+
+        # Routine events older than 90 days are NEVER deleted automatically on startup or observe().
+        now = time.time()
+        old = now - ROUTINE_RETENTION_SECONDS - 3600
+        with self.history.connect() as db:
+            db.execute(
+                '''INSERT INTO events (event_key, occurred_at, observed_at, account_id, provider, label, event, action, source)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                ('old-refresh', old, old, aid, 'codex', 'Work', 'token_refreshed', 'observation', 'proxy',
+                 'old-signout', old, old, aid, 'codex', 'Work', 'sign_in_required', 'observation', 'proxy'),
+            )
+        self.history.observe([{'id': obs_only, 'provider': 'codex', 'label': 'ObsOnly', 'requires_sign_in': False,
+                               'last_refresh': now}], now=now)
+        reopened = AuthHistory(self.history.path.parent)
+        self.addCleanup(reopened.close)
+        remaining_events = {e['event'] for e in reopened.events(aid)}
+        self.assertIn('token_refreshed', remaining_events)
+        self.assertIn('sign_in_required', remaining_events)
+        # Observed-only accounts still have zeroed lifecycle summary fields.
+        obs_summary, _ = reopened.summary()
+        self.assertEqual((obs_summary[obs_only]['reauth_count_30d'], obs_summary[obs_only]['last_sign_in_at'],
+                          obs_summary[obs_only]['sign_in_required_count_30d']), (0, None, 0))

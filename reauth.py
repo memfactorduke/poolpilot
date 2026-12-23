@@ -1,5 +1,4 @@
 """Account-scoped OAuth sessions held on the proxy host."""
-from dataclasses import dataclass, field
 import secrets
 from threading import Lock
 import sys
@@ -17,6 +16,9 @@ CALLBACKS = {'codex': (1455, '/auth/callback'), 'claude': (54545, '/callback')}
 PROVIDER_HOSTS = {'codex': {'auth.openai.com'}, 'claude': {'claude.ai', 'platform.claude.com', 'console.anthropic.com'}}
 # A reused session needs enough time left for provider sign-in and two-factor prompts.
 MIN_REUSE_SECONDS = 90
+MAX_FINISHED_SESSIONS = 64
+MAX_SESSIONS = MAX_FINISHED_SESSIONS
+MAX_ACTIVE_SESSIONS = 1024
 NATIVE_FAILURES = {'port_busy', 'helper_busy'}
 
 
@@ -47,28 +49,36 @@ def pin_authorize_url(url, provider, target):
     return urlunsplit(parsed._replace(query=urlencode(query)))
 
 
-@dataclass
 class Session:
-    owner: str
-    account: str
-    name: str
-    auth_id: str
-    provider: str
-    state: str
-    url: str
-    expires_at: float
-    status: str = 'wait'
-    finished_at: float = 0
-    reason: str = ''
-    duplicate: bool = False
-    native_error: str = ''
-    known: frozenset = frozenset()
+    __slots__ = (
+        'owner', 'account', 'name', 'auth_id', 'provider', 'state', 'url', 'expires_at',
+        'status', 'finished_at', 'reason', 'duplicate', 'native_error', 'known',
+        'callback_received', 'label', 'source', 'native_attached', 'attempt',
+    )
 
-    callback_received: bool = False
-    label: str = ''
-    source: str = 'web'
-    native_attached: bool = False
-    attempt: str = field(default_factory=lambda: secrets.token_hex(16))
+    def __init__(self, owner, account, name, auth_id, provider, state, url, expires_at,
+                 status='wait', finished_at=0, reason='', duplicate=False, native_error='',
+                 known=frozenset(), callback_received=False, label='', source='web',
+                 native_attached=False, attempt=None):
+        self.owner = owner
+        self.account = account
+        self.name = name
+        self.auth_id = auth_id
+        self.provider = provider
+        self.state = state
+        self.url = url
+        self.expires_at = expires_at
+        self.status = status
+        self.finished_at = finished_at
+        self.reason = reason
+        self.duplicate = duplicate
+        self.native_error = native_error
+        self.known = known
+        self.callback_received = callback_received
+        self.label = label
+        self.source = source
+        self.native_attached = native_attached
+        self.attempt = secrets.token_hex(16) if attempt is None else attempt
 
 
 def callback_url(value, provider, state):
@@ -93,7 +103,8 @@ def callback_url(value, provider, state):
 
 
 class Reauth:
-    def __init__(self, proxy, resolve, changed, adopt=None, record=None, known=None):
+    def __init__(self, proxy, resolve, changed, adopt=None, record=None, known=None,
+                 max_sessions=MAX_FINISHED_SESSIONS, max_active_sessions=MAX_ACTIVE_SESSIONS):
         self.proxy = proxy
         self.resolve = resolve
         self.changed = changed
@@ -101,8 +112,24 @@ class Reauth:
         self.record = record
         # Returns the opaque handles of accounts already in the pool for one provider.
         self.known = known or (lambda provider: frozenset())
+        self.max_sessions = max(1, int(max_sessions))
+        self.max_active_sessions = max(1, int(max_active_sessions))
         self.sessions = {}
         self.lock = Lock()
+
+    def _prune_finished(self):
+        """Cap retained finished sessions (status != 'wait') without ever evicting active sign-ins."""
+        finished = [
+            (max(session.finished_at, session.expires_at), ident)
+            for ident, session in self.sessions.items()
+            if session.status != 'wait'
+        ]
+        excess = len(finished) - self.max_sessions
+        if excess <= 0:
+            return
+        finished.sort()
+        for _, victim in finished[:excess]:
+            self.sessions.pop(victim, None)
 
     def _session(self, identifier, owner):
         session = self.sessions.get(identifier)
@@ -165,6 +192,10 @@ class Reauth:
                     self._transition(session, 'cancelled')
                 else:
                     raise ReauthError(409, 'This account already has a sign-in in progress.')
+            self._prune_finished()
+            active_count = sum(1 for session in self.sessions.values() if session.status == 'wait')
+            if active_count >= self.max_active_sessions:
+                raise ReauthError(429, 'Too many sign-in sessions are already in progress. Try again shortly.')
             target = self.resolve(account) if account is not None else {}
             provider = (target.get('provider') or target.get('type')) if target else provider
             if provider not in CALLBACKS:
@@ -201,6 +232,7 @@ class Reauth:
             except OSError:
                 self._cancel(session)
                 raise
+            self._prune_finished()
             self.sessions[identifier] = session
             return {**self._view(identifier, session), 'url': session.url}
 
@@ -298,6 +330,7 @@ class Reauth:
         except OSError as error:
             # History is advisory; a write failure must not leave the session stuck waiting.
             print(f'Sign-in history unavailable: {type(error).__name__}', file=sys.stderr, flush=True)
+        self._prune_finished()
 
 
     def attach(self, identifier, owner):

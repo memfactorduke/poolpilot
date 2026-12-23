@@ -675,6 +675,9 @@ button.pill:hover{background:var(--hover);border-color:var(--line-3)}
 .tbl th:last-child,.tbl td:last-child{padding-right:20px}
 .tbl td{padding:10px 16px;border-bottom:1px solid var(--line);vertical-align:middle}
 .tbl tbody tr:last-child td{border-bottom:0}
+.tbl tbody tr.vspacer,.tbl tbody tr.vspacer:hover{display:table-row;background:transparent!important;pointer-events:none;cursor:default}
+.tbl tbody tr.vspacer td,.tbl tbody tr.vspacer:hover td{padding:0!important;border:0!important;background:transparent!important}
+.tbl tbody tr.vspacer td::before{content:none!important}
 .tbl td.empty{padding:40px 20px;text-align:center;color:var(--text-3)}
 .tbl td.trace-error{color:var(--red-text)}
 .tbl .t{color:var(--text-3);white-space:nowrap}
@@ -942,6 +945,7 @@ dialog.modal::backdrop{background:var(--scrim);backdrop-filter:blur(3px);-webkit
   .hist tbody td.act{grid-area:a;align-self:center;padding-left:8px!important}
   .hist tr.routine td{padding-top:0;padding-bottom:0}
   .hist tbody td.empty{grid-column:1/-1;padding:28px 0!important}
+  .hist tbody tr.vspacer,.tbl.tr tbody tr.vspacer{display:block;padding:0;border:0;background:transparent!important}
   .hist .acc-cell .pg{display:none}
   .tbl.tr th:nth-child(n+6),.tbl.tr td:nth-child(n+6){display:none!important}
   .tbl.tr tbody td.tier-cell{grid-column:1/-1;font-size:var(--fs-xs)}

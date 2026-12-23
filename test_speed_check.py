@@ -43,3 +43,38 @@ class SpeedCheckTest(unittest.TestCase):
         self.assertEqual(app.check_ultrafast(sleep=pauses.append), [])
         proxy.replies += [reply(678), reply(678)]
         self.assertEqual(len(app.check_ultrafast(forced=True, sleep=pauses.append)), 2)
+
+    def test_reverse_scan_tail_lossless_sqlite_store_and_safe_prune(self):
+        decoy = 'data: {"type":"response.output_text.delta","delta":"data: {\\"type\\":\\"response.completed\\"}"}\r\n'
+        valid_tail = 'data: {"type":"response.completed","response":{"usage":{"output_tokens":512}}}\r\n'
+        broken_tail = 'data: {"type":"response.completed","response":BROKEN_JSON\r\n'
+        # Scanning backwards past a malformed trailing response.completed recovers the earlier valid count.
+        res = speed_check.measure(Proxy({"status_code": 200, "body": decoy * 50 + valid_tail + broken_tail}),
+                                  "idx", "acct", "gpt-6.2-sol", "0.177.4")
+        self.assertEqual((res["status"], res["tokens"]), (200, 512))
+        with tempfile.TemporaryDirectory() as d:
+            # Legacy ultrafast-checks.json migrates automatically into SQLite.
+            (speed_check.Path(d) / "ultrafast-checks.json").write_text(json.dumps({
+                "legacy.json": {"verdict": speed_check.NOT_DELIVERING, "attempted_at": 50}
+            }))
+            checks = speed_check.UltrafastChecks(d, 7, hot_limit=4)
+            self.addCleanup(checks.close)
+            self.assertTrue(checks.blocked("legacy.json"))
+            self.assertEqual(checks._open_db().execute("PRAGMA cache_size").fetchone()[0], -128)
+            sample = [{"status": 200, "tokens": 600, "seconds": 3.0}]
+            for i in range(10):
+                checks.store(f"acct-{i}.json", speed_check.DELIVERING, sample, "gpt-6.2-sol", now=100 + i)
+            # Hot RAM LRU stays bounded while ALL active accounts persist losslessly in SQLite.
+            self.assertEqual(len(checks.records), 4)
+            for i in range(10):
+                self.assertEqual(checks.view(f"acct-{i}.json")["verdict"], speed_check.DELIVERING)
+            # Empty active_names NEVER wipes persisted verdicts.
+            self.assertEqual(checks.prune([]), 0)
+            self.assertTrue(checks.blocked("legacy.json"))
+            # Explicit non-empty prune removes only stale entries and persists cleanly across reload.
+            self.assertEqual(checks.prune(["acct-0.json", "legacy.json"]), 9)
+            self.assertIsNotNone(checks.view("acct-0.json"))
+            self.assertIsNone(checks.view("acct-9.json"))
+            reloaded = speed_check.UltrafastChecks(d, 7)
+            self.addCleanup(reloaded.close)
+            self.assertEqual(sorted(reloaded.records), ["acct-0.json", "legacy.json"])

@@ -49,8 +49,21 @@ import sys
 import tempfile
 import threading
 import time
+from array import array
+from bisect import bisect_right
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from itertools import pairwise
+try:
+    from itertools import pairwise
+except ImportError:  # Python 3.9 fallback
+    def pairwise(iterable):
+        it = iter(iterable)
+        prev = next(it, None)
+        if prev is None:
+            return
+        for item in it:
+            yield prev, item
+            prev = item
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
@@ -175,7 +188,8 @@ COUNTDOWN_EVERY_S = 30       # how often countdown labels refresh while the popo
 TOAST_S = 8                  # how long an action's feedback replaces the header subtitle
 REOPEN_GUARD_S = 0.35        # a click this soon after the popover closed is the click that closed it
 KEY_ESCAPE = 53              # kVK_Escape: closes the popover
-HISTORY_TAIL_BYTES = 1 << 20 # read at most the last 1 MiB of history.jsonl
+HISTORY_TAIL_BYTES = 2 << 20 # read at most the last 2 MiB of history.jsonl (covers >8 days of 1-min samples)
+HISTORY_RETENTION_S = 8 * 86400
 PACE_WINDOW_S = 6 * 3600     # the pace slope looks at the last 6 h of history
 PACE_MIN_RISING_S = 30 * 60  # ... and needs at least 30 min of non-dropping samples
 MIN_CHART_SAMPLES = 3        # fewer than this in the range shows "Collecting history…"
@@ -414,6 +428,137 @@ class Sample:
 def sample_value(s: Sample, mode: str) -> float | None:
     """What the headline was at this sample, for headline mode `mode` (all | regular), as used %."""
     return s.all if mode == 'all' else s.used
+
+
+class SampleStore:
+    """Compact lossless parallel-array storage for 1-minute history samples.
+
+    Stores timestamps and percentages in array('d') (NaN encodes None) plus reserve/spending flags in
+    bytearray (~25 B/sample, <=281 KiB for a full 8-day window of 11,520 samples) with zero loss of
+    resolution or IEEE-754 precision.
+    """
+    __slots__ = ('_t', '_used', '_all', '_flags')
+
+    def __init__(self, samples=()):
+        self._t = array('d')
+        self._used = array('d')
+        self._all = array('d')
+        self._flags = bytearray()
+        if samples:
+            self.extend(samples)
+
+    def __len__(self) -> int:
+        return len(self._t)
+
+    def __bool__(self) -> bool:
+        return bool(self._t)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            out = SampleStore()
+            out._t = self._t[index]
+            out._used = self._used[index]
+            out._all = self._all[index]
+            out._flags = self._flags[index]
+            return out
+        t = self._t[index]
+        u = self._used[index]
+        a = self._all[index]
+        fl = self._flags[index]
+        return Sample(t, None if math.isnan(u) else u, bool(fl & 1),
+                      None if math.isnan(a) else a, bool(fl & 2))
+
+    def __iter__(self):
+        t_arr, u_arr, a_arr, fl_arr = self._t, self._used, self._all, self._flags
+        isnan = math.isnan
+        for i in range(len(t_arr)):
+            u = u_arr[i]
+            a = a_arr[i]
+            fl = fl_arr[i]
+            yield Sample(t_arr[i], None if isnan(u) else u, bool(fl & 1),
+                         None if isnan(a) else a, bool(fl & 2))
+
+    def append_values(self, t: float, used: float | None, reserve: bool,
+                      all_used: float | None = None, spending: bool = False) -> None:
+        self._t.append(t)
+        self._used.append(math.nan if used is None else used)
+        self._all.append(math.nan if all_used is None else all_used)
+        self._flags.append((1 if reserve else 0) | (2 if spending else 0))
+
+    def append(self, sample: Sample) -> None:
+        self.append_values(sample.t, sample.used, sample.reserve, sample.all, sample.spending)
+
+    def extend(self, samples) -> None:
+        if isinstance(samples, SampleStore):
+            self._t.extend(samples._t)
+            self._used.extend(samples._used)
+            self._all.extend(samples._all)
+            self._flags.extend(samples._flags)
+            return
+        for s in samples:
+            self.append(s)
+
+    def sort_by_time(self) -> None:
+        n = len(self._t)
+        if n < 2:
+            return
+        t_arr = self._t
+        if all(t_arr[i] <= t_arr[i + 1] for i in range(n - 1)):
+            return
+        order = sorted(range(n), key=t_arr.__getitem__)
+        self._t = array('d', (t_arr[i] for i in order))
+        self._used = array('d', (self._used[i] for i in order))
+        self._all = array('d', (self._all[i] for i in order))
+        self._flags = bytearray(self._flags[i] for i in order)
+
+    def prune_older_than(self, cutoff: float) -> None:
+        n = len(self._t)
+        if not n:
+            return
+        t_arr = self._t
+        if t_arr[0] > cutoff:
+            return
+        if n == 1 or all(t_arr[i] <= t_arr[i + 1] for i in range(n - 1)):
+            idx = bisect_right(t_arr, cutoff)
+            if idx:
+                del self._t[:idx]
+                del self._used[:idx]
+                del self._all[:idx]
+                del self._flags[:idx]
+            return
+        keep = [i for i in range(n) if t_arr[i] > cutoff]
+        self._t = array('d', (t_arr[i] for i in keep))
+        self._used = array('d', (self._used[i] for i in keep))
+        self._all = array('d', (self._all[i] for i in keep))
+        self._flags = bytearray(self._flags[i] for i in keep)
+
+    def last_t(self) -> float | None:
+        return self._t[-1] if self._t else None
+
+    def memory_bytes(self) -> int:
+        return (self._t.buffer_info()[1] * self._t.itemsize
+                + self._used.buffer_info()[1] * self._used.itemsize
+                + self._all.buffer_info()[1] * self._all.itemsize
+                + len(self._flags))
+
+    def iter_values(self, mode: str):
+        t_arr = self._t
+        v_arr = self._all if mode == 'all' else self._used
+        a_arr = self._all
+        fl_arr = self._flags
+        isnan = math.isnan
+        for i in range(len(t_arr)):
+            v = v_arr[i]
+            if isnan(v):
+                continue
+            a = a_arr[i]
+            alarm = bool(fl_arr[i]) or (not isnan(a) and a >= 100)
+            yield t_arr[i], v, alarm
+
+    def count_values(self, mode: str) -> int:
+        v_arr = self._all if mode == 'all' else self._used
+        isnan = math.isnan
+        return sum(1 for v in v_arr if not isnan(v))
 
 
 @dataclass
@@ -675,14 +820,24 @@ class DataSource:
         self.raw: dict | None = None
         self.problem = NO_FILE
         self.status_mtime: dt.datetime | None = None   # when the copy in self.raw was written
-        self.history: list[Sample] = []
+        self.history: SampleStore = SampleStore()
         self._status_ns = None
         self._history_ns = None
+        self._history_ino = None
+        self._history_offset = 0
 
     @staticmethod
     def _mtime_ns(path: Path | None):
         try:
             return path.stat().st_mtime_ns if path else None
+        except OSError:
+            return None
+
+    @staticmethod
+    def _history_stat(path: Path | None):
+        try:
+            st = path.stat() if path else None
+            return (st.st_mtime_ns, st.st_ino, st.st_size) if st is not None else None
         except OSError:
             return None
 
@@ -697,11 +852,37 @@ class DataSource:
                 self._status_ns = m
                 self.status_mtime = None if m is None else dt.datetime.fromtimestamp(m / 1e9, UTC)
             changed = True
-        m = self._mtime_ns(self.history_path)
-        if force or m != self._history_ns:
-            ui = POOL_UI.get(self.pool)
-            self.history = load_history(self.history_path, getattr(ui, 'history_alarm_key', None) if ui else None)
-            self._history_ns = m
+        hs = self._history_stat(self.history_path)
+        if hs is None:
+            if force or self._history_ns is not None or self.history:
+                self.history = SampleStore()
+                self._history_ns = None
+                self._history_ino = None
+                self._history_offset = 0
+                changed = True
+            return changed
+        mtime_ns, ino, size = hs
+        if not force and mtime_ns == self._history_ns and ino == self._history_ino and size == self._history_offset:
+            return changed
+        ui = POOL_UI.get(self.pool)
+        alarm_key = getattr(ui, 'history_alarm_key', None) if ui else None
+        if not force and ino == self._history_ino and size > self._history_offset:
+            # Fast O(1) incremental read for append-only history updates.
+            prev_last = self.history.last_t()
+            added, new_offset = _read_history_delta(self.history_path, self._history_offset, alarm_key, self.history)
+            if added:
+                if (prev_last is not None and self.history._t[-added] < prev_last) or added > 1:
+                    self.history.sort_by_time()
+                latest = self.history.last_t()
+                if latest is not None:
+                    self.history.prune_older_than(latest - HISTORY_RETENTION_S)
+            self._history_ns = mtime_ns
+            self._history_offset = new_offset
+            changed = True
+        else:
+            self.history, self._history_offset = _load_history_with_offset(self.history_path, alarm_key)
+            self._history_ns = mtime_ns
+            self._history_ino = ino
             changed = True
         return changed
 
@@ -728,37 +909,87 @@ class DataSource:
 # 4. History, pace and the chart series
 # ══════════════════════════════════════════════════════════════════════════════════════════════════════
 
-def load_history(path: Path | None, alarm_key: str | None = None) -> list[Sample]:
-    """history.jsonl lines: {t, used, all, reserve, seats{label: week_used}}. Bad lines are skipped. alarm_key: an
-    add-on pool's per-sample flag for paid use (PoolUI.history_alarm_key)."""
+def _parse_history_values(raw_line: bytes | str, alarm_key: str | None = None):
+    try:
+        d = json.loads(raw_line)
+    except ValueError:
+        return None
+    d = as_dict(d)
+    t = parse_time(d.get('t'))
+    if t is None:
+        return None
+    return (t.timestamp(), clamp_pct(as_num(d.get('used'))), d.get('reserve') is True,
+            clamp_pct(as_num(d.get('all'))), bool(alarm_key) and d.get(alarm_key) is True)
+
+
+def _parse_history_line(raw_line: bytes | str, alarm_key: str | None = None) -> Sample | None:
+    vals = _parse_history_values(raw_line, alarm_key)
+    return Sample(*vals) if vals is not None else None
+
+
+def _read_history_delta(path: Path | None, offset: int, alarm_key: str | None = None,
+                        store: SampleStore | None = None) -> tuple[int, int]:
     if not path:
-        return []
+        return 0, offset
+    added = 0
+    pos = offset
+    try:
+        with open(path, 'rb') as f:
+            f.seek(offset)
+            while True:
+                line = f.readline()
+                if not line:
+                    break
+                if not line.endswith(b'\n'):
+                    break  # partial line still being written
+                pos = f.tell()
+                vals = _parse_history_values(line, alarm_key)
+                if vals is not None:
+                    if store is not None:
+                        store.append_values(*vals)
+                    added += 1
+    except OSError:
+        return 0, offset
+    return added, pos
+
+
+def _load_history_with_offset(path: Path | None, alarm_key: str | None = None) -> tuple[SampleStore, int]:
+    store = SampleStore()
+    if not path:
+        return store, 0
+    pos = 0
     try:
         with open(path, 'rb') as f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
-            f.seek(max(0, size - HISTORY_TAIL_BYTES))
-            blob = f.read()
+            start = max(0, size - HISTORY_TAIL_BYTES)
+            f.seek(start)
+            if start > 0:
+                f.readline()  # discard partial leading line
+            while True:
+                line = f.readline()
+                if not line:
+                    break
+                vals = _parse_history_values(line, alarm_key)
+                if vals is None and not line.endswith(b'\n'):
+                    break  # partial line still being written at EOF
+                pos = f.tell()
+                if vals is not None:
+                    store.append_values(*vals)
     except OSError:
-        return []
-    lines = blob.decode('utf-8', 'replace').splitlines()
-    if size > HISTORY_TAIL_BYTES and lines:
-        lines = lines[1:]  # the first line is probably cut in half
-    out = []
-    for line in lines:
-        try:
-            d = json.loads(line)
-        except ValueError:
-            continue
-        d = as_dict(d)
-        t = parse_time(d.get('t'))
-        if t is None:
-            continue
-        out.append(Sample(t.timestamp(), clamp_pct(as_num(d.get('used'))), d.get('reserve') is True,
-                          clamp_pct(as_num(d.get('all'))),
-                          spending=bool(alarm_key) and d.get(alarm_key) is True))
-    out.sort(key=lambda s: s.t)
-    return out
+        return SampleStore(), 0
+    store.sort_by_time()
+    latest = store.last_t()
+    if latest is not None:
+        store.prune_older_than(latest - HISTORY_RETENTION_S)
+    return store, pos
+
+
+def load_history(path: Path | None, alarm_key: str | None = None) -> SampleStore:
+    """history.jsonl lines: {t, used, all, reserve, seats{label: week_used}}. Bad lines are skipped. alarm_key: an
+    add-on pool's per-sample flag for paid use (PoolUI.history_alarm_key)."""
+    samples, _ = _load_history_with_offset(path, alarm_key)
+    return samples
 
 
 def total_text(m: Model) -> str:
@@ -781,8 +1012,12 @@ def pace_text(m: Model) -> str | None:
     if m.status not in covered or m.headline is None or m.headline >= 99.5:
         return None
     now = m.now.timestamp()
-    pts = [(s.t, v) for s in m.history
-           if (v := sample_value(s, m.headline_mode)) is not None and now - PACE_WINDOW_S <= s.t <= now + 300]
+    if isinstance(m.history, SampleStore):
+        pts = [(t, v) for t, v, _ in m.history.iter_values(m.headline_mode)
+               if now - PACE_WINDOW_S <= t <= now + 300]
+    else:
+        pts = [(s.t, v) for s in m.history
+               if (v := sample_value(s, m.headline_mode)) is not None and now - PACE_WINDOW_S <= s.t <= now + 300]
     if len(pts) < 2:
         return None
     rise = rising_s = 0.0
@@ -823,8 +1058,11 @@ def chart_data(m: Model, range_key: str) -> ChartData:
     span_s, _, bucket_s, _ = RANGES.get(range_key, RANGES['24h'])
     t1 = m.now.timestamp()
     t0 = t1 - span_s
-    series = [(s.t, v, s.alarm) for s in m.history
-              if (v := sample_value(s, m.headline_mode)) is not None and s.t <= t1 + 300]
+    if isinstance(m.history, SampleStore):
+        series = [(t, v, a) for t, v, a in m.history.iter_values(m.headline_mode) if t <= t1 + 300]
+    else:
+        series = [(s.t, v, s.alarm) for s in m.history
+                  if (v := sample_value(s, m.headline_mode)) is not None and s.t <= t1 + 300]
     rows = [(t, m.shown(v), a) for t, v, a in series]
     inside = [r for r in rows if r[0] >= t0]
     before = [r for r in rows if r[0] < t0][-1:]   # lets the line enter from the left edge
@@ -994,10 +1232,8 @@ def line_height(f) -> float:
 # ══════════════════════════════════════════════════════════════════════════════════════════════════════
 
 def fresh(s: str) -> str:
-    """The same text as a new str object. PyObjC 12.2 leaks a str (and its proxy) that crosses into
-    Objective-C twice, and the layout measures text before it draws it, so every string handed to AppKit
-    goes through here. Re-check whether this is still needed when PyObjC is upgraded."""
-    return ''.join(s)
+    """Compatibility no-op: the PyObjC 12.2 string proxy leak workaround is no longer needed on PyObjC 13+."""
+    return s
 
 
 _ALIGN = {'left': NSTextAlignmentLeft, 'right': NSTextAlignmentRight, 'center': NSTextAlignmentCenter}
@@ -1012,7 +1248,7 @@ def attributed(text: str, f, color, align: str | None = None, truncate: str | No
             ps.setLineBreakMode_(_TRUNCATE[truncate])
         ps.setAlignment_(_ALIGN[align or 'left'])
         attrs[NSParagraphStyleAttributeName] = ps
-    return NSAttributedString.alloc().initWithString_attributes_(fresh(text), attrs)
+    return NSAttributedString.alloc().initWithString_attributes_(text, attrs)
 
 
 def text_width(text: str, f) -> float:
@@ -1049,7 +1285,7 @@ def draw_text_block(text: str, x: float, y: float, width: float, f, color, max_l
     ps = NSMutableParagraphStyle.alloc().init()
     ps.setLineBreakMode_(NSLineBreakByWordWrapping)
     a = NSAttributedString.alloc().initWithString_attributes_(
-        fresh(text), {NSFontAttributeName: f, NSForegroundColorAttributeName: color, NSParagraphStyleAttributeName: ps})
+        text, {NSFontAttributeName: f, NSForegroundColorAttributeName: color, NSParagraphStyleAttributeName: ps})
     a.drawWithRect_options_context_(((x, y), (width, fragment_height(f) * max_lines + 1)),
                                     NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine,
                                     None)
@@ -1133,8 +1369,17 @@ def button_width(text: str) -> float:
     return text_width(text, button_font()) + 24
 
 
+_SYMBOL_IMAGE_CACHE: OrderedDict = OrderedDict()
+_SYMBOL_CACHE_MAX = 128
+
+
 def symbol_image(name: str, size: float, color, weight=NSFontWeightRegular):
     """An SF Symbol tinted with `color` at draw time (so dynamic colours follow the appearance)."""
+    key = (name, round(float(size), 2), color, weight)
+    cached = _SYMBOL_IMAGE_CACHE.get(key)
+    if cached is not None:
+        _SYMBOL_IMAGE_CACHE.move_to_end(key)
+        return cached
     base = NSImage.imageWithSystemSymbolName_accessibilityDescription_(name, None)
     if base is None:
         return None
@@ -1146,7 +1391,11 @@ def symbol_image(name: str, size: float, color, weight=NSFontWeightRegular):
         color.set()   # SourceIn keeps the symbol's shape and takes the colour (and its alpha) wholesale
         NSRectFillUsingOperation(rect, NSCompositingOperationSourceIn)
         return True
-    return NSImage.imageWithSize_flipped_drawingHandler_(img.size(), False, handler)
+    result = NSImage.imageWithSize_flipped_drawingHandler_(img.size(), False, handler)
+    _SYMBOL_IMAGE_CACHE[key] = result
+    if len(_SYMBOL_IMAGE_CACHE) > _SYMBOL_CACHE_MAX:
+        _SYMBOL_IMAGE_CACHE.popitem(last=False)
+    return result
 
 
 def draw_symbol(name: str, cx: float, cy: float, size: float, color, weight=NSFontWeightRegular, fit=None):
@@ -1303,15 +1552,24 @@ def draw_warning_glyph(x: float, y: float):
 
 def menubar_image(m: Model):
     """The meter, or a warning glyph in its place when the pool is down, not reporting or empty. Drawn lazily, so
-    its colours follow the menu bar's own light/dark appearance (NSImage re-draws per appearance)."""
-    warn = m.warn
-
-    def handler(rect):
-        if warn:
+    its colours follow the menu bar's own light/dark appearance (NSImage re-draws per appearance). Captures only
+    scalar snapshot values, never `m` or `m.history`."""
+    if m.warn:
+        def handler(rect):
             draw_warning_glyph(0, 0)
-        else:
-            draw_meter(0, 0, m)
-        return True
+            return True
+    else:
+        top_shown = m.shown(m.headline)
+        top_fill = headline_fill(m)
+        bottom_used = m.serving.week.used if m.serving and m.serving.week else None
+        bottom_shown = m.shown(bottom_used)
+        bottom_fill = usage_color(bottom_used)
+
+        def handler(rect):
+            track = NSColor.labelColor().colorWithAlphaComponent_(0.22)
+            draw_bar(0, 0, METER_W, 6.0, top_shown, top_fill, track)
+            draw_bar(0, 8.0, METER_W, 4.0, bottom_shown, bottom_fill, track)
+            return True
     img = NSImage.imageWithSize_flipped_drawingHandler_((METER_W, METER_H), True, handler)
     img.setTemplate_(False)
     return img
@@ -1577,6 +1835,8 @@ def app_mark(pool: str):
             image = build_mark(pool, key[0])
         except Exception as e:  # noqa: BLE001 - a broken icon file must not take the menu bar down
             mark_note(pool, f'could not make it from {key[0]}', str(e))
+    if entry is not None and entry[2] is not None and entry[2] is not image:
+        _MARK_IMAGE_CACHE.clear()
     _MARKS[pool] = [now, key if image is not None else None, image]
     return image
 
@@ -1629,6 +1889,10 @@ def pixel_rect(rect):
     return ((px - m.tx) / m.a, (py - m.ty) / m.d), (pw / sx, ph / sy)
 
 
+_MARK_IMAGE_CACHE: OrderedDict = OrderedDict()
+_MARK_CACHE_MAX = 64
+
+
 def draw_mark(mark, pool: str, cx: float, cy: float, color, size: float):
     """The mark centred on (cx, cy): fitted aspect-correct into a box of size * MARK_SCALE[pool], snapped to the
     pixel grid (pixel_rect: rasterised once, crisp at 1x too), drawn flat in `color` the way symbol_image does
@@ -1638,14 +1902,21 @@ def draw_mark(mark, pool: str, cx: float, cy: float, color, size: float):
     k = min(box / mw, box / mh)
     w, h = mw * k, mh * k
     (x, y), (w, h) = pixel_rect(((cx - w / 2, cy - h / 2), (w, h)))
-
-    def handler(rect):
-        NSGraphicsContext.currentContext().setImageInterpolation_(NSImageInterpolationHigh)
-        mark.drawInRect_(rect)
-        color.set()
-        NSRectFillUsingOperation(rect, NSCompositingOperationSourceIn)
-        return True
-    img = NSImage.imageWithSize_flipped_drawingHandler_((w, h), False, handler)
+    key = (mark, round(float(w), 2), round(float(h), 2), color)
+    img = _MARK_IMAGE_CACHE.get(key)
+    if img is not None:
+        _MARK_IMAGE_CACHE.move_to_end(key)
+    else:
+        def handler(rect):
+            NSGraphicsContext.currentContext().setImageInterpolation_(NSImageInterpolationHigh)
+            mark.drawInRect_(rect)
+            color.set()
+            NSRectFillUsingOperation(rect, NSCompositingOperationSourceIn)
+            return True
+        img = NSImage.imageWithSize_flipped_drawingHandler_((w, h), False, handler)
+        _MARK_IMAGE_CACHE[key] = img
+        if len(_MARK_IMAGE_CACHE) > _MARK_CACHE_MAX:
+            _MARK_IMAGE_CACHE.popitem(last=False)
     img.drawInRect_fromRect_operation_fraction_respectFlipped_hints_(
         ((x, y), (w, h)), ((0, 0), (0, 0)), NSCompositingOperationSourceOver, 1.0, True, None)
 
@@ -1714,19 +1985,26 @@ def strip_layout(codex: Model, second: Model) -> tuple[list, float]:
 
 def strip_image(codex: Model, second: Model):
     """The two-pool item: each half is the pool's glyph (a warning triangle when that pool is down or not
-    reporting) and its number. Drawn lazily, so its colours follow the menu bar's appearance."""
+    reporting) and its number. Drawn lazily, so its colours follow the menu bar's appearance. Captures only
+    scalar snapshot values, never `Model` or `Model.history`."""
     halves, _ = strip_layout(codex, second)
+    items = tuple(
+        (pool, m.warn, gx, tx, fmt_pct(m.shown(m.headline)),
+         C.secondary() if m.warn else headline_text(m), C.pool_fill(pool))
+        for pool, m, gx, tx in halves
+    )
     w = strip_length()
 
     def handler(rect):
-        for pool, m, gx, tx in halves:
-            cy = STRIP_H / 2
-            if m.warn:
+        f = menubar_font()
+        cy = STRIP_H / 2
+        for pool, warn, gx, tx, pct_text, text_color, pool_color in items:
+            if warn:
                 draw_symbol('exclamationmark.triangle.fill', gx + GLYPH / 2, cy, 11, C.secondary(),
                             fit=(GLYPH + 1, GLYPH))
             else:
-                draw_pool_glyph(pool, gx + GLYPH / 2, cy, C.pool_fill(pool))
-            s = strip_number(m)
+                draw_pool_glyph(pool, gx + GLYPH / 2, cy, pool_color)
+            s = attributed(pct_text, f, text_color)
             s.drawAtPoint_((tx, (STRIP_H - s.size().height) / 2))
         return True
     img = NSImage.imageWithSize_flipped_drawingHandler_((w, STRIP_H), True, handler)
@@ -1926,7 +2204,8 @@ class PopoverLayout:
         self.tips: dict = {}         # key -> tooltip
         self.height = 0.0
         self.scroll_span: tuple[float, float] | None = None   # (top, bottom) of the seat rows
-        self.samples = sum(1 for s in m.history if sample_value(s, m.headline_mode) is not None)
+        self.samples = (m.history.count_values(m.headline_mode) if isinstance(m.history, SampleStore)
+                        else sum(1 for s in m.history if sample_value(s, m.headline_mode) is not None))
 
     # -- plumbing ------------------------------------------------------------------------------------
     def add(self, fn, *args, **kwargs):
@@ -2557,7 +2836,7 @@ class PopoverView(NSView):
         if key != self._hover:
             self._hover = key
             tip = self._lay.tips.get(key) if self._lay is not None and key else None
-            self.setToolTip_(fresh(tip) if tip else None)
+            self.setToolTip_(tip if tip else None)
             self.setNeedsDisplay_(True)
 
     def updateTrackingAreas(self):
@@ -2976,8 +3255,8 @@ class Controller(NSObject):
                     button.setImagePosition_(NSImageOnly)
                     button.setTitle_('')
                 button.setImage_(strip_image(codex, second))
-                button.setToolTip_(fresh(strip_tooltip(codex, second)))
-                button.setAccessibilityLabel_(fresh(strip_accessibility(codex, second)))
+                button.setToolTip_(strip_tooltip(codex, second))
+                button.setAccessibilityLabel_(strip_accessibility(codex, second))
             else:
                 if self.two:
                     self.two = False
@@ -2986,7 +3265,7 @@ class Controller(NSObject):
                     button.setAccessibilityLabel_(None)
                 button.setImage_(menubar_image(codex))
                 button.setAttributedTitle_(menubar_title(codex))
-                button.setToolTip_(fresh(menubar_tooltip(codex)))
+                button.setToolTip_(menubar_tooltip(codex))
         if self.popover.isShown():
             self.render()
 
@@ -3241,10 +3520,10 @@ class Controller(NSObject):
 
     @objc.python_method
     def seat_menu(self, seat: Seat) -> NSMenu:
-        menu = NSMenu.alloc().initWithTitle_(fresh(seat.label))
+        menu = NSMenu.alloc().initWithTitle_(seat.label)
         menu.setAutoenablesItems_(False)
         head = menu.addItemWithTitle_action_keyEquivalent_(
-            fresh(seat.label + (f'  ·  {seat.email}' if seat.email else '')), None, '')
+            seat.label + (f'  ·  {seat.email}' if seat.email else ''), None, '')
         head.setEnabled_(False)
         menu.addItem_(NSMenuItem.separatorItem())
         top = max((s.priority for s in self.model.seats if s.priority is not None), default=0)
@@ -3258,7 +3537,7 @@ class Controller(NSObject):
             item = menu.addItemWithTitle_action_keyEquivalent_(title, 'seatAction:' if verb else None, '')
             if verb:
                 item.setTarget_(self)
-                item.setRepresentedObject_([verb, fresh(seat.name), fresh(seat.label), extra, priority, pool])
+                item.setRepresentedObject_([verb, seat.name, seat.label, extra, priority, pool])
             item.setEnabled_(bool(verb) and enabled and bool(seat.name))
             img = NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, None)
             if img is not None:
@@ -3279,7 +3558,7 @@ class Controller(NSObject):
             title, symbol, verb, tip = own
             item = add(title, symbol, verb)
             if tip:
-                item.setToolTip_(fresh(tip))
+                item.setToolTip_(tip)
         elif seat.state == 'parked':   # a credits-off park: enable overrides it until the limit resets
             add('Enable (spends credits)…', 'play.circle', 'enable-parked')
         elif seat.state == 'disabled':
@@ -3294,7 +3573,7 @@ class Controller(NSObject):
         item = add('Make first', 'arrow.up.to.line', 'first', enabled=not first and not seat.reserve and not by_reset,
                    extra=f'{int(top) + 10}')
         if by_reset:
-            item.setToolTip_(fresh('Soonest reset first sets the order. Change it in Settings \u2192 Balancing.'))
+            item.setToolTip_('Soonest reset first sets the order. Change it in Settings \u2192 Balancing.')
         if not relogin_first:
             add('Re-login…', 'person.badge.key', 'login')
         extras = ui.seat_menu_extra(seat) if ui else []   # e.g. the pool's usage page in the browser
@@ -3347,10 +3626,10 @@ class Controller(NSObject):
         n = seat.resets if seat else 0
         exp = f' The soonest expires {fmt_day(seat.reset_expiry)}.' if seat and seat.reset_expiry else ''
         alert = NSAlert.alloc().init()
-        alert.setMessageText_(fresh(f'Use a reset on {label}?'))
-        alert.setInformativeText_(fresh(
+        alert.setMessageText_(f'Use a reset on {label}?')
+        alert.setInformativeText_(
             f'{label}\u2019s weekly and 5-hour limits go back to full right away, and the pool can use it again. '
-            f'This uses 1 of {n} banked free reset{"s" if n != 1 else ""}.{exp} It never buys a reset.'))
+            f'This uses 1 of {n} banked free reset{"s" if n != 1 else ""}.{exp} It never buys a reset.')
         alert.addButtonWithTitle_('Use Reset')
         alert.addButtonWithTitle_('Cancel')
         self.popover.performClose_(None)
@@ -3363,14 +3642,14 @@ class Controller(NSObject):
         until = seat.until if seat else None
         when = f' in {fmt_span((until - utcnow()).total_seconds())}' if until and until > utcnow() else ''
         alert = NSAlert.alloc().init()
-        alert.setMessageText_(fresh(f'Enable {label} and spend credits?'))
+        alert.setMessageText_(f'Enable {label} and spend credits?')
         ui = POOL_UI.get(seat.provider) if seat is not None else None
         if ui is not None:
-            alert.setInformativeText_(fresh(ui.enable_parked_text(label, when)))
+            alert.setInformativeText_(ui.enable_parked_text(label, when))
         else:
-            alert.setInformativeText_(fresh(
+            alert.setInformativeText_(
                 f'The credit guard parked {label} because its plan limit is used up and further requests would '
-                f'spend credits. Enabling it overrides the guard until the limit resets{when}.'))
+                f'spend credits. Enabling it overrides the guard until the limit resets{when}.')
         alert.addButtonWithTitle_('Enable')
         alert.addButtonWithTitle_('Cancel')
         self.popover.performClose_(None)

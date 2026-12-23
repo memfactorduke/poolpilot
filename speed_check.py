@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
+import sqlite3
 from threading import Lock
 import time
 
@@ -28,6 +29,33 @@ MIN_OUTPUT_TOKENS = 300       # a shorter reply is too brief to time
 ULTRAFAST_FLOOR = 100.0       # tokens a second over the whole reply; Fast can't reach it
 DELIVERING, NOT_DELIVERING = "delivering", "not_delivering"
 PROMPT = f"Write exactly {CHECK_LINES} numbered lines of simple arithmetic facts, one per line. No preamble."
+HOT_CACHE_MAX = 2048
+_COMPLETED_PREFIX = 'data: {"type":"response.completed"'
+
+
+def _extract_output_tokens(body):
+    """Reverse-scan the SSE tail for response.completed without splitting the entire response body."""
+    if not isinstance(body, str) or not body:
+        return 0
+    end = len(body)
+    while True:
+        pos = body.rfind(_COMPLETED_PREFIX, 0, end)
+        if pos == -1:
+            return 0
+        if pos == 0 or body[pos - 1] in ("\n", "\r"):
+            nl = body.find("\n", pos)
+            cr = body.find("\r", pos)
+            if nl == -1 or (cr != -1 and cr < nl):
+                line_end = cr if cr != -1 else len(body)
+            else:
+                line_end = nl
+            try:
+                usage = json.loads(body[pos + 6:line_end])["response"].get("usage") or {}
+                return int(usage.get("output_tokens") or 0)
+            except (ValueError, KeyError, AttributeError, TypeError):
+                end = pos
+                continue
+        end = pos
 
 
 def measure(proxy, auth_index, account_id, model, client_version, timeout=150):
@@ -49,14 +77,8 @@ def measure(proxy, auth_index, account_id, model, client_version, timeout=150):
     except (OSError, ValueError):  # the proxy didn't answer, or the reply ran past the timeout
         return {"status": 0, "tokens": 0, "seconds": round(time.monotonic() - started, 2)}
     seconds = time.monotonic() - started
-    tokens = 0
-    for line in str(response.get("body") or "").splitlines():
-        if line.startswith('data: {"type":"response.completed"'):
-            try:
-                usage = json.loads(line[6:])["response"].get("usage") or {}
-            except (ValueError, KeyError, AttributeError):
-                break
-            tokens = int(usage.get("output_tokens") or 0)
+    body = response.get("body")
+    tokens = _extract_output_tokens(body if isinstance(body, str) else str(body or ""))
     return {"status": int(response.get("status_code") or 0), "tokens": tokens, "seconds": round(seconds, 2)}
 
 
@@ -93,32 +115,104 @@ def last_morning(now, hour):
 
 
 class UltrafastChecks:
-    """Each account's last check, kept in the state directory so a restart doesn't repeat it."""
+    """Each account's last check, persisted losslessly in SQLite fronted by a hot RAM LRU."""
 
-    def __init__(self, state, hour=CHECK_HOUR):
-        self.file = Path(state) / "ultrafast-checks.json"
+    def __init__(self, state, hour=CHECK_HOUR, hot_limit=HOT_CACHE_MAX):
+        self.state = Path(state)
+        self.file = self.state / "ultrafast-checks.json"
+        self.db_path = self.state / "ultrafast-checks.sqlite3"
         self.hour = hour if isinstance(hour, int) and not isinstance(hour, bool) and 0 <= hour <= 23 else CHECK_HOUR
+        self._hot_limit = max(1, int(hot_limit))
         self.lock = Lock()
+        self._db = None
+        self.records = {}
+        self._total = 0
+        self._init_store()
+
+    def _open_db(self):
+        if self._db is None:
+            os.close(os.open(self.db_path, os.O_CREAT | os.O_WRONLY, 0o600))
+            os.chmod(self.db_path, 0o600)
+            db = sqlite3.connect(self.db_path, timeout=10, check_same_thread=False)
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA cache_size = -128")
+            db.execute("PRAGMA journal_size_limit = 4194304")
+            db.execute("PRAGMA busy_timeout = 10000")
+            self._db = db
+        return self._db
+
+    def _init_store(self):
+        with self.lock:
+            db = self._open_db()
+            with db:
+                db.execute("CREATE TABLE IF NOT EXISTS checks (name TEXT PRIMARY KEY, data TEXT NOT NULL)")
+                count = db.execute("SELECT count(*) FROM checks").fetchone()[0]
+                if count == 0 and self.file.exists():
+                    try:
+                        legacy = json.loads(self.file.read_text())
+                    except (OSError, ValueError):
+                        legacy = {}
+                    if isinstance(legacy, dict) and legacy:
+                        rows = [(k, json.dumps(v)) for k, v in legacy.items() if isinstance(k, str) and isinstance(v, dict)]
+                        if rows:
+                            db.executemany("INSERT OR REPLACE INTO checks (name, data) VALUES (?, ?)", rows)
+                            count = len(rows)
+            self._total = count
+            for name, raw in db.execute("SELECT name, data FROM checks LIMIT ?", (self._hot_limit,)):
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict):
+                    self.records[name] = parsed
+
+    def close(self):
+        with self.lock:
+            if self._db is not None:
+                try:
+                    self._db.close()
+                except sqlite3.Error:
+                    pass
+                self._db = None
+
+    def __del__(self):
+        db = getattr(self, "_db", None)
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+            self._db = None
+
+    def _get_locked(self, name):
+        record = self.records.get(name)
+        if record is not None:
+            return record
+        if self._total <= len(self.records):
+            return None
+        row = self._open_db().execute("SELECT data FROM checks WHERE name = ?", (name,)).fetchone()
+        if row is None:
+            return None
         try:
-            records = json.loads(self.file.read_text())
-        except (OSError, ValueError):
-            records = {}
-        self.records = records if isinstance(records, dict) else {}
+            parsed = json.loads(row[0])
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
 
     def view(self, name):
         with self.lock:
-            record = self.records.get(name)
+            record = self._get_locked(name)
             return dict(record) if record else None
 
     def blocked(self, name):
         """Whether the last decided check found this account isn't getting Ultrafast."""
         with self.lock:
-            return (self.records.get(name) or {}).get("verdict") == NOT_DELIVERING
+            return (self._get_locked(name) or {}).get("verdict") == NOT_DELIVERING
 
     def due(self, name, now=None):
         now = time.time() if now is None else now
         with self.lock:
-            record = self.records.get(name)
+            record = self._get_locked(name)
         if not record:
             return True
         attempted = record.get("attempted_at") or 0
@@ -129,12 +223,34 @@ class UltrafastChecks:
             return now - attempted >= RECHECK_SECONDS
         return attempted < last_morning(now, self.hour)
 
+    def prune(self, active_names):
+        """Remove stored check records for credentials no longer in the pool.
+
+        Never wipes persisted verdicts when active_names is empty.
+        """
+        keep = set(active_names)
+        if not keep:
+            return 0
+        with self.lock:
+            db = self._open_db()
+            stale = [(row[0],) for row in db.execute("SELECT name FROM checks") if row[0] not in keep]
+            if not stale:
+                return 0
+            with db:
+                db.executemany("DELETE FROM checks WHERE name = ?", stale)
+            for (name,) in stale:
+                self.records.pop(name, None)
+            self._total = max(0, self._total - len(stale))
+            return len(stale)
+
     def store(self, name, verdict, samples, model, now=None):
         """Save a check. An undecided one keeps the earlier verdict and only schedules a retry.
         Returns whether the verdict changed."""
         now = time.time() if now is None else now
         with self.lock:
-            record = dict(self.records.get(name) or {})
+            existing = self._get_locked(name)
+            existed = existing is not None
+            record = dict(existing or {})
             before = record.get("verdict")
             record["attempted_at"] = int(now)
             if verdict is None:
@@ -144,9 +260,13 @@ class UltrafastChecks:
                 best = max(full, key=rate)
                 record.update({"verdict": verdict, "tok_s": round(rate(best), 1), "tokens": best["tokens"],
                                "seconds": best["seconds"], "model": model, "checked_at": int(now), "unread": 0})
+            db = self._open_db()
+            with db:
+                db.execute("INSERT OR REPLACE INTO checks (name, data) VALUES (?, ?)", (name, json.dumps(record)))
+            if not existed:
+                self._total += 1
+            self.records.pop(name, None)
             self.records[name] = record
-            temporary = self.file.with_name(self.file.name + ".tmp")
-            with open(temporary, "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
-                json.dump(self.records, output, indent=2)
-            temporary.replace(self.file)
+            while len(self.records) > self._hot_limit:
+                self.records.pop(next(iter(self.records)))
             return record.get("verdict") != before

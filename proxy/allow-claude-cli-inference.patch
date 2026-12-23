@@ -1,6 +1,8 @@
+diff --git a/internal/api/handlers/management/api_tools.go b/internal/api/handlers/management/api_tools.go
+index 63f1bc83..ef5fe6f2 100644
 --- a/internal/api/handlers/management/api_tools.go
 +++ b/internal/api/handlers/management/api_tools.go
-@@ -136,7 +136,7 @@
+@@ -136,7 +136,7 @@ func (h *Handler) APICall(c *gin.Context) {
  
  	authIndex := firstNonEmptyString(body.AuthIndexSnake, body.AuthIndexCamel, body.AuthIndexPascal)
  	auth := h.authByIndex(authIndex)
@@ -9,9 +11,11 @@
  	if claudeSubscription && !poolPilotAllowsClaudeAccountCall(method, parsedURL, body) {
  		c.JSON(http.StatusForbidden, gin.H{"error": "PoolPilot restricts Claude subscription credentials to account management."})
  		return
+diff --git a/internal/api/handlers/management/plugin_quota.go b/internal/api/handlers/management/plugin_quota.go
+index 34fd76cc..96b7b593 100644
 --- a/internal/api/handlers/management/plugin_quota.go
 +++ b/internal/api/handlers/management/plugin_quota.go
-@@ -382,7 +382,7 @@
+@@ -382,7 +382,7 @@ func (h *Handler) ResetPluginQuota(c *gin.Context) {
  }
  
  func (h *Handler) executeQuotaProbe(c *gin.Context, auth *coreauth.Auth, probe map[string]any) (pluginapi.QuotaFetchResponse, bool, error) {
@@ -20,9 +24,11 @@
  		return pluginapi.QuotaFetchResponse{}, true, fmt.Errorf("PoolPilot restricts Claude subscription credentials to built-in account management")
  	}
  	urlStr, _ := probe["url"].(string)
+diff --git a/internal/runtime/executor/claude_executor.go b/internal/runtime/executor/claude_executor.go
+index 5ad09a16..03450894 100644
 --- a/internal/runtime/executor/claude_executor.go
 +++ b/internal/runtime/executor/claude_executor.go
-@@ -538,9 +538,6 @@
+@@ -538,9 +538,6 @@ func setClaudeResponseModel(payload []byte, model string) ([]byte, bool) {
  
  // PrepareRequest injects Claude credentials into the outgoing HTTP request.
  func (e *ClaudeExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Auth) error {
@@ -32,7 +38,7 @@
  	if req == nil {
  		return nil
  	}
-@@ -564,7 +561,7 @@
+@@ -564,7 +561,7 @@ func (e *ClaudeExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Au
  		attrs = auth.Attributes
  	}
  	util.ApplyCustomHeadersFromAttrs(req, attrs)
@@ -41,20 +47,22 @@
  }
  
  // HttpRequest injects Claude credentials into the request and executes it.
-@@ -574,6 +571,10 @@
- 	}
+@@ -575,6 +572,10 @@ func (e *ClaudeExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Aut
  	if ctx == nil {
  		ctx = req.Context()
-+	}
+ 	}
 +	ctx, err := e.poolPilotCheckDirectRequest(ctx, auth, req)
 +	if err != nil {
 +		return nil, err
- 	}
++	}
  	httpReq := req.WithContext(ctx)
  	if err := e.PrepareRequest(httpReq, auth); err != nil {
+ 		return nil, err
+diff --git a/internal/runtime/executor/claude_executor_auth.go b/internal/runtime/executor/claude_executor_auth.go
+index ad5a6f78..50dab90a 100644
 --- a/internal/runtime/executor/claude_executor_auth.go
 +++ b/internal/runtime/executor/claude_executor_auth.go
-@@ -20,7 +20,7 @@
+@@ -20,7 +20,7 @@ const (
  type claudeOAuthProfileFetcher func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.OAuthProfile, error)
  
  func (e *ClaudeExecutor) ShouldPrepareRequestAuth(auth *cliproxyauth.Auth) bool {
@@ -63,9 +71,11 @@
  		return false
  	}
  	apiKey, _ := claudeCreds(auth)
+diff --git a/internal/runtime/executor/claude_executor_execute.go b/internal/runtime/executor/claude_executor_execute.go
+index 0f55571c..07380746 100644
 --- a/internal/runtime/executor/claude_executor_execute.go
 +++ b/internal/runtime/executor/claude_executor_execute.go
-@@ -18,10 +18,10 @@
+@@ -18,10 +18,10 @@ import (
  )
  
  func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
@@ -78,9 +88,11 @@
  	if errExpand := expandClaudeResponsesCompaction(&req, &opts); errExpand != nil {
  		return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
  	}
+diff --git a/internal/runtime/executor/claude_executor_request.go b/internal/runtime/executor/claude_executor_request.go
+index 0166fb99..621a5b20 100644
 --- a/internal/runtime/executor/claude_executor_request.go
 +++ b/internal/runtime/executor/claude_executor_request.go
-@@ -1655,7 +1655,7 @@
+@@ -1655,7 +1655,7 @@ func applyClaudeHeadersWithNativeProfile(
  // for one of the three request paths to drift away from the others, which is
  // exactly how the streaming and non-streaming beta sets diverged before.
  func doClaudeUpstreamRequest(client *http.Client, req *http.Request) (*http.Response, error) {
@@ -89,9 +101,11 @@
  		return nil, err
  	}
  	applyClaudeWireHeaderCasing(req)
+diff --git a/internal/runtime/executor/claude_executor_stream.go b/internal/runtime/executor/claude_executor_stream.go
+index 27e9cf69..dc3aa2ad 100644
 --- a/internal/runtime/executor/claude_executor_stream.go
 +++ b/internal/runtime/executor/claude_executor_stream.go
-@@ -22,10 +22,10 @@
+@@ -22,10 +22,10 @@ import (
  )
  
  func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
@@ -104,9 +118,11 @@
  	if errExpand := expandClaudeResponsesCompaction(&req, &opts); errExpand != nil {
  		return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
  	}
+diff --git a/internal/runtime/executor/claude_executor_tokens.go b/internal/runtime/executor/claude_executor_tokens.go
+index 3c668fce..a9843e1e 100644
 --- a/internal/runtime/executor/claude_executor_tokens.go
 +++ b/internal/runtime/executor/claude_executor_tokens.go
-@@ -20,9 +20,10 @@
+@@ -20,9 +20,10 @@ import (
  )
  
  func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
@@ -118,17 +134,16 @@
  	apiKey, baseURL := claudeCreds(auth)
  	if baseURL == "" {
  		baseURL = "https://api.anthropic.com"
+diff --git a/internal/runtime/executor/poolpilot_claude_policy.go b/internal/runtime/executor/poolpilot_claude_policy.go
+index 66ba55d2..31a7be0b 100644
 --- a/internal/runtime/executor/poolpilot_claude_policy.go
 +++ b/internal/runtime/executor/poolpilot_claude_policy.go
-@@ -1,36 +1,90 @@
+@@ -1,32 +1,61 @@
  package executor
  
  import (
-+	"bytes"
 +	"context"
-+	"io"
  	"net/http"
-+	"strings"
  
 +	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 +	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -138,6 +153,9 @@
  
 -func poolPilotClaudeCredentialError(auth *cliproxyauth.Auth) error {
 -	if !cliproxyauth.PoolPilotClaudeAPIKeyOnly() || auth == nil {
++// poolPilotClaudeInferenceContextKey marks direct HTTP requests that have
++// already passed PoolPilot's streaming Claude Code client verification in
++// poolpilot_claude_stream_detect.go.
 +type poolPilotClaudeInferenceContextKey struct{}
 +
 +func withPoolPilotClaudeInferenceAllowed(ctx context.Context) context.Context {
@@ -191,38 +209,11 @@
  			if isClaudeOAuthToken(value) {
  				return poolPilotClaudeAPIKeyRequired()
  			}
- 		}
- 	}
- 	return nil
-+}
-+
-+func (e *ClaudeExecutor) poolPilotCheckDirectRequest(ctx context.Context, auth *cliproxyauth.Auth, req *http.Request) (context.Context, error) {
-+	if (!cliproxyauth.PoolPilotClaudeAPIKeyOnly() && !cliproxyauth.PoolPilotClaudeCLIOnly()) || auth == nil || !cliproxyauth.PoolPilotClaudeSubscriptionCredential(auth) {
-+		return ctx, nil
-+	}
-+	var payload []byte
-+	if req != nil && req.Body != nil {
-+		var err error
-+		payload, err = io.ReadAll(req.Body)
-+		if err != nil {
-+			return ctx, err
-+		}
-+		req.Body.Close()
-+		req.Body = io.NopCloser(bytes.NewReader(payload))
-+	}
-+	countTokens := req != nil && req.URL != nil && strings.HasSuffix(req.URL.Path, "/count_tokens")
-+	var headers http.Header
-+	if req != nil {
-+		headers = req.Header
-+	}
-+	if err := poolPilotClaudeInferenceError(auth, headers, payload, countTokens, e.cfg); err != nil {
-+		return ctx, err
-+	}
-+	return withPoolPilotClaudeInferenceAllowed(ctx), nil
- }
+diff --git a/internal/runtime/executor/poolpilot_claude_policy_test.go b/internal/runtime/executor/poolpilot_claude_policy_test.go
+index f5e1a1af..e0f97be9 100644
 --- a/internal/runtime/executor/poolpilot_claude_policy_test.go
 +++ b/internal/runtime/executor/poolpilot_claude_policy_test.go
-@@ -4,76 +4,23 @@
+@@ -4,76 +4,23 @@ import (
  	"context"
  	"errors"
  	"net/http"
@@ -309,9 +300,1387 @@
 +		t.Fatalf("error = %v, want local HTTP 403", err)
  	}
  }
+diff --git a/internal/runtime/executor/poolpilot_claude_stream_detect.go b/internal/runtime/executor/poolpilot_claude_stream_detect.go
+new file mode 100644
+index 00000000..9afe0e67
+--- /dev/null
++++ b/internal/runtime/executor/poolpilot_claude_stream_detect.go
+@@ -0,0 +1,1176 @@
++package executor
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"strings"
++	"sync"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
++	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++)
++
++const (
++	poolPilotClaudeSmallBodyThreshold int64 = 256 << 10 // 256 KiB in-RAM fast path
++	poolPilotClaudeFieldCaptureLimit        = 16 << 10  // 16 KiB max per captured metadata/helper field
++)
++
++var (
++	claudePolicyCopyBuf64KPool = sync.Pool{
++		New: func() any {
++			b := make([]byte, 64<<10)
++			return &b
++		},
++	}
++	claudePolicyBufioWriter32KPool = sync.Pool{
++		New: func() any {
++			return bufio.NewWriterSize(io.Discard, 32<<10)
++		},
++	}
++)
++
++// poolPilotCheckDirectRequest verifies Claude subscription requests with O(1) RAM:
++//   - Pre-checks headers before reading any body bytes (fails closed in O(1) RAM on unverified callers
++//     and approves valid count_tokens requests without touching req.Body).
++//   - Keeps bodies <= 256 KiB in memory with zero disk I/O.
++//   - Streams bodies > 256 KiB (no 32 MiB cap when max-request-body-bytes is 0) through a pooled
++//     64 KiB buffer into an unlinked spooled temp file (or seeks in-place if req.Body is already
++//     an io.ReadSeeker), simultaneously extracting only the fields inspected by DetectClaudeCodeRequest
++//     into a tiny synthetic JSON document.
++func (e *ClaudeExecutor) poolPilotCheckDirectRequest(ctx context.Context, auth *cliproxyauth.Auth, req *http.Request) (context.Context, error) {
++	if (!cliproxyauth.PoolPilotClaudeAPIKeyOnly() && !cliproxyauth.PoolPilotClaudeCLIOnly()) || auth == nil || !cliproxyauth.PoolPilotClaudeSubscriptionCredential(auth) {
++		return ctx, nil
++	}
++	if cliproxyauth.PoolPilotClaudeAPIKeyOnly() || !cliproxyauth.PoolPilotClaudeCLIOnly() {
++		return ctx, poolPilotClaudeAPIKeyRequired()
++	}
++
++	countTokens := req != nil && req.URL != nil && strings.HasSuffix(req.URL.Path, "/count_tokens")
++	var headers http.Header
++	if req != nil {
++		headers = req.Header
++	}
++
++	// Header pre-check before touching req.Body:
++	// Both standard Messages requests and measured helper profiles require NativeClient, XAppCLI, and UserAgent.
++	// Passing countTokens=true evaluates every header-only signal without inspecting any body bytes.
++	headerProbe := helps.DetectClaudeCodeRequest(headers, nil, true, e.cfg)
++	if !headerProbe.NativeClient || !headerProbe.XAppCLI || !headerProbe.UserAgent {
++		return ctx, poolPilotClaudeAPIKeyRequired()
++	}
++	if countTokens {
++		if headerProbe.Confirmed {
++			return withPoolPilotClaudeInferenceAllowed(ctx), nil
++		}
++		return ctx, poolPilotClaudeAPIKeyRequired()
++	}
++
++	if req == nil || req.Body == nil {
++		if err := poolPilotClaudeInferenceError(auth, headers, nil, false, e.cfg); err != nil {
++			return ctx, err
++		}
++		return withPoolPilotClaudeInferenceAllowed(ctx), nil
++	}
++
++	var maxBytes int64
++	if e != nil && e.cfg != nil && e.cfg.MaxRequestBodyBytes > 0 {
++		maxBytes = e.cfg.MaxRequestBodyBytes
++	}
++
++	// If req.Body is already seekable (e.g., spooled by RequestLoggingMiddleware),
++	// stream directly into the O(1) JSON extractor and rewind in-place with zero extra disk I/O.
++	if seeker, ok := req.Body.(io.ReadSeeker); ok {
++		startPos, errSeek := seeker.Seek(0, io.SeekCurrent)
++		if errSeek == nil {
++			payload, errScan := scanSeekableClaudeRequestBody(seeker, startPos, maxBytes)
++			if errScan != nil {
++				return ctx, errScan
++			}
++			if err := poolPilotClaudeInferenceError(auth, headers, payload, false, e.cfg); err != nil {
++				return ctx, err
++			}
++			return withPoolPilotClaudeInferenceAllowed(ctx), nil
++		}
++	}
++
++	// Non-seekable body: read up to 256 KiB (+1 probe byte) into RAM first.
++	origBody := req.Body
++	firstCap := poolPilotClaudeSmallBodyThreshold
++	if maxBytes > 0 && maxBytes < firstCap {
++		firstCap = maxBytes
++	}
++
++	bufPtr := claudePolicyCopyBuf64KPool.Get().(*[]byte)
++	readBuf := *bufPtr
++	var headBuf bytes.Buffer
++	var readErr error
++	for int64(headBuf.Len()) <= firstCap {
++		want := len(readBuf)
++		rem := int(firstCap+1) - headBuf.Len()
++		if rem < want {
++			want = rem
++		}
++		n, errR := origBody.Read(readBuf[:want])
++		if n > 0 {
++			headBuf.Write(readBuf[:n])
++		}
++		if errR == io.EOF {
++			break
++		}
++		if errR != nil {
++			readErr = errR
++			break
++		}
++	}
++	head := headBuf.Bytes()
++	if readErr != nil {
++		claudePolicyCopyBuf64KPool.Put(bufPtr)
++		return ctx, readErr
++	}
++	if maxBytes > 0 && int64(len(head)) > maxBytes {
++		claudePolicyCopyBuf64KPool.Put(bufPtr)
++		_ = origBody.Close()
++		return ctx, cliproxyauth.NewRequestScopedError(fmt.Sprintf("request body exceeds limit of %d bytes", maxBytes), http.StatusRequestEntityTooLarge)
++	}
++
++	// Small body fast path (<= 256 KiB): no temp file needed.
++	if int64(len(head)) <= firstCap {
++		claudePolicyCopyBuf64KPool.Put(bufPtr)
++		_ = origBody.Close()
++		req.Body = io.NopCloser(bytes.NewReader(head))
++		if err := poolPilotClaudeInferenceError(auth, headers, head, false, e.cfg); err != nil {
++			return ctx, err
++		}
++		return withPoolPilotClaudeInferenceAllowed(ctx), nil
++	}
++
++	// Large body (> 256 KiB): spool to an immediately-unlinked temp file (cannot leak on crash)
++	// while streaming bytes through the O(1) top-level JSON extractor.
++	tmpFile, errTmp := os.CreateTemp("", "poolpilot-claude-req-*.tmp")
++	if errTmp != nil {
++		claudePolicyCopyBuf64KPool.Put(bufPtr)
++		return ctx, errTmp
++	}
++	// Unlink immediately on POSIX: open fd remains readable, writable, and seekable until Close().
++	_ = os.Remove(tmpFile.Name())
++
++	bw := claudePolicyBufioWriter32KPool.Get().(*bufio.Writer)
++	bw.Reset(tmpFile)
++
++	extractor := newClaudePolicyBodyExtractor()
++	extractor.Write(head)
++	if _, errW := bw.Write(head); errW != nil {
++		bw.Reset(io.Discard)
++		claudePolicyBufioWriter32KPool.Put(bw)
++		claudePolicyCopyBuf64KPool.Put(bufPtr)
++		_ = tmpFile.Close()
++		_ = origBody.Close()
++		return ctx, errW
++	}
++	totalBytes := int64(len(head))
++
++	for {
++		n, errR := origBody.Read(readBuf)
++		if n > 0 {
++			totalBytes += int64(n)
++			if maxBytes > 0 && totalBytes > maxBytes {
++				bw.Reset(io.Discard)
++				claudePolicyBufioWriter32KPool.Put(bw)
++				claudePolicyCopyBuf64KPool.Put(bufPtr)
++				_ = tmpFile.Close()
++				_ = origBody.Close()
++				return ctx, cliproxyauth.NewRequestScopedError(fmt.Sprintf("request body exceeds limit of %d bytes", maxBytes), http.StatusRequestEntityTooLarge)
++			}
++			chunk := readBuf[:n]
++			extractor.Write(chunk)
++			if _, errW := bw.Write(chunk); errW != nil {
++				bw.Reset(io.Discard)
++				claudePolicyBufioWriter32KPool.Put(bw)
++				claudePolicyCopyBuf64KPool.Put(bufPtr)
++				_ = tmpFile.Close()
++				_ = origBody.Close()
++				return ctx, errW
++			}
++		}
++		if errR == io.EOF {
++			break
++		}
++		if errR != nil {
++			bw.Reset(io.Discard)
++			claudePolicyBufioWriter32KPool.Put(bw)
++			claudePolicyCopyBuf64KPool.Put(bufPtr)
++			_ = tmpFile.Close()
++			_ = origBody.Close()
++			return ctx, errR
++		}
++	}
++
++	errFlush := bw.Flush()
++	bw.Reset(io.Discard)
++	claudePolicyBufioWriter32KPool.Put(bw)
++	claudePolicyCopyBuf64KPool.Put(bufPtr)
++	_ = origBody.Close()
++	if errFlush != nil {
++		_ = tmpFile.Close()
++		return ctx, errFlush
++	}
++	if _, errSeek := tmpFile.Seek(0, io.SeekStart); errSeek != nil {
++		_ = tmpFile.Close()
++		return ctx, errSeek
++	}
++	req.Body = tmpFile
++
++	synthetic := extractor.SyntheticJSON()
++	if err := poolPilotClaudeInferenceError(auth, headers, synthetic, false, e.cfg); err != nil {
++		_ = tmpFile.Close()
++		req.Body = http.NoBody
++		return ctx, err
++	}
++	return withPoolPilotClaudeInferenceAllowed(ctx), nil
++}
++
++func scanSeekableClaudeRequestBody(seeker io.ReadSeeker, startPos int64, maxBytes int64) ([]byte, error) {
++	bufPtr := claudePolicyCopyBuf64KPool.Get().(*[]byte)
++	readBuf := *bufPtr
++	defer claudePolicyCopyBuf64KPool.Put(bufPtr)
++
++	var smallBuf bytes.Buffer
++	var extractor *claudePolicyBodyExtractor
++	var totalBytes int64
++
++	for {
++		n, errR := seeker.Read(readBuf)
++		if n > 0 {
++			chunk := readBuf[:n]
++			totalBytes += int64(n)
++			if maxBytes > 0 && totalBytes > maxBytes {
++				_, _ = seeker.Seek(startPos, io.SeekStart)
++				return nil, cliproxyauth.NewRequestScopedError(fmt.Sprintf("request body exceeds limit of %d bytes", maxBytes), http.StatusRequestEntityTooLarge)
++			}
++			if extractor == nil {
++				if totalBytes <= poolPilotClaudeSmallBodyThreshold {
++					smallBuf.Write(chunk)
++				} else {
++					extractor = newClaudePolicyBodyExtractor()
++					if smallBuf.Len() > 0 {
++						extractor.Write(smallBuf.Bytes())
++						smallBuf.Reset()
++					}
++					extractor.Write(chunk)
++				}
++			} else {
++				extractor.Write(chunk)
++			}
++		}
++		if errR == io.EOF {
++			break
++		}
++		if errR != nil {
++			_, _ = seeker.Seek(startPos, io.SeekStart)
++			return nil, errR
++		}
++	}
++	if _, errSeek := seeker.Seek(startPos, io.SeekStart); errSeek != nil {
++		return nil, errSeek
++	}
++	if extractor != nil {
++		return extractor.SyntheticJSON(), nil
++	}
++	return smallBuf.Bytes(), nil
++}
++
++// claudePolicyBodyExtractor is an O(1)-memory streaming top-level JSON scanner that
++// captures only the fields inspected by helps.DetectClaudeCodeRequest while skipping
++// arbitrary-size messages/tools/system payloads.
++type claudePolicyBodyExtractor struct {
++	state       uint8
++	depth       int
++	inStr       bool
++	inEsc       bool
++	done        bool
++	invalid     bool
++
++	keyBuf      []byte
++	curKey      string
++	curKeyRaw   []byte
++
++	entries     []claudePolicyTopEntry
++	curMode     uint8 // 0=skip, 1=captureRaw, 2=arrayElemCapture (system/tools), 3=messagesSummary
++	rawBuf      []byte
++	rawOverflow bool
++
++	// Array element capture state (system / tools)
++	arrInit     bool
++	arrIsArray  bool
++	arrCount    int
++	arrMaxKeep  int
++	arrElems    [][]byte
++	arrElemBuf  []byte
++	arrElemOver bool
++	arrElemAct  bool
++
++	// Messages element 0 lightweight shape capture (never stores megabytes of text)
++	msgInit      bool
++	msgIsArray   bool
++	msgCount     int
++	msg0IsObj    bool
++	msg0Keys     []string
++	msg0Role     string
++	msg0HasRole  bool
++	msg0Content  uint8 // 0=none, 1=string, 2=singleTextObjArr, 3=other
++	msg0State    uint8
++	msg0KeyBuf   []byte
++	msg0CurKey   string
++	msg0ValBuf   []byte
++	msg0Depth    int
++	msg0InStr    bool
++	msg0InEsc    bool
++	msg0ArrCount int
++	msg0BlkKeys  []string
++	msg0BlkType  string
++	msg0BlkKey   string
++	msg0BlkState uint8
++	msg0BlkBuf   []byte
++}
++
++type claudePolicyTopEntry struct {
++	key string
++	raw []byte
++}
++
++const (
++	cpStateInit uint8 = iota
++	cpStateExpectKeyOrEnd
++	cpStateInKey
++	cpStateExpectColon
++	cpStateExpectValue
++	cpStateInValue
++	cpStateExpectCommaOrEnd
++)
++
++const (
++	cpModeSkip uint8 = iota
++	cpModeRaw
++	cpModeSystem
++	cpModeTools
++	cpModeMessages
++)
++
++func newClaudePolicyBodyExtractor() *claudePolicyBodyExtractor {
++	return &claudePolicyBodyExtractor{
++		state:   cpStateInit,
++		keyBuf:  make([]byte, 0, 64),
++		rawBuf:  make([]byte, 0, 256),
++		entries: make([]claudePolicyTopEntry, 0, 12),
++	}
++}
++
++func isJSONWS(b byte) bool {
++	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
++}
++
++func (x *claudePolicyBodyExtractor) Write(p []byte) {
++	if x.invalid {
++		return
++	}
++	for i := 0; i < len(p); i++ {
++		c := p[i]
++		if x.done {
++			if !isJSONWS(c) {
++				x.invalid = true
++				return
++			}
++			continue
++		}
++		switch x.state {
++		case cpStateInit:
++			if isJSONWS(c) {
++				continue
++			}
++			if c != '{' {
++				x.invalid = true
++				return
++			}
++			x.state = cpStateExpectKeyOrEnd
++
++		case cpStateExpectKeyOrEnd:
++			if isJSONWS(c) {
++				continue
++			}
++			if c == '}' {
++				x.done = true
++				continue
++			}
++			if c != '"' {
++				x.invalid = true
++				return
++			}
++			x.keyBuf = append(x.keyBuf[:0], '"')
++			x.inEsc = false
++			x.state = cpStateInKey
++
++		case cpStateInKey:
++			if len(x.keyBuf) < 256 {
++				x.keyBuf = append(x.keyBuf, c)
++			}
++			if x.inEsc {
++				x.inEsc = false
++				continue
++			}
++			if c == '\\' {
++				x.inEsc = true
++				continue
++			}
++			if c == '"' {
++				var decoded string
++				if err := json.Unmarshal(x.keyBuf, &decoded); err != nil {
++					x.invalid = true
++					return
++				}
++				x.curKey = decoded
++				x.curKeyRaw = append(x.curKeyRaw[:0], x.keyBuf...)
++				x.state = cpStateExpectColon
++			}
++
++		case cpStateExpectColon:
++			if isJSONWS(c) {
++				continue
++			}
++			if c != ':' {
++				x.invalid = true
++				return
++			}
++			x.beginFieldValue()
++			x.state = cpStateExpectValue
++
++		case cpStateExpectValue:
++			if isJSONWS(c) {
++				continue
++			}
++			x.state = cpStateInValue
++			x.depth = 0
++			x.inStr = false
++			x.inEsc = false
++			if c == '"' {
++				x.inStr = true
++				x.feedValueByte(c)
++			} else if c == '{' || c == '[' {
++				x.depth = 1
++				x.feedValueByte(c)
++			} else if c == ',' || c == '}' || c == ']' {
++				x.invalid = true
++				return
++			} else {
++				x.feedValueByte(c)
++			}
++
++		case cpStateInValue:
++			if x.inStr {
++				x.feedValueByte(c)
++				if x.inEsc {
++					x.inEsc = false
++				} else if c == '\\' {
++					x.inEsc = true
++				} else if c == '"' {
++					x.inStr = false
++					if x.depth == 0 {
++						x.finishFieldValue()
++						x.state = cpStateExpectCommaOrEnd
++					}
++				}
++				continue
++			}
++			if x.depth > 0 {
++				x.feedValueByte(c)
++				if c == '"' {
++					x.inStr = true
++				} else if c == '{' || c == '[' {
++					x.depth++
++				} else if c == '}' || c == ']' {
++					x.depth--
++					if x.depth == 0 {
++						x.finishFieldValue()
++						x.state = cpStateExpectCommaOrEnd
++					}
++				}
++				continue
++			}
++			// Primitive value (number, true, false, null) at depth 0.
++			if isJSONWS(c) {
++				x.finishFieldValue()
++				x.state = cpStateExpectCommaOrEnd
++			} else if c == ',' {
++				x.finishFieldValue()
++				x.state = cpStateExpectKeyOrEnd
++			} else if c == '}' {
++				x.finishFieldValue()
++				x.done = true
++			} else {
++				x.feedValueByte(c)
++			}
++
++		case cpStateExpectCommaOrEnd:
++			if isJSONWS(c) {
++				continue
++			}
++			if c == ',' {
++				x.state = cpStateExpectKeyOrEnd
++			} else if c == '}' {
++				x.done = true
++			} else {
++				x.invalid = true
++				return
++			}
++		}
++	}
++}
++
++func (x *claudePolicyBodyExtractor) beginFieldValue() {
++	x.rawBuf = x.rawBuf[:0]
++	x.rawOverflow = false
++	x.arrInit = false
++	x.arrIsArray = false
++	x.arrCount = 0
++	x.arrElems = x.arrElems[:0]
++	x.arrElemBuf = x.arrElemBuf[:0]
++	x.arrElemOver = false
++	x.arrElemAct = false
++
++	switch x.curKey {
++	case "metadata", "model", "max_tokens", "thinking", "temperature", "output_config", "stream":
++		x.curMode = cpModeRaw
++	case "system":
++		x.curMode = cpModeSystem
++		x.arrMaxKeep = 3
++	case "tools":
++		x.curMode = cpModeTools
++		x.arrMaxKeep = 1
++	case "messages":
++		x.curMode = cpModeMessages
++		x.msgInit = false
++		x.msgIsArray = false
++		x.msgCount = 0
++		x.msg0IsObj = false
++		x.msg0Keys = x.msg0Keys[:0]
++		x.msg0Role = ""
++		x.msg0HasRole = false
++		x.msg0Content = 0
++		x.msg0State = 0
++	default:
++		x.curMode = cpModeSkip
++	}
++}
++
++func (x *claudePolicyBodyExtractor) feedValueByte(c byte) {
++	switch x.curMode {
++	case cpModeRaw:
++		if len(x.rawBuf) < poolPilotClaudeFieldCaptureLimit {
++			x.rawBuf = append(x.rawBuf, c)
++		} else {
++			x.rawOverflow = true
++		}
++	case cpModeSystem, cpModeTools:
++		x.feedArrayValueByte(c)
++	case cpModeMessages:
++		x.feedMessagesValueByte(c)
++	}
++}
++
++// feedArrayValueByte captures the first arrMaxKeep elements of a top-level array
++// (system[0..2], tools[0]) while counting total elements in O(1) RAM.
++func (x *claudePolicyBodyExtractor) feedArrayValueByte(c byte) {
++	if !x.arrInit {
++		x.arrInit = true
++		x.arrIsArray = (c == '[')
++		return
++	}
++	if !x.arrIsArray {
++		return
++	}
++	// Note: outer parser updates x.depth/x.inStr AFTER feedValueByte for the current byte.
++	// When we are at depth == 1 (inside the top-level array, not inside a nested struct/string):
++	if x.depth == 1 && !x.inStr {
++		if !x.arrElemAct {
++			if isJSONWS(c) || c == ',' || c == ']' {
++				return
++			}
++			// Starting a new array element!
++			x.arrElemAct = true
++			x.arrCount++
++			x.arrElemBuf = x.arrElemBuf[:0]
++			x.arrElemOver = false
++			if x.arrCount <= x.arrMaxKeep {
++				x.arrElemBuf = append(x.arrElemBuf, c)
++			}
++			return
++		}
++		// Currently inside a primitive element at depth == 1.
++		if isJSONWS(c) || c == ',' || c == ']' {
++			x.finishArrayElem()
++			return
++		}
++		if x.arrCount <= x.arrMaxKeep {
++			if len(x.arrElemBuf) < poolPilotClaudeFieldCaptureLimit {
++				x.arrElemBuf = append(x.arrElemBuf, c)
++			} else {
++				x.arrElemOver = true
++			}
++		}
++		return
++	}
++	// Inside a string or nested object/array belonging to the current element.
++	if x.arrElemAct {
++		if x.arrCount <= x.arrMaxKeep {
++			if len(x.arrElemBuf) < poolPilotClaudeFieldCaptureLimit {
++				x.arrElemBuf = append(x.arrElemBuf, c)
++			} else {
++				x.arrElemOver = true
++			}
++		}
++		// Check if this byte closes the element (string at depth 1 or container returning from depth 2 -> 1).
++		if x.inStr && !x.inEsc && c == '"' && x.depth == 1 {
++			x.finishArrayElem()
++		} else if !x.inStr && (c == '}' || c == ']') && x.depth == 2 {
++			x.finishArrayElem()
++		}
++	}
++}
++
++func (x *claudePolicyBodyExtractor) finishArrayElem() {
++	if !x.arrElemAct {
++		return
++	}
++	x.arrElemAct = false
++	if x.arrCount > x.arrMaxKeep {
++		return
++	}
++	if !x.arrElemOver && json.Valid(x.arrElemBuf) {
++		x.arrElems = append(x.arrElems, bytes.Clone(x.arrElemBuf))
++		return
++	}
++	// Oversized system[2] block (e.g., huge CLAUDE.md text block): preserve {"type":"text","text":""}
++	// if it began as a text system block so helper checks match cleanly.
++	if x.curMode == cpModeSystem && bytes.Contains(x.arrElemBuf[:minInt(len(x.arrElemBuf), 64)], []byte(`"type"`)) &&
++		bytes.Contains(x.arrElemBuf[:minInt(len(x.arrElemBuf), 64)], []byte(`"text"`)) {
++		x.arrElems = append(x.arrElems, []byte(`{"type":"text","text":""}`))
++		return
++	}
++	x.arrElems = append(x.arrElems, []byte(`{}`))
++}
++
++// feedMessagesValueByte inspects only the element count and messages[0]'s structural shape
++// (keys, role, content type) in O(1) RAM without retaining megabytes of message content.
++func (x *claudePolicyBodyExtractor) feedMessagesValueByte(c byte) {
++	if !x.msgInit {
++		x.msgInit = true
++		x.msgIsArray = (c == '[')
++		return
++	}
++	if !x.msgIsArray {
++		return
++	}
++	// Track element starts at top of messages array (depth == 1, !inStr).
++	if x.depth == 1 && !x.inStr {
++		if !x.arrElemAct {
++			if isJSONWS(c) || c == ',' || c == ']' {
++				return
++			}
++			x.arrElemAct = true
++			x.msgCount++
++			if x.msgCount == 1 && c == '{' {
++				x.msg0IsObj = true
++				x.msg0State = 1 // expect key or end
++				x.msg0Depth = 1
++				x.msg0InStr = false
++				x.msg0InEsc = false
++			}
++			return
++		}
++		if isJSONWS(c) || c == ',' || c == ']' {
++			x.arrElemAct = false
++		}
++		return
++	}
++	if x.arrElemAct && x.msgCount == 1 && x.msg0IsObj {
++		x.feedMsg0Byte(c)
++	}
++	if x.arrElemAct {
++		if x.inStr && !x.inEsc && c == '"' && x.depth == 1 {
++			x.arrElemAct = false
++		} else if !x.inStr && (c == '}' || c == ']') && x.depth == 2 {
++			x.arrElemAct = false
++		}
++	}
++}
++
++// feedMsg0Byte runs a tiny bounded state machine over messages[0] (whose opening '{' was consumed).
++// States:
++//
++//	1: expect key or '}'
++//	2: inside key string
++//	3: expect ':'
++//	4: expect value
++//	5: capturing role string value
++//	6: skipping string value (content string)
++//	7: inspecting content array (check if 1 element {"type":"text","text":"..."})
++//	8: skipping arbitrary nested/primitive value
++//	9: expect ',' or '}'
++func (x *claudePolicyBodyExtractor) feedMsg0Byte(c byte) {
++	switch x.msg0State {
++	case 1: // expect key or '}'
++		if isJSONWS(c) {
++			return
++		}
++		if c == '}' {
++			x.msg0State = 99
++			return
++		}
++		if c == '"' {
++			x.msg0KeyBuf = append(x.msg0KeyBuf[:0], '"')
++			x.msg0InEsc = false
++			x.msg0State = 2
++		} else {
++			x.msg0State = 99
++		}
++	case 2: // inside key
++		if len(x.msg0KeyBuf) < 64 {
++			x.msg0KeyBuf = append(x.msg0KeyBuf, c)
++		}
++		if x.msg0InEsc {
++			x.msg0InEsc = false
++			return
++		}
++		if c == '\\' {
++			x.msg0InEsc = true
++			return
++		}
++		if c == '"' {
++			var k string
++			if json.Unmarshal(x.msg0KeyBuf, &k) == nil {
++				x.msg0CurKey = k
++				if len(x.msg0Keys) < 16 {
++					x.msg0Keys = append(x.msg0Keys, k)
++				}
++			} else {
++				x.msg0CurKey = ""
++			}
++			x.msg0State = 3
++		}
++	case 3: // expect ':'
++		if isJSONWS(c) {
++			return
++		}
++		if c == ':' {
++			x.msg0State = 4
++		} else {
++			x.msg0State = 99
++		}
++	case 4: // expect value
++		if isJSONWS(c) {
++			return
++		}
++		if x.msg0CurKey == "role" && c == '"' {
++			x.msg0ValBuf = append(x.msg0ValBuf[:0], '"')
++			x.msg0InEsc = false
++			x.msg0State = 5
++			return
++		}
++		if x.msg0CurKey == "content" {
++			if c == '"' {
++				x.msg0Content = 1 // string
++				x.msg0InEsc = false
++				x.msg0State = 6
++				return
++			}
++			if c == '[' {
++				x.msg0Content = 2 // tentatively singleTextObjArr
++				x.msg0ArrCount = 0
++				x.msg0BlkKeys = x.msg0BlkKeys[:0]
++				x.msg0BlkType = ""
++				x.msg0BlkState = 0
++				x.msg0Depth = 1
++				x.msg0InStr = false
++				x.msg0InEsc = false
++				x.msg0State = 7
++				return
++			}
++			x.msg0Content = 3
++		}
++		// Generic skip for any other field/value.
++		if c == '"' {
++			x.msg0InEsc = false
++			x.msg0State = 6
++		} else if c == '{' || c == '[' {
++			x.msg0Depth = 1
++			x.msg0InStr = false
++			x.msg0InEsc = false
++			x.msg0State = 8
++		} else {
++			x.msg0Depth = 0
++			x.msg0State = 8
++		}
++	case 5: // role string value
++		if len(x.msg0ValBuf) < 64 {
++			x.msg0ValBuf = append(x.msg0ValBuf, c)
++		}
++		if x.msg0InEsc {
++			x.msg0InEsc = false
++			return
++		}
++		if c == '\\' {
++			x.msg0InEsc = true
++			return
++		}
++		if c == '"' {
++			var role string
++			if json.Unmarshal(x.msg0ValBuf, &role) == nil {
++				x.msg0Role = role
++				x.msg0HasRole = true
++			}
++			x.msg0State = 9
++		}
++	case 6: // skipping string value
++		if x.msg0InEsc {
++			x.msg0InEsc = false
++			return
++		}
++		if c == '\\' {
++			x.msg0InEsc = true
++			return
++		}
++		if c == '"' {
++			x.msg0State = 9
++		}
++	case 7: // inspecting messages[0].content array
++		x.feedMsg0ContentArrayByte(c)
++	case 8: // skipping nested or primitive value
++		if x.msg0Depth > 0 {
++			if x.msg0InStr {
++				if x.msg0InEsc {
++					x.msg0InEsc = false
++				} else if c == '\\' {
++					x.msg0InEsc = true
++				} else if c == '"' {
++					x.msg0InStr = false
++				}
++				return
++			}
++			if c == '"' {
++				x.msg0InStr = true
++			} else if c == '{' || c == '[' {
++				x.msg0Depth++
++			} else if c == '}' || c == ']' {
++				x.msg0Depth--
++				if x.msg0Depth == 0 {
++					x.msg0State = 9
++				}
++			}
++			return
++		}
++		// Primitive at depth 0
++		if isJSONWS(c) {
++			x.msg0State = 9
++		} else if c == ',' {
++			x.msg0State = 1
++		} else if c == '}' {
++			x.msg0State = 99
++		}
++	case 9: // expect ',' or '}'
++		if isJSONWS(c) {
++			return
++		}
++		if c == ',' {
++			x.msg0State = 1
++		} else if c == '}' {
++			x.msg0State = 99
++		} else {
++			x.msg0State = 99
++		}
++	}
++}
++
++// feedMsg0ContentArrayByte checks whether messages[0].content is a 1-element array
++// containing a single {"type":"text","text":"..."} object, skipping arbitrary text lengths.
++func (x *claudePolicyBodyExtractor) feedMsg0ContentArrayByte(c byte) {
++	// Track nesting depth inside the content array (entered at msg0Depth == 1).
++	prevDepth := x.msg0Depth
++	prevInStr := x.msg0InStr
++	prevInEsc := x.msg0InEsc
++
++	if x.msg0InStr {
++		if x.msg0InEsc {
++			x.msg0InEsc = false
++		} else if c == '\\' {
++			x.msg0InEsc = true
++		} else if c == '"' {
++			x.msg0InStr = false
++		}
++	} else {
++		if c == '"' {
++			x.msg0InStr = true
++		} else if c == '{' || c == '[' {
++			x.msg0Depth++
++		} else if c == '}' || c == ']' {
++			x.msg0Depth--
++		}
++	}
++
++	// Update lightweight block-0 recognizer while inside the content array.
++	if prevDepth == 1 && !prevInStr {
++		if c == ']' {
++			// Array closed.
++			if x.msg0ArrCount != 1 || len(x.msg0BlkKeys) != 2 ||
++				x.msg0BlkKeys[0] != "type" || x.msg0BlkKeys[1] != "text" || x.msg0BlkType != "text" {
++				x.msg0Content = 3
++			}
++			x.msg0State = 9
++			return
++		}
++		if !isJSONWS(c) && c != ',' {
++			x.msg0ArrCount++
++			if x.msg0ArrCount == 1 && c == '{' {
++				x.msg0BlkState = 1 // expect key or '}'
++			} else {
++				x.msg0Content = 3
++				x.msg0BlkState = 99
++			}
++		}
++		return
++	}
++
++	if x.msg0ArrCount == 1 && x.msg0BlkState != 99 && x.msg0BlkState != 0 {
++		switch x.msg0BlkState {
++		case 1: // expect key or '}' at depth 2
++			if prevDepth == 2 && !prevInStr {
++				if isJSONWS(c) {
++					return
++				}
++				if c == '}' {
++					x.msg0BlkState = 99
++				} else if c == '"' {
++					x.msg0BlkBuf = append(x.msg0BlkBuf[:0], '"')
++					x.msg0BlkState = 2
++				} else {
++					x.msg0Content = 3
++					x.msg0BlkState = 99
++				}
++			}
++		case 2: // key string at depth 2
++			if len(x.msg0BlkBuf) < 32 {
++				x.msg0BlkBuf = append(x.msg0BlkBuf, c)
++			}
++			if prevInStr && !prevInEsc && c == '"' {
++				var k string
++				if json.Unmarshal(x.msg0BlkBuf, &k) == nil {
++					x.msg0BlkKey = k
++					if len(x.msg0BlkKeys) < 8 {
++						x.msg0BlkKeys = append(x.msg0BlkKeys, k)
++					}
++				}
++				x.msg0BlkState = 3
++			}
++		case 3: // expect ':'
++			if !isJSONWS(c) {
++				if c == ':' {
++					x.msg0BlkState = 4
++				} else {
++					x.msg0Content = 3
++					x.msg0BlkState = 99
++				}
++			}
++		case 4: // expect value
++			if isJSONWS(c) {
++				return
++			}
++			if x.msg0BlkKey == "type" && c == '"' {
++				x.msg0BlkBuf = append(x.msg0BlkBuf[:0], '"')
++				x.msg0BlkState = 5
++			} else if c == '"' {
++				x.msg0BlkState = 6 // skip string value
++			} else {
++				x.msg0BlkState = 7 // skip nested/prim
++			}
++		case 5: // capture type string value
++			if len(x.msg0BlkBuf) < 32 {
++				x.msg0BlkBuf = append(x.msg0BlkBuf, c)
++			}
++			if prevInStr && !prevInEsc && c == '"' {
++				var v string
++				if json.Unmarshal(x.msg0BlkBuf, &v) == nil {
++					x.msg0BlkType = v
++				}
++				x.msg0BlkState = 8
++			}
++		case 6: // skipping string value
++			if prevInStr && !prevInEsc && c == '"' {
++				x.msg0BlkState = 8
++			}
++		case 7: // skipping nested/prim inside block
++			if x.msg0Depth == 2 && !x.msg0InStr {
++				if c == ',' {
++					x.msg0BlkState = 1
++				} else if c == '}' {
++					x.msg0BlkState = 99
++				}
++			} else if x.msg0Depth == 1 && !x.msg0InStr {
++				x.msg0BlkState = 99
++			}
++		case 8: // expect ',' or '}' at depth 2
++			if isJSONWS(c) {
++				return
++			}
++			if c == ',' {
++				x.msg0BlkState = 1
++			} else if c == '}' {
++				x.msg0BlkState = 99
++			} else {
++				x.msg0BlkState = 99
++			}
++		}
++	}
++
++	if x.msg0Depth == 0 {
++		x.msg0State = 9
++	}
++}
++
++func (x *claudePolicyBodyExtractor) finishFieldValue() {
++	var raw []byte
++	switch x.curMode {
++	case cpModeRaw:
++		if !x.rawOverflow && len(x.rawBuf) > 0 && json.Valid(x.rawBuf) {
++			raw = bytes.Clone(x.rawBuf)
++		} else {
++			raw = []byte("null")
++		}
++	case cpModeSystem:
++		if !x.arrIsArray {
++			raw = []byte("null")
++		} else {
++			var b bytes.Buffer
++			b.WriteByte('[')
++			for i, el := range x.arrElems {
++				if i > 0 {
++					b.WriteByte(',')
++				}
++				b.Write(el)
++			}
++			for i := len(x.arrElems); i < x.arrCount && i < 4; i++ {
++				if i > 0 {
++					b.WriteByte(',')
++				}
++				b.WriteString(`{"type":"text","text":""}`)
++			}
++			b.WriteByte(']')
++			raw = b.Bytes()
++		}
++	case cpModeTools:
++		if !x.arrIsArray {
++			raw = []byte("null")
++		} else {
++			var b bytes.Buffer
++			b.WriteByte('[')
++			for i, el := range x.arrElems {
++				if i > 0 {
++					b.WriteByte(',')
++				}
++				b.Write(el)
++			}
++			if x.arrCount > len(x.arrElems) {
++				if len(x.arrElems) > 0 {
++					b.WriteByte(',')
++				}
++				b.WriteString(`{}`)
++			}
++			b.WriteByte(']')
++			raw = b.Bytes()
++		}
++	case cpModeMessages:
++		if !x.msgIsArray {
++			raw = []byte("null")
++		} else if x.msgCount == 0 {
++			raw = []byte("[]")
++		} else {
++			var b bytes.Buffer
++			b.WriteByte('[')
++			if x.msg0IsObj {
++				b.WriteByte('{')
++				for i, k := range x.msg0Keys {
++					if i > 0 {
++						b.WriteByte(',')
++					}
++					kb, _ := json.Marshal(k)
++					b.Write(kb)
++					b.WriteByte(':')
++					switch k {
++					case "role":
++						if x.msg0HasRole {
++							rb, _ := json.Marshal(x.msg0Role)
++							b.Write(rb)
++						} else {
++							b.WriteString("null")
++						}
++					case "content":
++						switch x.msg0Content {
++						case 1:
++							b.WriteString(`""`)
++						case 2:
++							b.WriteString(`[{"type":"text","text":""}]`)
++						default:
++							b.WriteString("null")
++						}
++					default:
++						b.WriteString("null")
++					}
++				}
++				b.WriteByte('}')
++			} else {
++				b.WriteString("null")
++			}
++			if x.msgCount > 1 {
++				b.WriteString(",{}")
++			}
++			b.WriteByte(']')
++			raw = b.Bytes()
++		}
++	default:
++		raw = []byte("null")
++	}
++
++	x.entries = append(x.entries, claudePolicyTopEntry{
++		key: x.curKey,
++		raw: raw,
++	})
++}
++
++func (x *claudePolicyBodyExtractor) SyntheticJSON() []byte {
++	if x.invalid || !x.done {
++		return nil
++	}
++	var out bytes.Buffer
++	out.WriteByte('{')
++	for i, e := range x.entries {
++		if i > 0 {
++			out.WriteByte(',')
++		}
++		kb, _ := json.Marshal(e.key)
++		out.Write(kb)
++		out.WriteByte(':')
++		out.Write(e.raw)
++	}
++	out.WriteByte('}')
++	return out.Bytes()
++}
++
++func minInt(a, b int) int {
++	if a < b {
++		return a
++	}
++	return b
++}
+diff --git a/internal/runtime/executor/poolpilot_claude_stream_detect_test.go b/internal/runtime/executor/poolpilot_claude_stream_detect_test.go
+new file mode 100644
+index 00000000..bdc0dcaa
+--- /dev/null
++++ b/internal/runtime/executor/poolpilot_claude_stream_detect_test.go
+@@ -0,0 +1,188 @@
++package executor
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net/http"
++	"testing"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++)
++
++type panicReadCloser struct {
++	called bool
++}
++
++func (p *panicReadCloser) Read(_ []byte) (int, error) {
++	p.called = true
++	return 0, errors.New("body must not be read on header pre-check")
++}
++
++func (p *panicReadCloser) Close() error { return nil }
++
++type repeatByteReader struct{ b byte }
++
++func (r repeatByteReader) Read(p []byte) (int, error) {
++	for i := range p {
++		p[i] = r.b
++	}
++	return len(p), nil
++}
++
++func verifiedClaudeCLIHeaders() http.Header {
++	return http.Header{
++		"User-Agent":     {"claude-cli/2.1.346 (external, cli)"},
++		"X-App":          {"cli"},
++		"Anthropic-Beta": {"claude-code-20250219,oauth-2025-04-20"},
++	}
++}
++
++func TestPoolPilotDirectRequestHeaderPreCheckAvoidsReadingBody(t *testing.T) {
++	if !cliproxyauth.PoolPilotClaudeCLIOnly() {
++		t.Skip("run with the PoolPilot CLI-only build policy enabled")
++	}
++	auth := &cliproxyauth.Auth{Provider: "claude", Metadata: map[string]any{"access_token": "sk-ant-oat-test"}}
++	ex := NewClaudeExecutor(&config.Config{})
++
++	t.Run("unverified caller fails closed without reading body", func(t *testing.T) {
++		body := &panicReadCloser{}
++		req, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", body)
++		req.Header.Set("User-Agent", "curl/8.0")
++		_, err := ex.poolPilotCheckDirectRequest(context.Background(), auth, req)
++		if err == nil {
++			t.Fatal("expected 403 rejection")
++		}
++		if body.called {
++			t.Fatal("unverified caller must be rejected from headers without reading req.Body")
++		}
++	})
++
++	t.Run("verified count_tokens passes without reading body", func(t *testing.T) {
++		body := &panicReadCloser{}
++		req, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages/count_tokens", body)
++		req.Header = verifiedClaudeCLIHeaders()
++		ctx, err := ex.poolPilotCheckDirectRequest(context.Background(), auth, req)
++		if err != nil {
++			t.Fatalf("count_tokens rejected: %v", err)
++		}
++		if !poolPilotClaudeInferenceAllowed(ctx) {
++			t.Fatal("expected allowed context")
++		}
++		if body.called {
++			t.Fatal("count_tokens with verified headers must not read req.Body")
++		}
++	})
++}
++
++func TestPoolPilotDirectRequestAllows40MiBStreamingBodyWithout413(t *testing.T) {
++	if !cliproxyauth.PoolPilotClaudeCLIOnly() {
++		t.Skip("run with the PoolPilot CLI-only build policy enabled")
++	}
++	auth := &cliproxyauth.Auth{Provider: "claude", Metadata: map[string]any{"access_token": "sk-ant-oat-test"}}
++	ex := NewClaudeExecutor(&config.Config{})
++
++	// Put 40 MiB of messages BEFORE metadata.user_id to prove streaming extraction finds trailing metadata.
++	const padSize = 40 << 20
++	prefix := []byte(`{"model":"claude-opus-5-6","max_tokens":1024,"messages":[{"role":"user","content":"`)
++	suffix := []byte(`"}],"metadata":{"user_id":"{\"device_id\":\"221e95997bd6f9096563ba6e71dcf107f6b2a3de8c62eb9df5bb8be53d21d247\",\"account_uuid\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"session_id\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"}"}}`)
++	expectedLen := int64(len(prefix) + padSize + len(suffix))
++
++	stream := io.NopCloser(io.MultiReader(
++		bytes.NewReader(prefix),
++		io.LimitReader(repeatByteReader{'x'}, padSize),
++		bytes.NewReader(suffix),
++	))
++	req, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", stream)
++	req.Header = verifiedClaudeCLIHeaders()
++
++	ctx, err := ex.poolPilotCheckDirectRequest(context.Background(), auth, req)
++	if err != nil {
++		t.Fatalf("40 MiB direct Claude request rejected: %v", err)
++	}
++	if !poolPilotClaudeInferenceAllowed(ctx) {
++		t.Fatal("expected poolPilotClaudeInferenceAllowed(ctx) == true")
++	}
++	defer req.Body.Close()
++
++	// Verify req.Body was spooled and rewound intact for upstream transmission.
++	var total int64
++	buf := make([]byte, 64<<10)
++	var tail [256]byte
++	for {
++		n, errR := req.Body.Read(buf)
++		if n > 0 {
++			total += int64(n)
++			if n >= len(tail) {
++				copy(tail[:], buf[n-len(tail):n])
++			} else {
++				copy(tail[:], tail[n:])
++				copy(tail[len(tail)-n:], buf[:n])
++			}
++		}
++		if errR == io.EOF {
++			break
++		}
++		if errR != nil {
++			t.Fatalf("read rewound req.Body: %v", errR)
++		}
++	}
++	if total != expectedLen {
++		t.Fatalf("rewound body length = %d, want %d", total, expectedLen)
++	}
++	if !bytes.Contains(tail[:], []byte("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")) {
++		t.Fatalf("rewound body tail corrupted: %q", string(tail[:]))
++	}
++}
++
++func TestClaudePolicyBodyExtractorPreservesHaiku55HelperShape(t *testing.T) {
++	// Include a >256 KiB message content to verify the streaming extractor preserves exact helper classification.
++	bigText := bytes.Repeat([]byte("hello world "), 30000)
++	var payload bytes.Buffer
++	payload.WriteString(`{"model":"claude-haiku-5-5","max_tokens":128000,"stream":true,"tools":[],"output_config":{"effort":"medium","format":{"type":"json_schema","schema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}}},"metadata":{"user_id":"{\"device_id\":\"221e95997bd6f9096563ba6e71dcf107f6b2a3de8c62eb9df5bb8be53d21d247\",\"account_uuid\":\"\",\"session_id\":\"c2469131-e921-42ce-b159-0b9db09ce052\",\"cc_entrypoint\":\"sdk-cli\"}"},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.346.7ea; cc_entrypoint=sdk-cli;"},{"type":"text","text":"You are a Claude agent, built on Anthropic\u0027s Claude Agent SDK."}],"messages":[{"role":"user","content":"`)
++	payload.Write(bigText)
++	payload.WriteString(`"}]}`)
++
++	ext := newClaudePolicyBodyExtractor()
++	raw := payload.Bytes()
++	// Feed in odd-sized chunks to stress chunk-boundary state transitions.
++	for i := 0; i < len(raw); i += 137 {
++		end := i + 137
++		if end > len(raw) {
++			end = len(raw)
++		}
++		ext.Write(raw[i:end])
++	}
++	synthetic := ext.SyntheticJSON()
++	if len(synthetic) == 0 || len(synthetic) > 8192 {
++		t.Fatalf("unexpected synthetic JSON length %d (want 1..8192)", len(synthetic))
++	}
++	if !cliproxyauth.PoolPilotClaudeCLIOnly() {
++		return
++	}
++	auth := &cliproxyauth.Auth{Provider: "claude", Metadata: map[string]any{"access_token": "sk-ant-oat-test"}}
++	headers := http.Header{
++		"Accept":                                    {"application/json"},
++		"Accept-Encoding":                           {"gzip, deflate, br, zstd"},
++		"Content-Type":                              {"application/json"},
++		"Anthropic-Version":                         {"2023-06-01"},
++		"Anthropic-Dangerous-Direct-Browser-Access": {"true"},
++		"Anthropic-Beta":                            {"interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,structured-outputs-2025-12-15"},
++		"User-Agent":                                {"claude-cli/2.1.346 (external, sdk-cli, agent-sdk/0.3.321)"},
++		"X-App":                                     {"cli"},
++		"X-Claude-Code-Session-Id":                  {"c2469131-e921-42ce-b159-0b9db09ce052"},
++		"X-Stainless-Lang":                          {"js"},
++		"X-Stainless-Runtime":                       {"node"},
++		"X-Stainless-Runtime-Version":               {"v26.12.1"},
++		"X-Stainless-Package-Version":               {"0.128.0"},
++		"X-Stainless-Os":                            {"MacOS"},
++		"X-Stainless-Arch":                          {"arm64"},
++		"X-Stainless-Retry-Count":                   {"0"},
++		"X-Stainless-Timeout":                       {"600"},
++	}
++	if err := poolPilotClaudeInferenceError(auth, headers, synthetic, false, nil); err != nil {
++		t.Fatalf("synthetic Haiku 5.5 helper rejected: %v\nsynthetic=%s", err, string(synthetic))
++	}
++}
+diff --git a/sdk/cliproxy/auth/conductor_execution.go b/sdk/cliproxy/auth/conductor_execution.go
+index 2423c05f..d6441a39 100644
 --- a/sdk/cliproxy/auth/conductor_execution.go
 +++ b/sdk/cliproxy/auth/conductor_execution.go
-@@ -2367,9 +2367,6 @@
+@@ -2367,9 +2367,6 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
  	if auth.Disabled || auth.Status == StatusDisabled {
  		return auth, &Error{Code: "auth_disabled", Message: "credential is disabled", HTTPStatus: http.StatusConflict}
  	}
@@ -321,9 +1690,11 @@
  	if auth.RequiresSignIn {
  		return auth, &Error{Code: "sign_in_required", Message: "credential requires sign-in before inference verification", HTTPStatus: http.StatusConflict}
  	}
+diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
+index db5c7347..26401be1 100644
 --- a/sdk/cliproxy/auth/conductor_selection.go
 +++ b/sdk/cliproxy/auth/conductor_selection.go
-@@ -119,7 +119,7 @@
+@@ -119,7 +119,7 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
  }
  
  func (e authSelectionEligibility) allows(auth *Auth) bool {
@@ -332,9 +1703,11 @@
  		return false
  	}
  	if !e.codexOAuthAllowed && PoolPilotBlocksCodexOAuthCredential(auth) {
+diff --git a/sdk/cliproxy/auth/poolpilot_claude_policy.go b/sdk/cliproxy/auth/poolpilot_claude_policy.go
+index 3697b1b6..5c9b962c 100644
 --- a/sdk/cliproxy/auth/poolpilot_claude_policy.go
 +++ b/sdk/cliproxy/auth/poolpilot_claude_policy.go
-@@ -2,21 +2,43 @@
+@@ -2,21 +2,43 @@ package auth
  
  import "strings"
  
@@ -381,14 +1754,16 @@
  	}
  	key := authAttribute(a, AttributeAPIKey)
  	return key == "" || strings.Contains(key, "sk-ant-oat") || a.AuthKind() != AuthKindAPIKey
-+}
+ }
 +
 +func PoolPilotBlocksClaudeCredential(a *Auth) bool {
 +	return PoolPilotClaudeAPIKeyOnly() && PoolPilotClaudeSubscriptionCredential(a)
- }
++}
+diff --git a/sdk/cliproxy/service_models.go b/sdk/cliproxy/service_models.go
+index 85c62e89..7daa6ed1 100644
 --- a/sdk/cliproxy/service_models.go
 +++ b/sdk/cliproxy/service_models.go
-@@ -44,9 +44,6 @@
+@@ -44,9 +44,6 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
  	// not overwrite or remove the newer registration when it finishes last.
  	fence := newModelRegistrationFence(a, cfg)
  	s.cancelStaleAntigravityProbes(a.ID)

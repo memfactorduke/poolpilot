@@ -3,16 +3,21 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
+import gzip
+import hashlib
+import http.client
 import importlib.util
+import io
 import json
 import re
 import os
 from pathlib import Path
+import select
+import ssl
 import sys
 import threading
 import time
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 from Foundation import NSURL
 from urllib.parse import parse_qs, urlsplit
 from signin import NativeSignIn
@@ -35,14 +40,160 @@ mb = load_module('poolpilot_subpool', ROOT / 'vendor' / 'subpool_menubar.py')
 claude = load_module('poolpilot_claude', ROOT / 'vendor' / 'claude_ext.py')
 claude.mb = mb
 
+def _is_idle_socket_usable(conn):
+    """Return False if an idle keep-alive socket is closed, errored, or has unread EOF/alert bytes."""
+    sock = getattr(conn, 'sock', None)
+    if sock is None:
+        return False
+    try:
+        fd = sock.fileno()
+        if fd < 0:
+            return False
+        if hasattr(select, 'poll'):
+            poller = select.poll()
+            poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+            if poller.poll(0):
+                return False
+        else:
+            readable, _, errored = select.select([sock], [], [sock], 0)
+            if readable or errored:
+                return False
+        if hasattr(sock, 'pending') and sock.pending() > 0:
+            return False
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+class _ConnectionPool:
+    """Thread-safe pool of persistent HTTP/HTTPS keep-alive connections."""
+
+    def __init__(self, max_idle=2, idle_ttl=12.0):
+        self._lock = threading.Lock()
+        self._idle = []
+        self._max_idle = max_idle
+        self._idle_ttl = idle_ttl
+        self._ssl_context = None
+
+    def _context(self):
+        if self._ssl_context is None:
+            self._ssl_context = ssl.create_default_context()
+        return self._ssl_context
+
+    def _connect(self, key, timeout):
+        scheme, host, port = key
+        if scheme == 'https':
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._context())
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def acquire(self, key, timeout, allow_reuse=True):
+        if not allow_reuse:
+            return self._connect(key, timeout), False
+        now = time.monotonic()
+        stale = []
+        conn = None
+        with self._lock:
+            kept = []
+            for item_key, item_conn, last_used in self._idle:
+                if now - last_used > self._idle_ttl:
+                    stale.append(item_conn)
+                elif conn is None and item_key == key:
+                    if _is_idle_socket_usable(item_conn):
+                        conn = item_conn
+                    else:
+                        stale.append(item_conn)
+                else:
+                    kept.append((item_key, item_conn, last_used))
+            self._idle = kept
+        for item_conn in stale:
+            try:
+                item_conn.close()
+            except OSError:
+                pass
+        if conn is not None:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(timeout)
+                except OSError:
+                    pass
+            return conn, True
+        return self._connect(key, timeout), False
+
+    def release(self, key, conn):
+        dropped = None
+        with self._lock:
+            if len(self._idle) >= self._max_idle:
+                dropped = self._idle.pop(0)[1]
+            self._idle.append((key, conn, time.monotonic()))
+        if dropped is not None:
+            try:
+                dropped.close()
+            except OSError:
+                pass
+
+    def close_all(self):
+        with self._lock:
+            conns = [item[1] for item in self._idle]
+            self._idle.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+_HTTP_POOL = _ConnectionPool()
+
+
 def request(path, body=None, timeout=12):
-    headers = {'Accept': 'application/json'}
+    url = BASE + '/' + path.lstrip('/')
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname
+    if scheme not in ('http', 'https') or not host:
+        raise ValueError(f'Invalid hub URL: {url}')
+    port = parsed.port or (443 if scheme == 'https' else 80)
+    key = (scheme, host, port)
+    target = (parsed.path or '/') + (f'?{parsed.query}' if parsed.query else '')
+    method = 'GET' if body is None else 'POST'
+    headers = {'Accept': 'application/json', 'Accept-Encoding': 'gzip', 'Connection': 'keep-alive'}
     data = None
     if body is not None:
         headers.update({'Content-Type': 'application/json', 'Origin': BASE})
         data = json.dumps(body).encode()
-    with urlopen(Request(BASE + '/' + path, data=data, headers=headers), timeout=timeout) as response:
-        return json.load(response)
+    # Never reuse an idle pooled socket for non-idempotent POST requests, which could fail with
+    # RemoteDisconnected if the hub closed the keep-alive socket right before the write.
+    allow_reuse = method == 'GET'
+    for attempt in range(2):
+        conn, reused = _HTTP_POOL.acquire(key, timeout, allow_reuse=allow_reuse)
+        keep = False
+        try:
+            conn.request(method, target, body=data, headers=headers)
+            response = conn.getresponse()
+            raw = response.read()
+            status, reason, resp_headers = response.status, response.reason, response.headers
+            keep = not response.will_close and resp_headers.get('Connection', '').lower() != 'close'
+        except (http.client.HTTPException, OSError):
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if reused and method == 'GET' and attempt == 0:
+                continue
+            raise
+        if keep:
+            _HTTP_POOL.release(key, conn)
+        else:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        if resp_headers.get('Content-Encoding', '').lower() == 'gzip' and raw:
+            raw = gzip.decompress(raw)
+        if status >= 400:
+            raise HTTPError(url, status, reason, resp_headers, io.BytesIO(raw))
+        return json.loads(raw.decode('utf-8'))
 
 
 def hub_error(error):
@@ -158,6 +309,19 @@ def estimate_capacity(seats):
     return seats
 
 
+HISTORY_RETENTION_S = 8 * 86400
+HISTORY_REWRITE_EVERY = 1440
+
+
+def _hash_membership(membership_json):
+    return hashlib.sha256(membership_json.encode('utf-8')).hexdigest()[:16]
+
+
+def _membership_signature(seats):
+    membership = sorted((seat.name, seat.weight, seat.state != 'disabled') for seat in seats)
+    return _hash_membership(json.dumps(membership))
+
+
 class Hub:
     def __init__(self):
         self.snapshot = {}
@@ -165,6 +329,7 @@ class Hub:
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.stop = threading.Event()
+        self._history_state = {}
 
     def fetch(self):
         with self.lock:
@@ -186,29 +351,118 @@ class Hub:
             self.snapshot = snapshot
             self.error = None
 
+    def _load_history_state(self, provider, path):
+        membership_sig = None
+        legacy_membership = None
+        last_t = None
+        oldest_t = None
+        has_samples = False
+        needs_rewrite = False
+        try:
+            with open(path, 'rb') as handle:
+                for raw_line in handle:
+                    try:
+                        entry = json.loads(raw_line)
+                    except ValueError:
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    if entry.get('meta') == 'membership':
+                        v = entry.get('v')
+                        if isinstance(v, str):
+                            membership_sig = v
+                            legacy_membership = None
+                        continue
+                    t = entry.get('t')
+                    if not isinstance(t, (int, float)) or isinstance(t, bool):
+                        continue
+                    tf = float(t)
+                    has_samples = True
+                    if 'membership' in entry and isinstance(entry['membership'], str):
+                        legacy_membership = entry['membership']
+                        needs_rewrite = True
+                    if last_t is None or tf > last_t:
+                        last_t = tf
+                    if oldest_t is None or tf < oldest_t:
+                        oldest_t = tf
+        except OSError:
+            pass
+        if legacy_membership is not None:
+            membership_sig = _hash_membership(legacy_membership)
+        if has_samples and membership_sig is None:
+            needs_rewrite = True
+        if oldest_t is not None and last_t is not None and oldest_t <= last_t - HISTORY_RETENTION_S:
+            needs_rewrite = True
+        state = {'path': path, 'last_t': last_t, 'membership': membership_sig,
+                 'appends': 0, 'needs_rewrite': needs_rewrite}
+        self._history_state[provider] = state
+        return state
+
+    @staticmethod
+    def _rewrite_history(path, membership_sig, cutoff, extra_sample=None):
+        temporary = path.with_suffix('.tmp')
+        with open(temporary, 'w', encoding='utf-8') as dst:
+            if membership_sig is not None:
+                dst.write(json.dumps({'meta': 'membership', 'v': membership_sig}, separators=(',', ':')) + '\n')
+            if cutoff is not None:
+                try:
+                    with open(path, 'rb') as src:
+                        for raw_line in src:
+                            try:
+                                entry = json.loads(raw_line)
+                            except ValueError:
+                                continue
+                            if not isinstance(entry, dict) or entry.get('meta') == 'membership':
+                                continue
+                            t = entry.get('t')
+                            if not isinstance(t, (int, float)) or isinstance(t, bool):
+                                continue
+                            tf = float(t)
+                            if tf <= cutoff:
+                                continue
+                            rec = {'t': tf, 'all': entry.get('all'), 'used': entry.get('used'),
+                                   'reserve': bool(entry.get('reserve'))}
+                            dst.write(json.dumps(rec, separators=(',', ':')) + '\n')
+                except OSError:
+                    pass
+            if extra_sample is not None:
+                dst.write(json.dumps(extra_sample, separators=(',', ':')) + '\n')
+        temporary.replace(path)
+
     def record_history(self, provider, raw):
         path = STATE / f'{provider}-history.jsonl'
-        history = []
-        try:
-            history = [json.loads(line) for line in path.read_text().splitlines()]
-        except (OSError, ValueError):
-            pass
+        state = self._history_state.get(provider)
+        if state is None or state['path'] != path:
+            state = self._load_history_state(provider, path)
         generated = mb.parse_time(raw['generated_at']).timestamp()
-        if history and generated <= history[-1]['t'] + 55:
+        if state['last_t'] is not None and generated <= state['last_t'] + 55:
             return
         seats = [mb.parse_seat(seat) for seat in raw['seats']]
         all_used = mb.weighted_used([seat for seat in seats if seat.state != 'disabled'])
         regular_used = mb.weighted_used([seat for seat in seats if not seat.reserve and seat.state != 'disabled'])
-        membership = sorted((seat.name, seat.weight, seat.state != 'disabled') for seat in seats)
-        signature = json.dumps(membership)
-        if history and history[-1].get('membership') != signature:
-            history = []
-        history.append({'t': generated, 'all': all_used, 'used': regular_used,
-                        'reserve': raw['pool']['reserve_in_use'], 'membership': signature})
-        history = [sample for sample in history if sample['t'] > generated - 8 * 86400]
-        temporary = path.with_suffix('.tmp')
-        temporary.write_text(''.join(json.dumps(sample) + '\n' for sample in history))
-        temporary.replace(path)
+        signature = _membership_signature(seats)
+        sample = {'t': generated, 'all': all_used, 'used': regular_used,
+                  'reserve': bool(raw['pool']['reserve_in_use'])}
+        membership_changed = state['membership'] is not None and state['membership'] != signature
+        if membership_changed:
+            state['membership'] = signature
+            state['last_t'] = generated
+            state['appends'] = 0
+            state['needs_rewrite'] = False
+            self._rewrite_history(path, signature, None, sample)
+            return
+        first_file = state['membership'] is None and not path.exists()
+        state['membership'] = signature
+        state['last_t'] = generated
+        state['appends'] += 1
+        if first_file or state['needs_rewrite'] or state['appends'] >= HISTORY_REWRITE_EVERY:
+            cutoff = None if first_file else generated - HISTORY_RETENTION_S
+            state['appends'] = 0
+            state['needs_rewrite'] = False
+            self._rewrite_history(path, signature, cutoff, sample)
+        else:
+            with open(path, 'a', encoding='utf-8') as handle:
+                handle.write(json.dumps(sample, separators=(',', ':')) + '\n')
 
     def run(self):
         while not self.stop.is_set():
@@ -408,6 +662,7 @@ class PoolController(mb.Controller):
             self.signin.cancel()
             hub.stop.set()
             hub.wake.set()
+            _HTTP_POOL.close_all()
             mb.NSApplication.sharedApplication().terminate_(None)
         elif action == 'refresh':
             self.background(hub.fetch, 'Refreshing…', 'Updated')

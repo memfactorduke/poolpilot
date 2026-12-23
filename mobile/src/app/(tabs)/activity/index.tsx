@@ -36,6 +36,7 @@ export default function SignInsScreen() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const request = useRef(0);
+  const eventsRef = useRef<AuthEvent[]>([]);
 
   useEffect(() => { if (params.account !== undefined) setAccount(params.account); }, [params.account]);
 
@@ -43,10 +44,12 @@ export default function SignInsScreen() {
     const generation = append ? request.current : ++request.current;
     if (append) setLoadingMore(true);
     try {
-      const before = append ? events[events.length - 1]?.id ?? 0 : 0;
+      const before = append ? eventsRef.current[eventsRef.current.length - 1]?.id ?? 0 : 0;
       const batch = await hub.history(account, before);
       if (generation !== request.current) return;
-      setEvents((current) => (append ? [...current, ...batch] : batch));
+      const next = append ? [...eventsRef.current, ...batch] : batch;
+      eventsRef.current = next;
+      setEvents(next);
       setMore(batch.length >= PAGE);
       setState('ready');
     } catch {
@@ -55,11 +58,12 @@ export default function SignInsScreen() {
     } finally {
       setLoadingMore(false);
     }
-  }, [account, events, hub]);
+  }, [account, hub]);
 
   // Re-read from the top whenever the account filter changes.
   useEffect(() => {
     setState('loading');
+    eventsRef.current = [];
     setEvents([]);
   }, [account]);
 
@@ -81,7 +85,10 @@ export default function SignInsScreen() {
 
   const accounts = useMemo(() => sortAccounts((snapshot?.accounts ?? []).filter((row) => SIGN_IN_PROVIDERS.includes(row.provider))), [snapshot]);
   const selected = accounts.find((row) => row.id === account) ?? null;
-  const visible = events.filter((event) => showTokens || !isTokenUpdate(event));
+  const visible = useMemo(
+    () => (showTokens ? events : events.filter((event) => !isTokenUpdate(event))),
+    [events, showTokens],
+  );
   const hiddenCount = events.length - visible.length;
   const sections = useMemo(() => {
     const byDay = new Map<string, { title: string; data: AuthEvent[] }>();
@@ -131,6 +138,7 @@ export default function SignInsScreen() {
       <SectionList
         contentInsetAdjustmentBehavior="automatic" style={{ backgroundColor: system.background }} contentContainerStyle={{ paddingBottom: 40 }}
         sections={sections} keyExtractor={(event) => String(event.id)} stickySectionHeadersEnabled={false} testID="history-list"
+        initialNumToRender={20} maxToRenderPerBatch={15} updateCellsBatchingPeriod={50} windowSize={7} removeClippedSubviews
         ListHeaderComponent={header}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={async () => { setRefreshing(true); try { await load(false); } finally { setRefreshing(false); } }} />}
         renderSectionHeader={({ section }) => <Text style={styles.day} accessibilityRole="header">{section.title}</Text>}

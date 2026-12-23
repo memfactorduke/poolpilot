@@ -1,22 +1,632 @@
 diff --git a/internal/api/middleware/request_logging.go b/internal/api/middleware/request_logging.go
-index 72c13855..f80b5ea7 100644
+index 72c13855..f121bc3e 100644
 --- a/internal/api/middleware/request_logging.go
 +++ b/internal/api/middleware/request_logging.go
-@@ -460,11 +460,11 @@ func captureRequestInfoBody(c *gin.Context, info *RequestInfo) error {
- 	if maxBytes <= 0 || maxBytes > maxDeferredErrorRequestBodyBytes {
- 		maxBytes = maxDeferredErrorRequestBodyBytes
+@@ -4,6 +4,7 @@
+ package middleware
+ 
+ import (
++	"bufio"
+ 	"bytes"
+ 	"errors"
+ 	"fmt"
+@@ -12,6 +13,7 @@ import (
+ 	"net/http"
+ 	"os"
+ 	"strings"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/gin-gonic/gin"
+@@ -22,12 +24,29 @@ import (
+ )
+ 
+ const (
+-	maxErrorOnlyCapturedRequestBodyBytes       int64  = 1 << 20  // 1 MiB
+-	maxDeferredErrorRequestBodyBytes           int64  = 32 << 20 // 32 MiB
+-	maxCapturedZstdWindowBytes                        = 8 << 20  // 8 MiB: covers every zstd level up to 19
++	smallRequestBodyMemoryLimit                int64  = 256 << 10 // 256 KiB in-RAM threshold; larger bodies spool to disk
++	maxErrorOnlyCapturedRequestBodyBytes       int64  = 1 << 20   // 1 MiB
++	maxDeferredErrorRequestBodyBytes           int64  = 32 << 20  // 32 MiB (error-only deferred capture cap)
++	maxCapturedZstdWindowBytes                        = 8 << 20   // 8 MiB: covers every zstd level up to 19
++	zstdRequestBombMinBytes                    int64  = 16 << 20  // 16 MiB floor before bomb ratio triggers
++	zstdRequestBombMaxRatio                    int64  = 100       // >100:1 expansion ratio past floor aborts to raw wire body
+ 	authenticatedRequestBodyCapturerContextKey string = "CPA_AUTHENTICATED_REQUEST_BODY_CAPTURER"
+ )
+ 
++var (
++	middlewareCopyBuf64KPool = sync.Pool{
++		New: func() any {
++			b := make([]byte, 64<<10)
++			return &b
++		},
++	}
++	middlewareBufioWriter32KPool = sync.Pool{
++		New: func() any {
++			return bufio.NewWriterSize(io.Discard, 32<<10)
++		},
++	}
++)
++
+ // RequestLoggingMiddleware creates a Gin middleware that logs HTTP requests and responses.
+ // It captures detailed information about the request and response, including headers and body,
+ // and uses the provided RequestLogger to record this data. When full request logging is disabled,
+@@ -60,6 +79,9 @@ func RequestLoggingMiddleware(logger logging.RequestLogger) gin.HandlerFunc {
+ 			c.Next()
+ 			return
+ 		}
++		if factory, ok := logger.(fileBodySourceFactory); ok {
++			requestInfo.bodyFactory = factory
++		}
+ 
+ 		// Create response writer wrapper
+ 		wrapper := NewResponseWriterWrapper(c.Writer, logger, requestInfo)
+@@ -445,26 +467,553 @@ func captureRequestInfo(c *gin.Context, captureBody bool) (*RequestInfo, error)
+ 	return info, nil
+ }
+ 
++var captureZstdDecoderPool = sync.Pool{
++	New: func() any {
++		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxCapturedZstdWindowBytes))
++		if err != nil {
++			return nil
++		}
++		return dec
++	},
++}
++
++var (
++	streamTruePatternSpaced = []byte(`"stream": true`)
++	streamTruePatternTight  = []byte(`"stream":true`)
++)
++
++// streamTrueScanner detects `"stream": true` / `"stream":true` across arbitrary chunk
++// boundaries in O(1) RAM without retaining the full request body in memory.
++type streamTrueScanner struct {
++	found bool
++	tail  [16]byte
++	nTail int
++}
++
++func (s *streamTrueScanner) Write(p []byte) {
++	if s.found || len(p) == 0 {
++		return
++	}
++	if bytes.Contains(p, streamTruePatternSpaced) || bytes.Contains(p, streamTruePatternTight) {
++		s.found = true
++		return
++	}
++	if s.nTail > 0 {
++		var window [32]byte
++		copy(window[:s.nTail], s.tail[:s.nTail])
++		take := len(p)
++		if take > len(streamTruePatternSpaced)-1 {
++			take = len(streamTruePatternSpaced) - 1
++		}
++		copy(window[s.nTail:s.nTail+take], p[:take])
++		combined := window[:s.nTail+take]
++		if bytes.Contains(combined, streamTruePatternSpaced) || bytes.Contains(combined, streamTruePatternTight) {
++			s.found = true
++			return
++		}
++	}
++	keep := len(streamTruePatternSpaced) - 1
++	if len(p) >= keep {
++		copy(s.tail[:keep], p[len(p)-keep:])
++		s.nTail = keep
++	} else {
++		total := s.nTail + len(p)
++		if total > keep {
++			drop := total - keep
++			copy(s.tail[:s.nTail-drop], s.tail[drop:s.nTail])
++			s.nTail -= drop
++		}
++		copy(s.tail[s.nTail:s.nTail+len(p)], p)
++		s.nTail += len(p)
++	}
++}
++
++func hasZstdContentEncoding(encoding string) bool {
++	encoding = strings.TrimSpace(encoding)
++	if encoding == "" || strings.EqualFold(encoding, "identity") {
++		return false
++	}
++	parts := strings.Split(encoding, ",")
++	hasZstd := false
++	for i := len(parts) - 1; i >= 0; i-- {
++		enc := strings.ToLower(strings.TrimSpace(parts[i]))
++		switch enc {
++		case "", "identity":
++			continue
++		case "zstd":
++			hasZstd = true
++		default:
++			return false
++		}
++	}
++	return hasZstd
++}
++
++func newRequestBodyFileSource(info *RequestInfo) (*logging.FileBodySource, error) {
++	if info != nil && info.bodyFactory != nil {
++		return info.bodyFactory.NewFileBodySource("request-body")
++	}
++	return logging.NewFileBodySourceInDir(os.TempDir(), "request-body")
++}
++
++func isZstdBomb(decodedBytes, rawBytes int64) bool {
++	if decodedBytes <= zstdRequestBombMinBytes {
++		return false
++	}
++	limit := rawBytes * zstdRequestBombMaxRatio
++	if limit < zstdRequestBombMinBytes {
++		limit = zstdRequestBombMinBytes
++	}
++	return decodedBytes > limit
++}
++
++// streamDecodeZstdFileToSource stream-decompresses a raw zstd file on disk into a
++// new FileBodySource using a pooled 8 MiB-window decoder and 32/64 KiB buffers.
++// Returns (source, hasStreamTrue, ok). If ok is false, the caller falls back to the raw wire file.
++func streamDecodeZstdFileToSource(rawPath string, rawBytes int64, info *RequestInfo, configuredMax int64) (*logging.FileBodySource, bool, bool) {
++	rawFile, errOpen := os.Open(rawPath)
++	if errOpen != nil {
++		return nil, false, false
++	}
++	defer rawFile.Close()
++
++	decoder, _ := captureZstdDecoderPool.Get().(*zstd.Decoder)
++	var errDec error
++	if decoder != nil {
++		errDec = decoder.Reset(rawFile)
++	} else {
++		decoder, errDec = zstd.NewReader(rawFile, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxCapturedZstdWindowBytes))
++	}
++	if errDec != nil {
++		if decoder != nil {
++			_ = decoder.Reset(nil)
++			captureZstdDecoderPool.Put(decoder)
++		}
++		return nil, false, false
++	}
++	defer func() {
++		_ = decoder.Reset(nil)
++		captureZstdDecoderPool.Put(decoder)
++	}()
++
++	decodedSource, errSource := newRequestBodyFileSource(info)
++	if errSource != nil {
++		return nil, false, false
++	}
++	partFile, errPart := decodedSource.CreatePart("decoded")
++	if errPart != nil {
++		_ = decodedSource.Cleanup()
++		return nil, false, false
++	}
++
++	bw := middlewareBufioWriter32KPool.Get().(*bufio.Writer)
++	bw.Reset(partFile)
++	bufPtr := middlewareCopyBuf64KPool.Get().(*[]byte)
++	buf := *bufPtr
++	defer func() {
++		bw.Reset(io.Discard)
++		middlewareBufioWriter32KPool.Put(bw)
++		middlewareCopyBuf64KPool.Put(bufPtr)
++	}()
++
++	var streamScan streamTrueScanner
++	var totalDecoded int64
++	for {
++		n, errRead := decoder.Read(buf)
++		if n > 0 {
++			totalDecoded += int64(n)
++			if (configuredMax > 0 && totalDecoded > configuredMax) || isZstdBomb(totalDecoded, rawBytes) {
++				_ = partFile.Close()
++				_ = decodedSource.Cleanup()
++				return nil, false, false
++			}
++			streamScan.Write(buf[:n])
++			if _, errWrite := bw.Write(buf[:n]); errWrite != nil {
++				_ = partFile.Close()
++				_ = decodedSource.Cleanup()
++				return nil, false, false
++			}
++		}
++		if errRead == io.EOF {
++			break
++		}
++		if errRead != nil {
++			_ = partFile.Close()
++			_ = decodedSource.Cleanup()
++			return nil, false, false
++		}
++	}
++	if errFlush := bw.Flush(); errFlush != nil {
++		_ = partFile.Close()
++		_ = decodedSource.Cleanup()
++		return nil, false, false
++	}
++	if errClose := partFile.Close(); errClose != nil {
++		_ = decodedSource.Cleanup()
++		return nil, false, false
++	}
++	return decodedSource, streamScan.found, true
++}
++
+ func captureRequestInfoBody(c *gin.Context, info *RequestInfo) error {
+ 	if c == nil || c.Request == nil || c.Request.Body == nil || info == nil {
+ 		return nil
+ 	}
+-	bodyBytes, err := io.ReadAll(c.Request.Body)
+-	if err != nil {
+-		return err
++	configuredMax := c.GetInt64("maxRequestBodyBytes")
++	origBody := c.Request.Body
++
++	// Read up to 256 KiB (+1 probe byte) into RAM first. Small bodies stay in memory
++	// with zero disk I/O; anything larger spools losslessly to disk through pooled buffers
++	// with zero 32 MiB truncation.
++	firstCap := smallRequestBodyMemoryLimit
++	if configuredMax > 0 && configuredMax < firstCap {
++		firstCap = configuredMax
+ 	}
+-	c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+-	// The decoded body is bounded even when no max-request-body-bytes is configured:
+-	// a small zstd body can expand to gigabytes.
+-	maxBytes := c.GetInt64("maxRequestBodyBytes")
+-	if maxBytes <= 0 || maxBytes > maxDeferredErrorRequestBodyBytes {
+-		maxBytes = maxDeferredErrorRequestBodyBytes
++
++	bufPtr := middlewareCopyBuf64KPool.Get().(*[]byte)
++	readBuf := *bufPtr
++	var headBuf bytes.Buffer
++	var readErr error
++	for int64(headBuf.Len()) <= firstCap {
++		want := len(readBuf)
++		rem := int(firstCap+1) - headBuf.Len()
++		if rem < want {
++			want = rem
++		}
++		n, errR := origBody.Read(readBuf[:want])
++		if n > 0 {
++			headBuf.Write(readBuf[:n])
++		}
++		if errR == io.EOF {
++			break
++		}
++		if errR != nil {
++			readErr = errR
++			break
++		}
  	}
 -	info.Body = decodeCapturedRequestBodyForLogWithLimit(bodyBytes, c.Request.Header.Get("Content-Encoding"), maxBytes)
-+	info.Body = decodeCapturedRequestBodyForLogWithLimit(bodyBytes, c.Request.Header.Get("Content-Encoding"), maxBytes, true)
++	head := headBuf.Bytes()
++	if readErr != nil {
++		middlewareCopyBuf64KPool.Put(bufPtr)
++		c.Request.Body = struct {
++			io.Reader
++			io.Closer
++		}{
++			Reader: io.MultiReader(bytes.NewReader(head), origBody),
++			Closer: origBody,
++		}
++		return readErr
++	}
++	if configuredMax > 0 && int64(len(head)) > configuredMax {
++		middlewareCopyBuf64KPool.Put(bufPtr)
++		_ = origBody.Close()
++		return &http.MaxBytesError{Limit: configuredMax}
++	}
++
++	encoding := c.Request.Header.Get("Content-Encoding")
++
++	// Fast path: full body fit within 256 KiB.
++	if int64(len(head)) <= firstCap {
++		middlewareCopyBuf64KPool.Put(bufPtr)
++		_ = origBody.Close()
++		c.Request.Body = io.NopCloser(bytes.NewReader(head))
++		if !hasZstdContentEncoding(encoding) {
++			info.Body = head
++			info.bodyHasStreamTrue = bytes.Contains(head, streamTruePatternSpaced) || bytes.Contains(head, streamTruePatternTight)
++			return nil
++		}
++		// Decode small zstd body; spill decoded output to disk if it legitimately exceeds 256 KiB
++		// (only aborting to intact raw wire body on decode error, configuredMax, or true bomb ratio).
++		captureSmallZstdRequestBody(head, encoding, info, configuredMax)
++		return nil
++	}
++
++	// Large body (> 256 KiB, up to 150+ MiB): spool losslessly to a seekable temp file.
++	rawSource, errSource := newRequestBodyFileSource(info)
++	if errSource != nil {
++		middlewareCopyBuf64KPool.Put(bufPtr)
++		c.Request.Body = struct {
++			io.Reader
++			io.Closer
++		}{
++			Reader: io.MultiReader(bytes.NewReader(head), origBody),
++			Closer: origBody,
++		}
++		return errSource
++	}
++	rawFile, errPart := rawSource.CreatePart("body")
++	if errPart != nil {
++		middlewareCopyBuf64KPool.Put(bufPtr)
++		_ = rawSource.Cleanup()
++		c.Request.Body = struct {
++			io.Reader
++			io.Closer
++		}{
++			Reader: io.MultiReader(bytes.NewReader(head), origBody),
++			Closer: origBody,
++		}
++		return errPart
++	}
++	rawPath := rawFile.Name()
++
++	bw := middlewareBufioWriter32KPool.Get().(*bufio.Writer)
++	bw.Reset(rawFile)
++
++	var streamScan streamTrueScanner
++	var totalBytes int64
++	if _, errW := bw.Write(head); errW != nil {
++		bw.Reset(io.Discard)
++		middlewareBufioWriter32KPool.Put(bw)
++		middlewareCopyBuf64KPool.Put(bufPtr)
++		_ = rawFile.Close()
++		_ = rawSource.Cleanup()
++		c.Request.Body = struct {
++			io.Reader
++			io.Closer
++		}{
++			Reader: io.MultiReader(bytes.NewReader(head), origBody),
++			Closer: origBody,
++		}
++		return errW
++	}
++	totalBytes = int64(len(head))
++	streamScan.Write(head)
++
++	for {
++		n, errR := origBody.Read(readBuf)
++		if n > 0 {
++			totalBytes += int64(n)
++			if configuredMax > 0 && totalBytes > configuredMax {
++				bw.Reset(io.Discard)
++				middlewareBufioWriter32KPool.Put(bw)
++				middlewareCopyBuf64KPool.Put(bufPtr)
++				_ = rawFile.Close()
++				_ = rawSource.Cleanup()
++				_ = origBody.Close()
++				return &http.MaxBytesError{Limit: configuredMax}
++			}
++			if _, errW := bw.Write(readBuf[:n]); errW != nil {
++				bw.Reset(io.Discard)
++				middlewareBufioWriter32KPool.Put(bw)
++				middlewareCopyBuf64KPool.Put(bufPtr)
++				_ = rawFile.Close()
++				_ = rawSource.Cleanup()
++				return errW
++			}
++			streamScan.Write(readBuf[:n])
++		}
++		if errR == io.EOF {
++			break
++		}
++		if errR != nil {
++			bw.Reset(io.Discard)
++			middlewareBufioWriter32KPool.Put(bw)
++			middlewareCopyBuf64KPool.Put(bufPtr)
++			_ = rawFile.Close()
++			_ = rawSource.Cleanup()
++			return errR
++		}
++	}
++
++	errFlush := bw.Flush()
++	bw.Reset(io.Discard)
++	middlewareBufioWriter32KPool.Put(bw)
++	middlewareCopyBuf64KPool.Put(bufPtr)
++	errClose := rawFile.Close()
++	_ = origBody.Close()
++	if errFlush != nil {
++		_ = rawSource.Cleanup()
++		return errFlush
++	}
++	if errClose != nil {
++		_ = rawSource.Cleanup()
++		return errClose
++	}
++
++	// Serve c.Request.Body directly from the seekable spooled temp file (zero RAM copy).
++	handlerFile, errReopen := os.Open(rawPath)
++	if errReopen != nil {
++		_ = rawSource.Cleanup()
++		return errReopen
++	}
++	c.Request.Body = handlerFile
++
++	if hasZstdContentEncoding(encoding) {
++		if decodedSource, decodedHasStream, ok := streamDecodeZstdFileToSource(rawPath, totalBytes, info, configuredMax); ok {
++			info.requestBodySource = decodedSource
++			info.extraBodySource = rawSource
++			info.bodyHasStreamTrue = decodedHasStream
++			return nil
++		}
++	}
++
++	info.requestBodySource = rawSource
++	info.bodyHasStreamTrue = streamScan.found
  	return nil
  }
  
 -func decodeCapturedRequestBodyForLogWithLimit(raw []byte, encoding string, limit int64) []byte {
++func captureSmallZstdRequestBody(raw []byte, encoding string, info *RequestInfo, configuredMax int64) {
++	if len(raw) == 0 {
++		info.Body = raw
++		return
++	}
++	// If there are multiple stacked zstd layers, fall back to bounded in-memory decode helper.
++	parts := strings.Split(encoding, ",")
++	zstdLayers := 0
++	for _, p := range parts {
++		enc := strings.ToLower(strings.TrimSpace(p))
++		if enc == "zstd" {
++			zstdLayers++
++		}
++	}
++	if zstdLayers != 1 {
++		limit := configuredMax
++		if limit <= 0 || limit > maxDeferredErrorRequestBodyBytes {
++			limit = maxDeferredErrorRequestBodyBytes
++		}
++		decoded := decodeCapturedRequestBodyForLogWithLimit(raw, encoding, limit, true)
++		info.Body = decoded
++		info.bodyHasStreamTrue = bytes.Contains(decoded, streamTruePatternSpaced) || bytes.Contains(decoded, streamTruePatternTight)
++		return
++	}
++
++	br := bytes.NewReader(raw)
++	decoder, _ := captureZstdDecoderPool.Get().(*zstd.Decoder)
++	var errDec error
++	if decoder != nil {
++		errDec = decoder.Reset(br)
++	} else {
++		decoder, errDec = zstd.NewReader(br, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxCapturedZstdWindowBytes))
++	}
++	if errDec != nil {
++		if decoder != nil {
++			_ = decoder.Reset(nil)
++			captureZstdDecoderPool.Put(decoder)
++		}
++		info.Body = raw
++		return
++	}
++	defer func() {
++		_ = decoder.Reset(nil)
++		captureZstdDecoderPool.Put(decoder)
++	}()
++
++	bufPtr := middlewareCopyBuf64KPool.Get().(*[]byte)
++	buf := *bufPtr
++	defer middlewareCopyBuf64KPool.Put(bufPtr)
++
++	var memOut bytes.Buffer
++	var decodedSource *logging.FileBodySource
++	var partFile *os.File
++	var bw *bufio.Writer
++	var streamScan streamTrueScanner
++	var totalDecoded int64
++	rawLen := int64(len(raw))
++
++	abortToRaw := func() {
++		if bw != nil {
++			bw.Reset(io.Discard)
++			middlewareBufioWriter32KPool.Put(bw)
++			bw = nil
++		}
++		if partFile != nil {
++			_ = partFile.Close()
++			partFile = nil
++		}
++		if decodedSource != nil {
++			_ = decodedSource.Cleanup()
++			decodedSource = nil
++		}
++		info.Body = raw
++	}
++
++	for {
++		n, errRead := decoder.Read(buf)
++		if n > 0 {
++			totalDecoded += int64(n)
++			if (configuredMax > 0 && totalDecoded > configuredMax) || isZstdBomb(totalDecoded, rawLen) {
++				abortToRaw()
++				return
++			}
++			streamScan.Write(buf[:n])
++			if decodedSource == nil && totalDecoded <= smallRequestBodyMemoryLimit {
++				memOut.Write(buf[:n])
++			} else {
++				if decodedSource == nil {
++					if info.bodyFactory == nil {
++						// Direct captureRequestInfo without a logger/Finalize lifecycle:
++						// keep reasonable legitimate expansions in RAM up to 32 MiB, or fall back to raw.
++						if totalDecoded > maxDeferredErrorRequestBodyBytes {
++							abortToRaw()
++							return
++						}
++						memOut.Write(buf[:n])
++					} else {
++						src, errSrc := info.bodyFactory.NewFileBodySource("request-body")
++						if errSrc != nil {
++							abortToRaw()
++							return
++						}
++						pf, errPf := src.CreatePart("decoded")
++						if errPf != nil {
++							_ = src.Cleanup()
++							abortToRaw()
++							return
++						}
++						decodedSource = src
++						partFile = pf
++						bw = middlewareBufioWriter32KPool.Get().(*bufio.Writer)
++						bw.Reset(partFile)
++						if memOut.Len() > 0 {
++							if _, errW := bw.Write(memOut.Bytes()); errW != nil {
++								abortToRaw()
++								return
++							}
++							memOut.Reset()
++						}
++						if _, errW := bw.Write(buf[:n]); errW != nil {
++							abortToRaw()
++							return
++						}
++					}
++				} else {
++					if _, errW := bw.Write(buf[:n]); errW != nil {
++						abortToRaw()
++						return
++					}
++				}
++			}
++		}
++		if errRead == io.EOF {
++			break
++		}
++		if errRead != nil {
++			abortToRaw()
++			return
++		}
++	}
++
++	if decodedSource != nil {
++		errFlush := bw.Flush()
++		bw.Reset(io.Discard)
++		middlewareBufioWriter32KPool.Put(bw)
++		bw = nil
++		errClose := partFile.Close()
++		partFile = nil
++		if errFlush != nil || errClose != nil {
++			_ = decodedSource.Cleanup()
++			info.Body = raw
++			return
++		}
++		info.requestBodySource = decodedSource
++		info.bodyHasStreamTrue = streamScan.found
++		return
++	}
++	info.Body = memOut.Bytes()
++	info.bodyHasStreamTrue = streamScan.found
++}
++
 +func decodeCapturedRequestBodyForLogWithLimit(raw []byte, encoding string, limit int64, preserveWireOnLimit ...bool) []byte {
  	if len(raw) == 0 || limit <= 0 {
  		return raw
  	}
-@@ -487,6 +487,10 @@ func decodeCapturedRequestBodyForLogWithLimit(raw []byte, encoding string, limit
+@@ -487,6 +1036,10 @@ func decodeCapturedRequestBodyForLogWithLimit(raw []byte, encoding string, limit
  			}
  			body = decoded
  			if truncated {
@@ -27,11 +637,61 @@ index 72c13855..f80b5ea7 100644
  				if len(body) > 0 && !bytes.HasSuffix(body, []byte("\n")) {
  					body = append(body, '\n')
  				}
+@@ -500,12 +1053,26 @@ func decodeCapturedRequestBodyForLogWithLimit(raw []byte, encoding string, limit
+ }
+ 
+ func decodeCapturedZstdRequestBodyWithLimit(raw []byte, limit int64) ([]byte, bool, error) {
+-	// One decoder goroutine and a bounded window: a frame that declares a larger window is not decoded (the raw bytes are logged).
+-	decoder, errNewReader := zstd.NewReader(bytes.NewReader(raw), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxCapturedZstdWindowBytes))
++	// One pooled decoder goroutine and a bounded window: a frame that declares a larger window is not decoded (the raw bytes are logged).
++	br := bytes.NewReader(raw)
++	decoder, _ := captureZstdDecoderPool.Get().(*zstd.Decoder)
++	var errNewReader error
++	if decoder != nil {
++		errNewReader = decoder.Reset(br)
++	} else {
++		decoder, errNewReader = zstd.NewReader(br, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxCapturedZstdWindowBytes))
++	}
+ 	if errNewReader != nil {
++		if decoder != nil {
++			_ = decoder.Reset(nil)
++			captureZstdDecoderPool.Put(decoder)
++		}
+ 		return nil, false, fmt.Errorf("failed to create zstd request decoder: %w", errNewReader)
+ 	}
+-	defer decoder.Close()
++	defer func() {
++		_ = decoder.Reset(nil)
++		captureZstdDecoderPool.Put(decoder)
++	}()
+ 
+ 	var reader io.Reader = decoder
+ 	if limit > 0 && limit < math.MaxInt64 {
 diff --git a/internal/api/middleware/request_logging_test.go b/internal/api/middleware/request_logging_test.go
-index f328c3c1..8d14de21 100644
+index f328c3c1..d1b23bfd 100644
 --- a/internal/api/middleware/request_logging_test.go
 +++ b/internal/api/middleware/request_logging_test.go
-@@ -897,26 +897,17 @@ func captureOf(t *testing.T, body []byte, limit int64) (captured, restored []byt
+@@ -2,9 +2,11 @@ package middleware
+ 
+ import (
+ 	"bytes"
++	"compress/gzip"
+ 	"context"
+ 	"encoding/hex"
+ 	"errors"
++	"fmt"
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptest"
+@@ -14,6 +16,7 @@ import (
+ 	"runtime"
+ 	"strings"
+ 	"sync"
++	"syscall"
+ 	"testing"
+ 	"time"
+ 
+@@ -897,26 +900,17 @@ func captureOf(t *testing.T, body []byte, limit int64) (captured, restored []byt
  	return info.Body, restored
  }
  
@@ -63,8 +723,588 @@ index f328c3c1..8d14de21 100644
  		}
  	}
  }
+@@ -1620,3 +1614,256 @@ func TestRequestLoggingMiddlewareIsolatesDeferredResponseAcrossStreamCancelAndGi
+ 		}
+ 	})
+ }
++
++func TestRequestLoggingMiddleware_40MiBStreamingRequestAndResponseLossless(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	logsDir := t.TempDir()
++	logger := logging.NewFileRequestLogger(true, logsDir, "", 10)
++
++	const bodySize = 40 << 20 // 40 MiB (> 32 MiB former cap)
++	prefix := []byte(`{"model":"claude-opus-5-6","stream":true,"payload":"`)
++	suffix := []byte(`","tail_marker":"END_OF_40MIB_BODY"}`)
++	fillLen := bodySize - len(prefix) - len(suffix)
++
++	// Stream body without materializing 40 MiB twice upfront.
++	makeBodyReader := func() io.Reader {
++		return io.MultiReader(
++			bytes.NewReader(prefix),
++			io.LimitReader(repeatingByteReader{'A'}, int64(fillLen)),
++			bytes.NewReader(suffix),
++		)
++	}
++
++	var handlerReadLen int64
++	var handlerSawTail bool
++	router := gin.New()
++	router.Use(RequestLoggingMiddleware(logger))
++	router.POST("/v1/messages", func(c *gin.Context) {
++		CaptureAuthenticatedRequestBody(c)
++		if c.IsAborted() {
++			return
++		}
++		buf := make([]byte, 64<<10)
++		var last [64]byte
++		for {
++			n, err := c.Request.Body.Read(buf)
++			if n > 0 {
++				handlerReadLen += int64(n)
++				if n >= len(last) {
++					copy(last[:], buf[n-len(last):n])
++				} else {
++					copy(last[:], last[n:])
++					copy(last[len(last)-n:], buf[:n])
++				}
++			}
++			if err == io.EOF {
++				break
++			}
++			if err != nil {
++				t.Errorf("handler body read: %v", err)
++				return
++			}
++		}
++		handlerSawTail = bytes.Contains(last[:], []byte("END_OF_40MIB_BODY"))
++		c.Header("Content-Type", "text/event-stream")
++		c.Status(http.StatusOK)
++		// Stage header after c.Status() and before first Write() to verify 2D fix.
++		c.Header("X-Staged-After-Status", "captured-ok")
++		_, _ = c.Writer.Write([]byte("data: {\"ok\":true}\n\n"))
++	})
++
++	req := httptest.NewRequest(http.MethodPost, "/v1/messages", makeBodyReader())
++	req.Header.Set("Content-Type", "application/json")
++	rec := httptest.NewRecorder()
++	router.ServeHTTP(rec, req)
++
++	if rec.Code != http.StatusOK {
++		t.Fatalf("status = %d, want 200 (must not return 413 on 40 MiB body)", rec.Code)
++	}
++	if handlerReadLen != bodySize || !handlerSawTail {
++		t.Fatalf("handler read %d bytes (sawTail=%v), want %d bytes with tail marker", handlerReadLen, handlerSawTail, bodySize)
++	}
++
++	entries, err := os.ReadDir(logsDir)
++	if err != nil {
++		t.Fatalf("ReadDir: %v", err)
++	}
++	if len(entries) != 1 {
++		t.Fatalf("expected 1 published trace file (no leaked temp dirs), got %d: %+v", len(entries), entries)
++	}
++	logPath := filepath.Join(logsDir, entries[0].Name())
++	info, err := os.Stat(logPath)
++	if err != nil {
++		t.Fatalf("Stat(%s): %v", logPath, err)
++	}
++	if info.Size() < bodySize {
++		t.Fatalf("trace file size = %d, want >= %d (zero 32 MiB truncation)", info.Size(), bodySize)
++	}
++	// Check header, tail marker, absence of truncation marker, and staged response header.
++	f, err := os.Open(logPath)
++	if err != nil {
++		t.Fatalf("Open: %v", err)
++	}
++	defer f.Close()
++	head := make([]byte, 4096)
++	hn, _ := f.Read(head)
++	if !bytes.Contains(head[:hn], []byte("PoolPilot Trace: atomic-v1")) {
++		t.Fatalf("missing atomic-v1 marker in trace head")
++	}
++	tailBuf := make([]byte, 4096)
++	_, _ = f.Seek(-4096, io.SeekEnd)
++	tn, _ := f.Read(tailBuf)
++	tailStr := string(tailBuf[:tn])
++	if !strings.Contains(tailStr, "END_OF_40MIB_BODY") {
++		t.Fatalf("40 MiB request body tail marker missing from trace:\n%s", tailStr)
++	}
++	if strings.Contains(tailStr, "[REQUEST BODY CAPTURE TRUNCATED]") {
++		t.Fatalf("unexpected truncation marker in trace:\n%s", tailStr)
++	}
++	if !strings.Contains(tailStr, "X-Staged-After-Status: captured-ok") {
++		t.Fatalf("header staged after WriteHeader missing from trace:\n%s", tailStr)
++	}
++}
++
++func TestRequestLoggingMiddleware_40MiBCompressedResponseNotTruncated(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	logsDir := t.TempDir()
++	logger := logging.NewFileRequestLogger(true, logsDir, "", 10)
++
++	// Build a 40 MiB non-bomb compressed JSON payload (ratio ~20:1, well below 100:1 bomb guard).
++	const respSize = 40 << 20
++	var compressed bytes.Buffer
++	gw, err := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pattern := make([]byte, 64<<10)
++	for i := range pattern {
++		pattern[i] = byte('a' + (i*31+i/257)%26)
++	}
++	_, _ = gw.Write([]byte(`{"data":"`))
++	rem := respSize - 64
++	for rem > 0 {
++		n := len(pattern)
++		if rem < n {
++			n = rem
++		}
++		_, _ = gw.Write(pattern[:n])
++		rem -= n
++	}
++	_, _ = gw.Write([]byte(`","end":"RESP_TAIL_40MIB"}`))
++	if err := gw.Close(); err != nil {
++		t.Fatal(err)
++	}
++
++	router := gin.New()
++	router.Use(RequestLoggingMiddleware(logger))
++	router.POST("/v1/responses", func(c *gin.Context) {
++		c.Header("Content-Type", "application/json")
++		c.Header("Content-Encoding", "gzip")
++		c.Status(http.StatusOK)
++		_, _ = c.Writer.Write(compressed.Bytes())
++	})
++
++	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-sol"}`))
++	rec := httptest.NewRecorder()
++	router.ServeHTTP(rec, req)
++
++	entries, err := os.ReadDir(logsDir)
++	if err != nil || len(entries) != 1 {
++		t.Fatalf("expected 1 log file, got %d (err=%v)", len(entries), err)
++	}
++	logPath := filepath.Join(logsDir, entries[0].Name())
++	fi, err := os.Stat(logPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if fi.Size() < respSize {
++		t.Fatalf("decompressed response trace size = %d, want >= %d (zero 32 MiB truncation)", fi.Size(), respSize)
++	}
++	f, err := os.Open(logPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer f.Close()
++	_, _ = f.Seek(-256, io.SeekEnd)
++	tail := make([]byte, 256)
++	n, _ := f.Read(tail)
++	if !bytes.Contains(tail[:n], []byte("RESP_TAIL_40MIB")) {
++		t.Fatalf("missing 40 MiB response tail marker: %q", string(tail[:n]))
++	}
++}
++
++func TestSweepOrphanedLogTempsRespectsLivePIDAndLegacyAge(t *testing.T) {
++	logsDir := t.TempDir()
++
++	// Own PID temp must NOT be swept.
++	ownFile := filepath.Join(logsDir, fmt.Sprintf("request-body-p%d-live.tmp", os.Getpid()))
++	if err := os.WriteFile(ownFile, []byte("live"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	// Simulated live peer holding flock on .poolpilot-live-999998.lock must NOT be swept.
++	peerPID := 999998
++	peerLockPath := filepath.Join(os.TempDir(), fmt.Sprintf(".poolpilot-live-%d.lock", peerPID))
++	peerLock, err := os.OpenFile(peerLockPath, os.O_CREATE|os.O_RDWR, 0600)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() {
++		_ = peerLock.Close()
++		_ = os.Remove(peerLockPath)
++	}()
++	if err := syscall.Flock(int(peerLock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
++		t.Fatal(err)
++	}
++	peerDir := filepath.Join(logsDir, fmt.Sprintf("request-log-parts-websocket-timeline-p%d-abc", peerPID))
++	if err := os.MkdirAll(peerDir, 0700); err != nil {
++		t.Fatal(err)
++	}
++
++	// Dead PID temp MUST be swept.
++	deadFile := filepath.Join(logsDir, "request-body-p999997-dead.tmp")
++	if err := os.WriteFile(deadFile, []byte("dead"), 0600); err != nil {
++		t.Fatal(err)
++	}
++
++	// Fresh legacy PID-less temp (<1h old) must NOT be swept.
++	freshLegacy := filepath.Join(logsDir, "request-body-legacy-fresh.tmp")
++	if err := os.WriteFile(freshLegacy, []byte("fresh"), 0600); err != nil {
++		t.Fatal(err)
++	}
++
++	// Old legacy PID-less temp (>1h old) MUST be swept.
++	oldLegacy := filepath.Join(logsDir, "request-body-legacy-old.tmp")
++	if err := os.WriteFile(oldLegacy, []byte("old"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	twoHoursAgo := time.Now().Add(-2 * time.Hour)
++	if err := os.Chtimes(oldLegacy, twoHoursAgo, twoHoursAgo); err != nil {
++		t.Fatal(err)
++	}
++
++	removed := logging.SweepOrphanedLogTemps(logsDir)
++	if removed != 2 {
++		t.Fatalf("SweepOrphanedLogTemps removed %d entries, want 2", removed)
++	}
++	for _, mustExist := range []string{ownFile, peerDir, freshLegacy} {
++		if _, err := os.Stat(mustExist); err != nil {
++			t.Fatalf("live/fresh path %s was wrongly swept: %v", mustExist, err)
++		}
++	}
++	for _, mustBeGone := range []string{deadFile, oldLegacy} {
++		if _, err := os.Stat(mustBeGone); !os.IsNotExist(err) {
++			t.Fatalf("dead/stale path %s was not swept", mustBeGone)
++		}
++	}
++}
++
++type repeatingByteReader struct{ b byte }
++
++func (r repeatingByteReader) Read(p []byte) (int, error) {
++	for i := range p {
++		p[i] = r.b
++	}
++	return len(p), nil
++}
+diff --git a/internal/api/middleware/response_writer.go b/internal/api/middleware/response_writer.go
+index c540cd9e..b6d71f81 100644
+--- a/internal/api/middleware/response_writer.go
++++ b/internal/api/middleware/response_writer.go
+@@ -30,12 +30,25 @@ type RequestInfo struct {
+ 	URL                 string                      // URL is the request URL.
+ 	Method              string                      // Method is the HTTP method (e.g., GET or POST).
+ 	Headers             map[string][]string         // Headers contains the request headers.
+-	Body                []byte                      // Body is the raw request body.
++	Body                []byte                      // Body is the raw request body (for <=256 KiB bodies).
+ 	RequestID           string                      // RequestID is the unique identifier for the request.
+ 	Timestamp           time.Time                   // Timestamp is when the request was received.
++	bodyFactory         fileBodySourceFactory       // bodyFactory creates spooled temp files inside logsDir.
++	requestBodySource   *logging.FileBodySource     // requestBodySource holds file-backed >256 KiB request bodies without truncation.
++	extraBodySource     *logging.FileBodySource     // extraBodySource holds raw wire spool file when requestBodySource holds decoded zstd output.
++	bodyHasStreamTrue   bool                        // bodyHasStreamTrue records `"stream": true` detected during spooling.
+ 	deferredBodyCapture *deferredRequestBodyCapture // deferredBodyCapture spools large error-only request bodies.
+ }
+ 
++func (info *RequestInfo) cleanupBodySources() {
++	if info == nil {
++		return
++	}
++	cleanupFileBodySources(info.requestBodySource, info.extraBodySource)
++	info.requestBodySource = nil
++	info.extraBodySource = nil
++}
++
+ // ResponseWriterWrapper wraps the standard gin.ResponseWriter to intercept and log response data.
+ // It is designed to handle both standard and streaming responses, ensuring that logging operations do not block the client response.
+ type ResponseWriterWrapper struct {
+@@ -50,6 +63,7 @@ type ResponseWriterWrapper struct {
+ 	ginContext          *gin.Context                // ginContext holds the Gin request context for mid-stream error inspection.
+ 	statusCode          int                         // statusCode stores the HTTP status code of the response.
+ 	headers             map[string][]string         // headers stores the response headers.
++	headersCaptured     bool                        // headersCaptured avoids cloning response headers on every streaming Write.
+ 	logOnErrorOnly      bool                        // logOnErrorOnly enables logging only when an error response is detected.
+ 	deferredAPICapture  *logging.DeferredAPICapture // deferredAPICapture retains bounded upstream request/response attempts for error logs.
+ 	hijacked            bool                        // hijacked reports whether the underlying connection was hijacked.
+@@ -108,16 +122,12 @@ func (w *ResponseWriterWrapper) Write(data []byte) (int, error) {
+ 	n, err := w.ResponseWriter.Write(data)
+ 
+ 	// THEN: Handle logging based on response type
+-	if w.isStreaming && w.chunkChannel != nil {
++	if w.isStreaming && w.streamWriter != nil {
+ 		// Capture TTFB on first chunk (synchronous, before async channel send)
+ 		if w.firstChunkTimestamp.IsZero() {
+ 			w.firstChunkTimestamp = time.Now()
+ 		}
+-		// For streaming responses: Send to async logging channel (non-blocking)
+-		select {
+-		case w.chunkChannel <- append([]byte(nil), data...): // Non-blocking send with copy
+-		default: // Channel full, skip logging to avoid blocking
+-		}
++		w.streamWriter.WriteChunkAsync(data)
+ 		return n, err
+ 	}
+ 
+@@ -149,7 +159,7 @@ func (w *ResponseWriterWrapper) hasUnconsumedRequestBody() bool {
+ 	if w == nil || w.requestInfo == nil {
+ 		return false
+ 	}
+-	if len(w.requestInfo.Body) > 0 {
++	if len(w.requestInfo.Body) > 0 || w.requestInfo.requestBodySource != nil {
+ 		return false
+ 	}
+ 	if w.requestInfo.deferredBodyCapture != nil {
+@@ -196,15 +206,12 @@ func (w *ResponseWriterWrapper) WriteString(data string) (int, error) {
+ 	n, err := w.ResponseWriter.WriteString(data)
+ 
+ 	// THEN: Capture for logging
+-	if w.isStreaming && w.chunkChannel != nil {
++	if w.isStreaming && w.streamWriter != nil {
+ 		// Capture TTFB on first chunk (synchronous, before async channel send)
+ 		if w.firstChunkTimestamp.IsZero() {
+ 			w.firstChunkTimestamp = time.Now()
+ 		}
+-		select {
+-		case w.chunkChannel <- []byte(data):
+-		default:
+-		}
++		w.streamWriter.WriteChunkAsync([]byte(data))
+ 		return n, err
+ 	}
+ 
+@@ -240,22 +247,54 @@ func (w *ResponseWriterWrapper) WriteHeader(statusCode int) {
+ 			if !w.panicked && isUnroutedNotFound(w.ginContext, statusCode, extractAPIResponseErrors(w.ginContext)) {
+ 				w.isStreaming = false
+ 			} else {
+-				streamWriter, err := w.logger.LogStreamingRequest(
+-					w.requestInfo.URL,
+-					w.requestInfo.Method,
+-					w.requestInfo.Headers,
+-					w.currentCapturedRequestBody(),
+-					w.requestInfo.RequestID,
+-				)
++				var streamWriter logging.StreamingLogWriter
++				var err error
++				var transferredSource *logging.FileBodySource
++				if w.requestInfo != nil && w.requestInfo.requestBodySource != nil {
++					if srcLogger, ok := w.logger.(interface {
++						LogStreamingRequestWithSource(string, string, map[string][]string, []byte, *logging.FileBodySource, string) (logging.StreamingLogWriter, error)
++					}); ok {
++						transferredSource = w.requestInfo.requestBodySource
++						streamWriter, err = srcLogger.LogStreamingRequestWithSource(
++							w.requestInfo.URL,
++							w.requestInfo.Method,
++							w.requestInfo.Headers,
++							nil,
++							transferredSource,
++							w.requestInfo.RequestID,
++						)
++					} else {
++						bodyBytes, errRead := w.requestInfo.requestBodySource.Bytes()
++						if errRead == nil {
++							streamWriter, err = w.logger.LogStreamingRequest(
++								w.requestInfo.URL,
++								w.requestInfo.Method,
++								w.requestInfo.Headers,
++								bodyBytes,
++								w.requestInfo.RequestID,
++							)
++						} else {
++							err = errRead
++						}
++					}
++				} else {
++					streamWriter, err = w.logger.LogStreamingRequest(
++						w.requestInfo.URL,
++						w.requestInfo.Method,
++						w.requestInfo.Headers,
++						w.currentCapturedRequestBody(),
++						w.requestInfo.RequestID,
++					)
++				}
+ 				if err == nil {
+-					chunkChan := make(chan []byte, 100) // Buffered channel for async writes
+-					doneChan := make(chan struct{})
+ 					w.streamWriter = streamWriter
+-					w.chunkChannel = chunkChan
+-					w.streamDone = doneChan
+-
+-					// Start async chunk processor with captured locals so Finalize clearing fields cannot race.
+-					go w.processStreamingChunks(doneChan, chunkChan, streamWriter)
++					// Release request body bytes/ownership now that the streaming logger owns them.
++					if w.requestInfo != nil {
++						w.requestInfo.Body = nil
++						if transferredSource != nil {
++							w.requestInfo.requestBodySource = nil
++						}
++					}
+ 
+ 					// Write status immediately
+ 					_ = streamWriter.WriteStatus(statusCode, w.headers)
+@@ -268,31 +307,43 @@ func (w *ResponseWriterWrapper) WriteHeader(statusCode int) {
+ 
+ 	// Call original WriteHeader
+ 	w.ResponseWriter.WriteHeader(statusCode)
++	if w.ResponseWriter.Written() {
++		w.headersCaptured = true
++	}
+ }
+ 
+-// ensureHeadersCaptured is a helper function to make sure response headers are captured.
+-// It is safe to call this method multiple times; it will always refresh the headers
+-// with the latest state from the underlying ResponseWriter.
++// ensureHeadersCaptured captures response headers once when the first write commits headers.
+ func (w *ResponseWriterWrapper) ensureHeadersCaptured() {
+-	// Always capture the current headers to ensure we have the latest state
++	if w.headersCaptured {
++		return
++	}
+ 	w.captureCurrentHeaders()
++	w.headersCaptured = true
++	if w.isStreaming && w.streamWriter != nil {
++		_ = w.streamWriter.WriteStatus(w.effectiveStatusCode(), w.headers)
++	}
+ }
+ 
+ // captureCurrentHeaders reads all headers from the underlying ResponseWriter and stores them
+ // in the wrapper's headers map. It creates copies of the header values to prevent race conditions.
+ func (w *ResponseWriterWrapper) captureCurrentHeaders() {
+-	// Initialize headers map if needed
++	current := w.ResponseWriter.Header()
+ 	if w.headers == nil {
+-		w.headers = make(map[string][]string)
++		w.headers = make(map[string][]string, len(current))
++	} else {
++		clear(w.headers)
+ 	}
+ 
+ 	// Capture all current headers from the underlying ResponseWriter
+-	for key, values := range w.ResponseWriter.Header() {
++	for key, values := range current {
+ 		// Make a copy of the values slice to avoid reference issues
+ 		headerValues := make([]string, len(values))
+ 		copy(headerValues, values)
+ 		w.headers[key] = headerValues
+ 	}
++	if w.ResponseWriter.Written() {
++		w.headersCaptured = true
++	}
+ }
+ 
+ // detectStreaming determines if a response should be treated as a streaming response.
+@@ -311,9 +362,15 @@ func (w *ResponseWriterWrapper) detectStreaming(contentType string) bool {
+ 	}
+ 
+ 	// Only fall back to request payload hints when Content-Type is not set yet.
++	if w.requestInfo != nil && w.requestInfo.bodyHasStreamTrue {
++		return true
++	}
++	if w.requestInfo != nil && w.requestInfo.requestBodySource != nil {
++		return false
++	}
+ 	if body := w.currentCapturedRequestBody(); len(body) > 0 {
+-		return bytes.Contains(body, []byte(`"stream": true`)) ||
+-			bytes.Contains(body, []byte(`"stream":true`))
++		return bytes.Contains(body, streamTruePatternSpaced) ||
++			bytes.Contains(body, streamTruePatternTight)
+ 	}
+ 
+ 	return false
+@@ -371,8 +428,11 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
+ 		return nil
+ 	}
+ 	w.finalized = true
+-	if w.requestInfo != nil && w.requestInfo.deferredBodyCapture != nil {
+-		defer w.requestInfo.deferredBodyCapture.Cleanup()
++	if w.requestInfo != nil {
++		defer w.requestInfo.cleanupBodySources()
++		if w.requestInfo.deferredBodyCapture != nil {
++			defer w.requestInfo.deferredBodyCapture.Cleanup()
++		}
+ 	}
+ 	defer w.closeDeferredAPICapture(c)
+ 	if w.logger == nil {
+@@ -500,11 +560,12 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
+ 			apiResponse = deferredResponse
+ 		}
+ 	}
+-	return w.logRequest(w.extractRequestBody(c), finalStatusCode, w.cloneHeaders(), w.extractResponseBody(c), w.extractWebsocketTimeline(c), websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, w.extractAPIWebsocketTimeline(c), apiWebsocketTimelineSource, w.extractAPIResponseTimestamp(c), slicesAPIResponseError, forceLog)
++	reqBody, reqBodySource := w.extractRequestBodyAndSource(c)
++	return w.logRequest(reqBody, reqBodySource, finalStatusCode, w.cloneHeaders(), w.extractResponseBody(c), w.extractWebsocketTimeline(c), websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, w.extractAPIWebsocketTimeline(c), apiWebsocketTimelineSource, w.extractAPIResponseTimestamp(c), slicesAPIResponseError, forceLog)
+ }
+ 
+ func (w *ResponseWriterWrapper) cloneHeaders() map[string][]string {
+-	w.ensureHeadersCaptured()
++	w.captureCurrentHeaders()
+ 
+ 	finalHeaders := make(map[string][]string, len(w.headers))
+ 	for key, values := range w.headers {
+@@ -640,6 +701,18 @@ func (w *ResponseWriterWrapper) extractAPIResponseTimestamp(c *gin.Context) time
+ 	return time.Time{}
+ }
+ 
++func (w *ResponseWriterWrapper) extractRequestBodyAndSource(c *gin.Context) ([]byte, *logging.FileBodySource) {
++	if body := extractBodyOverride(c, requestBodyOverrideContextKey); len(body) > 0 {
++		return body, nil
++	}
++	if w.requestInfo != nil && w.requestInfo.requestBodySource != nil {
++		src := w.requestInfo.requestBodySource
++		w.requestInfo.requestBodySource = nil
++		return nil, src
++	}
++	return w.extractRequestBody(c), nil
++}
++
+ func (w *ResponseWriterWrapper) extractRequestBody(c *gin.Context) []byte {
+ 	if body := extractBodyOverride(c, requestBodyOverrideContextKey); len(body) > 0 {
+ 		return body
+@@ -729,12 +802,49 @@ func extractBodyOverride(c *gin.Context, key string) []byte {
+ 	return nil
+ }
+ 
+-func (w *ResponseWriterWrapper) logRequest(requestBody []byte, statusCode int, headers map[string][]string, body, websocketTimeline []byte, websocketTimelineSource *logging.FileBodySource, apiRequestBody []byte, apiRequestSource *logging.FileBodySource, apiResponseBody []byte, apiResponseSource *logging.FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *logging.FileBodySource, apiResponseTimestamp time.Time, apiResponseErrors []*interfaces.ErrorMessage, forceLog bool) error {
++func (w *ResponseWriterWrapper) logRequest(requestBody []byte, requestBodySource *logging.FileBodySource, statusCode int, headers map[string][]string, body, websocketTimeline []byte, websocketTimelineSource *logging.FileBodySource, apiRequestBody []byte, apiRequestSource *logging.FileBodySource, apiResponseBody []byte, apiResponseSource *logging.FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *logging.FileBodySource, apiResponseTimestamp time.Time, apiResponseErrors []*interfaces.ErrorMessage, forceLog bool) error {
+ 	if w.requestInfo == nil {
+-		cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
++		cleanupFileBodySources(requestBodySource, websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
+ 		return nil
+ 	}
+ 
++	if loggerWithAllBodySources, ok := w.logger.(interface {
++		LogRequestWithAllBodySources(string, string, map[string][]string, []byte, *logging.FileBodySource, int, map[string][]string, []byte, []byte, *logging.FileBodySource, []byte, *logging.FileBodySource, []byte, *logging.FileBodySource, []byte, *logging.FileBodySource, []*interfaces.ErrorMessage, bool, string, time.Time, time.Time) error
++	}); ok {
++		return loggerWithAllBodySources.LogRequestWithAllBodySources(
++			w.requestInfo.URL,
++			w.requestInfo.Method,
++			w.requestInfo.Headers,
++			requestBody,
++			requestBodySource,
++			statusCode,
++			headers,
++			body,
++			websocketTimeline,
++			websocketTimelineSource,
++			apiRequestBody,
++			apiRequestSource,
++			apiResponseBody,
++			apiResponseSource,
++			apiWebsocketTimeline,
++			apiWebsocketTimelineSource,
++			apiResponseErrors,
++			forceLog,
++			w.requestInfo.RequestID,
++			w.requestInfo.Timestamp,
++			apiResponseTimestamp,
++		)
++	}
++
++	if requestBodySource != nil {
++		var errMergeReq error
++		requestBody, errMergeReq = mergeFileBodySource(requestBody, requestBodySource)
++		if errMergeReq != nil {
++			cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
++			return errMergeReq
++		}
++	}
++
+ 	if loggerWithAllSources, ok := w.logger.(interface {
+ 		LogRequestWithOptionsAndAllSources(string, string, map[string][]string, []byte, int, map[string][]string, []byte, []byte, *logging.FileBodySource, []byte, *logging.FileBodySource, []byte, *logging.FileBodySource, []byte, *logging.FileBodySource, []*interfaces.ErrorMessage, bool, string, time.Time, time.Time) error
+ 	}); ok {
 diff --git a/internal/logging/request_logger.go b/internal/logging/request_logger.go
-index cdc56790..cf46b873 100644
+index cdc56790..8d18e603 100644
 --- a/internal/logging/request_logger.go
 +++ b/internal/logging/request_logger.go
 @@ -73,7 +73,7 @@ type RequestLogger interface {
@@ -76,11 +1316,674 @@ index cdc56790..cf46b873 100644
  	//
  	// Parameters:
  	//   - chunk: The response chunk to write
+@@ -169,6 +169,7 @@ func NewFileRequestLogger(enabled bool, logsDir string, configDir string, errorL
+ 			logsDir = filepath.Join(configDir, logsDir)
+ 		}
+ 	}
++	sweepOrphanedLogTempsOnce(logsDir)
+ 	return &FileRequestLogger{
+ 		enabled:           enabled,
+ 		logsDir:           logsDir,
+diff --git a/internal/logging/request_logger_body_source.go b/internal/logging/request_logger_body_source.go
+index c7ea8871..bf098a72 100644
+--- a/internal/logging/request_logger_body_source.go
++++ b/internal/logging/request_logger_body_source.go
+@@ -1,39 +1,325 @@
+ package logging
+ 
+ import (
++	"bufio"
+ 	"bytes"
+ 	"fmt"
+ 	"io"
+ 	"os"
++	"path/filepath"
++	"strconv"
+ 	"strings"
+ 	"sync"
++	"syscall"
++	"time"
+ 
+ 	log "github.com/sirupsen/logrus"
+ )
+ 
+-// FileBodySource stores large log sections as ordered temp-file parts.
++const (
++	bodySourceBufSize         = 32 << 10 // 32 KiB pooled bufio.Writer
++	copyBufSize               = 64 << 10 // 64 KiB pooled io.CopyBuffer
++	legacyOrphanSweepMinAge   = time.Hour
++	liveLockFilePrefix        = ".poolpilot-live-"
++	liveLockFileSuffix        = ".lock"
++)
++
++var (
++	bufioWriter32KPool = sync.Pool{
++		New: func() any { return bufio.NewWriterSize(io.Discard, bodySourceBufSize) },
++	}
++	bufioWriter64KPool = sync.Pool{
++		New: func() any { return bufio.NewWriterSize(io.Discard, copyBufSize) },
++	}
++	copyBuf64KPool = sync.Pool{
++		New: func() any {
++			b := make([]byte, copyBufSize)
++			return &b
++		},
++	}
++	stagingBuf32KPool = sync.Pool{
++		New: func() any {
++			b := make([]byte, 0, bodySourceBufSize)
++			return &b
++		},
++	}
++
++	// activeLogTempPaths tracks temp files and directories currently owned by this process
++	// so startup orphan sweeps never remove live paths.
++	activeLogTempPaths sync.Map
++	sweptLogDirs       sync.Map
++	liveLockOnce       sync.Once
++	liveLockFile       *os.File
++)
++
++func pidTempSegment() string {
++	return fmt.Sprintf("p%d-", os.Getpid())
++}
++
++func liveLockPathForPID(pid int) string {
++	return filepath.Join(os.TempDir(), fmt.Sprintf("%s%d%s", liveLockFilePrefix, pid, liveLockFileSuffix))
++}
++
++// ensureProcessLogDirLock acquires a single process-wide exclusive non-blocking flock on
++// <tmpdir>/.poolpilot-live-<pid>.lock and holds the fd open for the process lifetime so
++// overlapping proxy processes never sweep each other's active temps while keeping logsDir
++// free of extraneous lock files.
++func ensureProcessLogDirLock(_ string) {
++	liveLockOnce.Do(func() {
++		lockPath := liveLockPathForPID(os.Getpid())
++		f, errOpen := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
++		if errOpen != nil {
++			return
++		}
++		if errFlock := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); errFlock != nil {
++			_ = f.Close()
++			return
++		}
++		liveLockFile = f
++	})
++}
++
++func registerActiveLogTemp(path string) {
++	if path != "" {
++		activeLogTempPaths.Store(filepath.Clean(path), struct{}{})
++	}
++}
++
++func unregisterActiveLogTemp(path string) {
++	if path != "" {
++		activeLogTempPaths.Delete(filepath.Clean(path))
++	}
++}
++
++func isActiveLogTemp(path string) bool {
++	if path == "" {
++		return false
++	}
++	_, ok := activeLogTempPaths.Load(filepath.Clean(path))
++	return ok
++}
++
++func isOrphanedLogTempName(name string) bool {
++	return strings.HasPrefix(name, "request-log-parts-") ||
++		(strings.HasPrefix(name, ".poolpilot-trace-") && strings.HasSuffix(name, ".tmp")) ||
++		(strings.HasPrefix(name, "request-body-") && strings.HasSuffix(name, ".tmp")) ||
++		(strings.HasPrefix(name, "response-body-") && strings.HasSuffix(name, ".tmp")) ||
++		(strings.HasPrefix(name, liveLockFilePrefix) && strings.HasSuffix(name, liveLockFileSuffix))
++}
++
++// extractLogTempOwnerPID extracts the owning PID from a PID-tagged temp name
++// such as "request-log-parts-api-request-p12345-xyz", ".poolpilot-trace-p12345-xyz.tmp",
++// "request-body-p12345-xyz.tmp", "response-body-p12345-xyz.tmp", or
++// ".poolpilot-live-12345.lock". Returns (0, false) for legacy PID-less names.
++func extractLogTempOwnerPID(name string) (int, bool) {
++	if strings.HasPrefix(name, liveLockFilePrefix) && strings.HasSuffix(name, liveLockFileSuffix) {
++		raw := strings.TrimSuffix(strings.TrimPrefix(name, liveLockFilePrefix), liveLockFileSuffix)
++		if pid, err := strconv.Atoi(raw); err == nil && pid > 0 {
++			return pid, true
++		}
++		return 0, false
++	}
++	// Search for "-p<digits>-" inside the name.
++	rest := name
++	for {
++		idx := strings.Index(rest, "-p")
++		if idx < 0 {
++			return 0, false
++		}
++		after := rest[idx+2:]
++		digits := 0
++		for digits < len(after) && after[digits] >= '0' && after[digits] <= '9' {
++			digits++
++		}
++		if digits > 0 && digits < len(after) && after[digits] == '-' {
++			if pid, err := strconv.Atoi(after[:digits]); err == nil && pid > 0 {
++				return pid, true
++			}
++		}
++		rest = after
++	}
++}
++
++// isLogTempOwnerAlive checks whether the process owning pid in logsDir is still active.
++// It checks the process's exclusive flock on .poolpilot-live-<pid>.lock (in logsDir or
++// os.TempDir()) first, then falls back to kill(pid, 0) if no lock file exists.
++func isLogTempOwnerAlive(logsDir string, pid int) bool {
++	if pid <= 0 {
++		return false
++	}
++	if pid == os.Getpid() {
++		return true
++	}
++	for _, lockPath := range []string{
++		filepath.Join(logsDir, fmt.Sprintf("%s%d%s", liveLockFilePrefix, pid, liveLockFileSuffix)),
++		liveLockPathForPID(pid),
++	} {
++		if f, errOpen := os.OpenFile(lockPath, os.O_RDWR, 0600); errOpen == nil {
++			errFlock := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
++			if errFlock != nil {
++				_ = f.Close()
++				if errFlock == syscall.EWOULDBLOCK || errFlock == syscall.EAGAIN {
++					return true
++				}
++				return isProcessAlive(pid)
++			}
++			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
++			_ = f.Close()
++			_ = os.Remove(lockPath)
++			// Lock file exists and is unlocked: original owner died (even if PID was recycled).
++			return false
++		}
++	}
++	return isProcessAlive(pid)
++}
++
++func isProcessAlive(pid int) bool {
++	if pid <= 0 {
++		return false
++	}
++	err := syscall.Kill(pid, 0)
++	return err == nil || err == syscall.EPERM
++}
++
++func shouldSweepOrphanEntry(logsDir string, entry os.DirEntry, now time.Time) bool {
++	name := entry.Name()
++	if !isOrphanedLogTempName(name) {
++		return false
++	}
++	full := filepath.Join(logsDir, name)
++	if isActiveLogTemp(full) {
++		return false
++	}
++	if pid, hasPID := extractLogTempOwnerPID(name); hasPID {
++		return !isLogTempOwnerAlive(logsDir, pid)
++	}
++	// Legacy PID-less temp entries: only sweep once older than the safe idle threshold.
++	info, errInfo := entry.Info()
++	if errInfo != nil {
++		return false
++	}
++	return now.Sub(info.ModTime()) >= legacyOrphanSweepMinAge
++}
++
++// SweepOrphanedLogTemps removes leftover temp files and request-log-parts-* directories
++// abandoned by dead proxy processes while leaving live overlapping processes untouched.
++func SweepOrphanedLogTemps(logsDir string) int {
++	logsDir = strings.TrimSpace(logsDir)
++	if logsDir == "" {
++		return 0
++	}
++	clean := filepath.Clean(logsDir)
++	ensureProcessLogDirLock(clean)
++	entries, err := os.ReadDir(clean)
++	if err != nil {
++		return 0
++	}
++	now := time.Now()
++	removed := 0
++	for _, entry := range entries {
++		if !shouldSweepOrphanEntry(clean, entry, now) {
++			continue
++		}
++		full := filepath.Join(clean, entry.Name())
++		if entry.IsDir() {
++			if errRm := os.RemoveAll(full); errRm == nil {
++				removed++
++			}
++		} else {
++			if errRm := os.Remove(full); errRm == nil {
++				removed++
++			}
++		}
++	}
++	return removed
++}
++
++func sweepOrphanedLogTempsOnce(logsDir string) {
++	logsDir = strings.TrimSpace(logsDir)
++	if logsDir == "" {
++		return
++	}
++	clean := filepath.Clean(logsDir)
++	if _, already := sweptLogDirs.LoadOrStore(clean, struct{}{}); already {
++		return
++	}
++	ensureProcessLogDirLock(clean)
++	entries, err := os.ReadDir(clean)
++	if err != nil || len(entries) == 0 {
++		return
++	}
++	now := time.Now()
++	type orphan struct {
++		path  string
++		name  string
++		isDir bool
++	}
++	var orphans []orphan
++	for _, entry := range entries {
++		if !shouldSweepOrphanEntry(clean, entry, now) {
++			continue
++		}
++		orphans = append(orphans, orphan{
++			path:  filepath.Join(clean, entry.Name()),
++			name:  entry.Name(),
++			isDir: entry.IsDir(),
++		})
++	}
++	if len(orphans) == 0 {
++		return
++	}
++	go func() {
++		removed := 0
++		for _, item := range orphans {
++			if isActiveLogTemp(item.path) {
++				continue
++			}
++			if pid, hasPID := extractLogTempOwnerPID(item.name); hasPID && isLogTempOwnerAlive(clean, pid) {
++				continue
++			}
++			if item.isDir {
++				if errRm := os.RemoveAll(item.path); errRm == nil {
++					removed++
++				}
++			} else {
++				if errRm := os.Remove(item.path); errRm == nil {
++					removed++
++				}
++			}
++		}
++		if removed > 0 {
++			log.Infof("request logger: swept %d orphaned temp entries from %s", removed, clean)
++		}
++	}()
++}
++
++// FileBodySource stores large log sections in lazily created, single-file buffered temp parts.
+ type FileBodySource struct {
+-	mu      sync.Mutex
+-	dir     string
+-	paths   []string
+-	cleaned bool
++	mu           sync.Mutex
++	baseDir      string
++	prefix       string
++	dir          string
++	paths        []string
++	appendFile   *os.File
++	appendPath   string
++	appendBuf    *bufio.Writer
++	appendParts  int
++	appendIsPart bool
++	cleaned      bool
+ }
+ 
+-// NewFileBodySourceInDir creates a temp-backed source under baseDir.
++// NewFileBodySourceInDir creates a lazy temp-backed source under baseDir without
++// touching the filesystem until payload bytes are actually written.
+ func NewFileBodySourceInDir(baseDir string, prefix string) (*FileBodySource, error) {
+ 	prefix = sanitizeTempPrefix(prefix)
+ 	baseDir = strings.TrimSpace(baseDir)
+ 	if baseDir == "" {
+ 		return nil, fmt.Errorf("base directory is required")
+ 	}
+-	if errMkdir := os.MkdirAll(baseDir, 0755); errMkdir != nil {
+-		return nil, errMkdir
+-	}
+-	dir, errCreate := os.MkdirTemp(baseDir, "request-log-parts-"+prefix+"-*")
+-	if errCreate != nil {
+-		return nil, errCreate
+-	}
+-	return &FileBodySource{dir: dir}, nil
++	return &FileBodySource{
++		baseDir: baseDir,
++		prefix:  prefix,
++	}, nil
+ }
+ 
+ func sanitizeTempPrefix(prefix string) string {
+@@ -63,6 +349,84 @@ func sanitizeTempPrefix(prefix string) string {
+ 	return out
+ }
+ 
++func (s *FileBodySource) ensureDirLocked() error {
++	if s.dir != "" {
++		return os.MkdirAll(s.dir, 0755)
++	}
++	if errMkdir := os.MkdirAll(s.baseDir, 0755); errMkdir != nil {
++		return errMkdir
++	}
++	ensureProcessLogDirLock(s.baseDir)
++	dir, errCreate := os.MkdirTemp(s.baseDir, "request-log-parts-"+s.prefix+"-"+pidTempSegment()+"*")
++	if errCreate != nil {
++		return errCreate
++	}
++	s.dir = dir
++	registerActiveLogTemp(dir)
++	return nil
++}
++
++func (s *FileBodySource) closeAppendLocked() error {
++	var firstErr error
++	if s.appendBuf != nil {
++		if errFlush := s.appendBuf.Flush(); errFlush != nil && firstErr == nil {
++			firstErr = errFlush
++		}
++		s.appendBuf.Reset(io.Discard)
++		bufioWriter32KPool.Put(s.appendBuf)
++		s.appendBuf = nil
++	}
++	if s.appendFile != nil {
++		if errClose := s.appendFile.Close(); errClose != nil && firstErr == nil {
++			firstErr = errClose
++		}
++		s.appendFile = nil
++	}
++	s.appendPath = ""
++	s.appendParts = 0
++	s.appendIsPart = false
++	return firstErr
++}
++
++func fileUnlinkedOnDisk(f *os.File) bool {
++	if f == nil {
++		return true
++	}
++	fi, err := f.Stat()
++	if err != nil {
++		return true
++	}
++	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
++		return st.Nlink == 0
++	}
++	return false
++}
++
++func (s *FileBodySource) ensureAppendFileLocked(forParts bool) error {
++	if s.appendFile != nil {
++		if !fileUnlinkedOnDisk(s.appendFile) && s.appendIsPart == forParts {
++			return nil
++		}
++		_ = s.closeAppendLocked()
++	}
++	if errDir := s.ensureDirLocked(); errDir != nil {
++		return errDir
++	}
++	file, errCreate := os.CreateTemp(s.dir, "part-*.tmp")
++	if errCreate != nil {
++		return errCreate
++	}
++	bw := bufioWriter32KPool.Get().(*bufio.Writer)
++	bw.Reset(file)
++	s.appendFile = file
++	s.appendPath = file.Name()
++	s.appendBuf = bw
++	s.appendParts = 0
++	s.appendIsPart = forParts
++	s.paths = append(s.paths, s.appendPath)
++	return nil
++}
++
+ // CreatePart creates one ordered detail log part.
+ func (s *FileBodySource) CreatePart(prefix string) (*os.File, error) {
+ 	if s == nil {
+@@ -73,9 +437,14 @@ func (s *FileBodySource) CreatePart(prefix string) (*os.File, error) {
+ 	if s.cleaned {
+ 		return nil, fmt.Errorf("file body source has been cleaned")
+ 	}
++	if s.appendFile != nil {
++		if errClose := s.closeAppendLocked(); errClose != nil {
++			return nil, errClose
++		}
++	}
+ 	prefix = sanitizeTempPrefix(prefix)
+-	if errMkdir := os.MkdirAll(s.dir, 0755); errMkdir != nil {
+-		return nil, errMkdir
++	if errDir := s.ensureDirLocked(); errDir != nil {
++		return nil, errDir
+ 	}
+ 	file, errCreate := os.CreateTemp(s.dir, prefix+"-*.tmp")
+ 	if errCreate != nil {
+@@ -85,26 +454,33 @@ func (s *FileBodySource) CreatePart(prefix string) (*os.File, error) {
+ 	return file, nil
+ }
+ 
+-// AppendPart appends one complete ordered part to the source.
++// AppendPart appends one complete ordered part into the source's single buffered file,
++// avoiding per-token os.CreateTemp churn.
+ func (s *FileBodySource) AppendPart(data []byte) error {
++	if s == nil {
++		return fmt.Errorf("file body source is nil")
++	}
+ 	data = bytes.TrimSpace(data)
+ 	if len(data) == 0 {
+ 		return nil
+ 	}
+-	file, errCreate := s.CreatePart("part")
+-	if errCreate != nil {
+-		return errCreate
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.cleaned {
++		return fmt.Errorf("file body source has been cleaned")
+ 	}
+-	writeErr := writeLogPart(file, data, false)
+-	if errClose := file.Close(); errClose != nil {
+-		if writeErr == nil {
+-			writeErr = errClose
+-		}
++	if errOpen := s.ensureAppendFileLocked(true); errOpen != nil {
++		return errOpen
+ 	}
+-	return writeErr
++	if errWrite := writeLogPart(s.appendBuf, data, s.appendParts > 0); errWrite != nil {
++		_ = s.closeAppendLocked()
++		return errWrite
++	}
++	s.appendParts++
++	return nil
+ }
+ 
+-// AppendBytes appends raw bytes to a single ordered part.
++// AppendBytes appends raw bytes to the source's single buffered file.
+ func (s *FileBodySource) AppendBytes(data []byte) error {
+ 	if s == nil {
+ 		return fmt.Errorf("file body source is nil")
+@@ -117,31 +493,14 @@ func (s *FileBodySource) AppendBytes(data []byte) error {
+ 	if s.cleaned {
+ 		return fmt.Errorf("file body source has been cleaned")
+ 	}
+-	if errMkdir := os.MkdirAll(s.dir, 0755); errMkdir != nil {
+-		return errMkdir
+-	}
+-
+-	var file *os.File
+-	var errOpen error
+-	if len(s.paths) == 0 {
+-		file, errOpen = os.CreateTemp(s.dir, "part-*.tmp")
+-		if errOpen == nil {
+-			s.paths = append(s.paths, file.Name())
+-		}
+-	} else {
+-		file, errOpen = os.OpenFile(s.paths[len(s.paths)-1], os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+-	}
+-	if errOpen != nil {
++	if errOpen := s.ensureAppendFileLocked(false); errOpen != nil {
+ 		return errOpen
+ 	}
+-
+-	_, writeErr := file.Write(data)
+-	if errClose := file.Close(); errClose != nil {
+-		if writeErr == nil {
+-			writeErr = errClose
+-		}
++	if _, errWrite := s.appendBuf.Write(data); errWrite != nil {
++		_ = s.closeAppendLocked()
++		return errWrite
+ 	}
+-	return writeErr
++	return nil
+ }
+ 
+ // HasPayload reports whether any detail parts were recorded.
+@@ -166,13 +525,26 @@ func (s *FileBodySource) Paths() []string {
+ 	return out
+ }
+ 
+-// WriteTo merges all ordered parts into w.
++// WriteTo merges all ordered parts into w using a pooled copy buffer.
+ func (s *FileBodySource) WriteTo(w io.Writer) (int64, error) {
+ 	if s == nil || w == nil {
+ 		return 0, nil
+ 	}
++	s.mu.Lock()
++	if s.appendFile != nil {
++		if errClose := s.closeAppendLocked(); errClose != nil {
++			s.mu.Unlock()
++			return 0, errClose
++		}
++	}
++	paths := make([]string, len(s.paths))
++	copy(paths, s.paths)
++	s.mu.Unlock()
++
++	bufPtr := copyBuf64KPool.Get().(*[]byte)
++	defer copyBuf64KPool.Put(bufPtr)
++
+ 	var totalWritten int64
+-	paths := s.Paths()
+ 	wrote := false
+ 	for _, path := range paths {
+ 		file, errOpen := os.Open(path)
+@@ -192,7 +564,7 @@ func (s *FileBodySource) WriteTo(w io.Writer) (int64, error) {
+ 				return totalWritten, errWrite
+ 			}
+ 		}
+-		n, errCopy := io.Copy(w, file)
++		n, errCopy := io.CopyBuffer(w, file, *bufPtr)
+ 		totalWritten += n
+ 		if errClose := file.Close(); errClose != nil {
+ 			log.WithError(errClose).Warn("failed to close log part file")
+@@ -227,10 +599,12 @@ func (s *FileBodySource) Cleanup() error {
+ 		s.mu.Unlock()
+ 		return nil
+ 	}
++	_ = s.closeAppendLocked()
+ 	paths := make([]string, len(s.paths))
+ 	copy(paths, s.paths)
+ 	dir := s.dir
+ 	s.paths = nil
++	s.dir = ""
+ 	s.cleaned = true
+ 	s.mu.Unlock()
+ 
+@@ -244,6 +618,7 @@ func (s *FileBodySource) Cleanup() error {
+ 		if errRemove := os.RemoveAll(dir); errRemove != nil && firstErr == nil {
+ 			firstErr = errRemove
+ 		}
++		unregisterActiveLogTemp(dir)
+ 	}
+ 	return firstErr
+ }
 diff --git a/internal/logging/request_logger_format.go b/internal/logging/request_logger_format.go
-index 6026bb9e..e2f6d6ca 100644
+index 6026bb9e..79385175 100644
 --- a/internal/logging/request_logger_format.go
 +++ b/internal/logging/request_logger_format.go
-@@ -88,6 +88,9 @@ func writeRequestInfoWithBody(
+@@ -5,10 +5,12 @@ import (
+ 	"bytes"
+ 	"compress/flate"
+ 	"compress/gzip"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+ 	"strings"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/andybalholm/brotli"
+@@ -25,6 +27,7 @@ func (l *FileRequestLogger) writeNonStreamingLog(
+ 	requestHeaders map[string][]string,
+ 	requestBody []byte,
+ 	requestBodyPath string,
++	requestBodySource *FileBodySource,
+ 	websocketTimeline []byte,
+ 	websocketTimelineSource *FileBodySource,
+ 	apiRequest []byte,
+@@ -36,8 +39,7 @@ func (l *FileRequestLogger) writeNonStreamingLog(
+ 	apiResponseErrors []*interfaces.ErrorMessage,
+ 	statusCode int,
+ 	responseHeaders map[string][]string,
+-	response []byte,
+-	decompressErr error,
++	rawResponse []byte,
+ 	requestTimestamp time.Time,
+ 	apiResponseTimestamp time.Time,
+ ) error {
+@@ -47,7 +49,7 @@ func (l *FileRequestLogger) writeNonStreamingLog(
+ 	isWebsocketTranscript := hasSectionPayload(websocketTimeline) || hasFileBodySourcePayload(websocketTimelineSource)
+ 	downstreamTransport := inferDownstreamTransport(requestHeaders, websocketTimeline, websocketTimelineSource)
+ 	upstreamTransport := inferUpstreamTransport(apiRequest, apiRequestSource, apiResponse, apiResponseSource, apiWebsocketTimeline, apiWebsocketTimelineSource, apiResponseErrors)
+-	if errWrite := writeRequestInfoWithBody(w, url, method, requestHeaders, requestBody, requestBodyPath, requestTimestamp, downstreamTransport, upstreamTransport, !isWebsocketTranscript); errWrite != nil {
++	if errWrite := writeRequestInfoWithBodySource(w, url, method, requestHeaders, requestBody, requestBodyPath, requestBodySource, requestTimestamp, downstreamTransport, upstreamTransport, !isWebsocketTranscript); errWrite != nil {
+ 		return errWrite
+ 	}
+ 	if errWrite := writeAPISectionWithSource(w, "=== WEBSOCKET TIMELINE ===\n", "=== WEBSOCKET TIMELINE", websocketTimeline, websocketTimelineSource, time.Time{}); errWrite != nil {
+@@ -71,7 +73,7 @@ func (l *FileRequestLogger) writeNonStreamingLog(
+ 		// and appending a one-off upgrade response snapshot would dilute that transcript.
+ 		return nil
+ 	}
+-	return writeResponseSection(w, statusCode, true, responseHeaders, bytes.NewReader(response), decompressErr, true)
++	return l.writeStreamingDecompressedResponseSection(w, statusCode, true, responseHeaders, rawResponse, true)
+ }
+ 
+ func writeRequestInfoWithBody(
+@@ -84,10 +86,28 @@ func writeRequestInfoWithBody(
+ 	downstreamTransport string,
+ 	upstreamTransport string,
+ 	includeBody bool,
++) error {
++	return writeRequestInfoWithBodySource(w, url, method, headers, body, bodyPath, nil, timestamp, downstreamTransport, upstreamTransport, includeBody)
++}
++
++func writeRequestInfoWithBodySource(
++	w io.Writer,
++	url, method string,
++	headers map[string][]string,
++	body []byte,
++	bodyPath string,
++	bodySource *FileBodySource,
++	timestamp time.Time,
++	downstreamTransport string,
++	upstreamTransport string,
++	includeBody bool,
+ ) error {
  	if _, errWrite := io.WriteString(w, "=== REQUEST INFO ===\n"); errWrite != nil {
  		return errWrite
  	}
@@ -90,7 +1993,34 @@ index 6026bb9e..e2f6d6ca 100644
  	if _, errWrite := io.WriteString(w, fmt.Sprintf("Version: %s\n", buildinfo.Version)); errWrite != nil {
  		return errWrite
  	}
-@@ -380,7 +383,7 @@ func writeResponseSection(w io.Writer, statusCode int, statusWritten bool, respo
+@@ -138,13 +158,24 @@ func writeRequestInfoWithBody(
+ 	}
+ 
+ 	bodyTrailingNewlines := 1
+-	if bodyPath != "" {
++	if hasFileBodySourcePayload(bodySource) {
++		tracker := &trailingNewlineTrackingWriter{writer: w}
++		written, errCopy := bodySource.WriteTo(tracker)
++		if errCopy != nil {
++			return errCopy
++		}
++		if written > 0 {
++			bodyTrailingNewlines = tracker.trailingNewlines
++		}
++	} else if bodyPath != "" {
+ 		bodyFile, errOpen := os.Open(bodyPath)
+ 		if errOpen != nil {
+ 			return errOpen
+ 		}
+ 		tracker := &trailingNewlineTrackingWriter{writer: w}
+-		written, errCopy := io.Copy(tracker, bodyFile)
++		bufPtr := copyBuf64KPool.Get().(*[]byte)
++		written, errCopy := io.CopyBuffer(tracker, bodyFile, *bufPtr)
++		copyBuf64KPool.Put(bufPtr)
+ 		if errCopy != nil {
+ 			_ = bodyFile.Close()
+ 			return errCopy
+@@ -380,7 +411,7 @@ func writeResponseSection(w io.Writer, statusCode int, statusWritten bool, respo
  	if responseHeaders != nil {
  		for key, values := range responseHeaders {
  			for _, value := range values {
@@ -99,42 +2029,563 @@ index 6026bb9e..e2f6d6ca 100644
  					return errWrite
  				}
  			}
+@@ -398,7 +429,10 @@ func writeResponseSection(w io.Writer, statusCode int, statusWritten bool, respo
+ 	}
+ 
+ 	if bufferedReader != nil {
+-		if _, errCopy := io.Copy(w, bufferedReader); errCopy != nil {
++		bufPtr := copyBuf64KPool.Get().(*[]byte)
++		_, errCopy := io.CopyBuffer(w, bufferedReader, *bufPtr)
++		copyBuf64KPool.Put(bufPtr)
++		if errCopy != nil {
+ 			return errCopy
+ 		}
+ 	}
+@@ -580,26 +614,295 @@ func (l *FileRequestLogger) decompressResponse(responseHeaders map[string][]stri
+ 	}
+ }
+ 
+-// decompressGzip decompresses gzip-encoded data.
+-//
+-// Parameters:
+-//   - data: The gzip-encoded data to decompress
+-//
+-// Returns:
+-//   - []byte: The decompressed data
+-//   - error: An error if decompression fails, nil otherwise
++const (
++	// responseDecompressBombMinBytes and responseDecompressBombMaxRatio protect against
++	// true decompression bombs (e.g., >256 MiB AND >100:1 expansion ratio) without
++	// truncating legitimate large responses of any size.
++	responseDecompressBombMinBytes int64 = 256 << 20
++	responseDecompressBombMaxRatio int64 = 100
++)
++
++var (
++	errResponseDecompressionBomb = errors.New("decompression bomb ratio exceeded")
++
++	logGzipReaderPool sync.Pool
++	logZstdReaderPool = sync.Pool{
++		New: func() any {
++			dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
++			if err != nil {
++				return nil
++			}
++			return dec
++		},
++	}
++)
++
++type rollbackCapableWriter interface {
++	MarkRollbackOffset() (int64, error)
++	RollbackToOffset(offset int64) error
++}
++
++type decompressionBombGuardReader struct {
++	r          io.Reader
++	rawLen     int64
++	totalOut   int64
++	minBytes   int64
++	maxRatio   int64
++}
++
++func (g *decompressionBombGuardReader) Read(p []byte) (int, error) {
++	n, err := g.r.Read(p)
++	if n > 0 {
++		g.totalOut += int64(n)
++		if g.totalOut > g.minBytes {
++			limit := g.rawLen * g.maxRatio
++			if limit < g.minBytes {
++				limit = g.minBytes
++			}
++			if g.totalOut > limit {
++				return 0, fmt.Errorf("%w: expanded past %d bytes from %d compressed bytes", errResponseDecompressionBomb, g.totalOut, g.rawLen)
++			}
++		}
++	}
++	return n, err
++}
++
++func responseContentEncoding(responseHeaders map[string][]string) string {
++	for key, values := range responseHeaders {
++		if strings.EqualFold(key, "content-encoding") && len(values) > 0 {
++			return strings.ToLower(strings.TrimSpace(values[0]))
++		}
++	}
++	return ""
++}
++
++func openDecompressReader(encoding string, raw []byte) (io.Reader, func(), error) {
++	br := bytes.NewReader(raw)
++	switch encoding {
++	case "gzip":
++		var reader *gzip.Reader
++		var err error
++		if pooled := logGzipReaderPool.Get(); pooled != nil {
++			reader = pooled.(*gzip.Reader)
++			err = reader.Reset(br)
++		} else {
++			reader, err = gzip.NewReader(br)
++		}
++		if err != nil {
++			if reader != nil {
++				logGzipReaderPool.Put(reader)
++			}
++			return nil, nil, fmt.Errorf("failed to create gzip reader: %w", err)
++		}
++		cleanup := func() {
++			if errClose := reader.Close(); errClose != nil {
++				log.WithError(errClose).Warn("failed to close gzip reader in request logger")
++			}
++			logGzipReaderPool.Put(reader)
++		}
++		return reader, cleanup, nil
++	case "deflate":
++		reader := flate.NewReader(br)
++		cleanup := func() {
++			if errClose := reader.Close(); errClose != nil {
++				log.WithError(errClose).Warn("failed to close deflate reader in request logger")
++			}
++		}
++		return reader, cleanup, nil
++	case "br":
++		return brotli.NewReader(br), func() {}, nil
++	case "zstd":
++		decoder, _ := logZstdReaderPool.Get().(*zstd.Decoder)
++		var err error
++		if decoder != nil {
++			err = decoder.Reset(br)
++		} else {
++			decoder, err = zstd.NewReader(br, zstd.WithDecoderConcurrency(1))
++		}
++		if err != nil {
++			if decoder != nil {
++				_ = decoder.Reset(nil)
++				logZstdReaderPool.Put(decoder)
++			}
++			return nil, nil, fmt.Errorf("failed to create zstd reader: %w", err)
++		}
++		cleanup := func() {
++			_ = decoder.Reset(nil)
++			logZstdReaderPool.Put(decoder)
++		}
++		return decoder, cleanup, nil
++	default:
++		return nil, nil, nil
++	}
++}
++
++func bytesStartWithLeadingNewline(b []byte) bool {
++	if len(b) >= 2 && b[0] == '\r' && b[1] == '\n' {
++		return true
++	}
++	return len(b) >= 1 && b[0] == '\n'
++}
++
++// writeStreamingDecompressedResponseSection streams compressed response bodies directly into w
++// with O(1) memory (64 KiB pooled buffer) and zero 32 MiB truncation, falling back to intact
++// raw wire bytes plus an explicit error annotation only on decode failure or true bomb ratio.
++func (l *FileRequestLogger) writeStreamingDecompressedResponseSection(
++	w io.Writer,
++	statusCode int,
++	statusWritten bool,
++	responseHeaders map[string][]string,
++	rawResponse []byte,
++	trailingNewline bool,
++) error {
++	encoding := ""
++	if responseHeaders != nil && len(rawResponse) > 0 {
++		encoding = responseContentEncoding(responseHeaders)
++	}
++	if encoding != "gzip" && encoding != "deflate" && encoding != "br" && encoding != "zstd" {
++		return writeResponseSection(w, statusCode, statusWritten, responseHeaders, bytes.NewReader(rawResponse), nil, trailingNewline)
++	}
++
++	if _, errWrite := io.WriteString(w, "=== RESPONSE ===\n"); errWrite != nil {
++		return errWrite
++	}
++	if statusWritten {
++		if _, errWrite := io.WriteString(w, fmt.Sprintf("Status: %d\n", statusCode)); errWrite != nil {
++			return errWrite
++		}
++	}
++	if responseHeaders != nil {
++		for key, values := range responseHeaders {
++			for _, value := range values {
++				if _, errWrite := io.WriteString(w, fmt.Sprintf("%s: %s\n", key, util.MaskSensitiveHeaderValue(key, value))); errWrite != nil {
++					return errWrite
++				}
++			}
++		}
++	}
++
++	writeRawFallback := func(decompErr error) error {
++		if !bytesStartWithLeadingNewline(rawResponse) {
++			if _, errWrite := io.WriteString(w, "\n"); errWrite != nil {
++				return errWrite
++			}
++		}
++		if len(rawResponse) > 0 {
++			if _, errWrite := w.Write(rawResponse); errWrite != nil {
++				return errWrite
++			}
++		}
++		if decompErr != nil {
++			if _, errWrite := io.WriteString(w, fmt.Sprintf("\n[DECOMPRESSION ERROR: %v]", decompErr)); errWrite != nil {
++				return errWrite
++			}
++		}
++		if trailingNewline {
++			if _, errWrite := io.WriteString(w, "\n"); errWrite != nil {
++				return errWrite
++			}
++		}
++		return nil
++	}
++
++	decReader, cleanup, errOpen := openDecompressReader(encoding, rawResponse)
++	if errOpen != nil {
++		return writeRawFallback(errOpen)
++	}
++	defer cleanup()
++
++	guarded := &decompressionBombGuardReader{
++		r:        decReader,
++		rawLen:   int64(len(rawResponse)),
++		minBytes: responseDecompressBombMinBytes,
++		maxRatio: responseDecompressBombMaxRatio,
++	}
++
++	// Probe initial bytes before emitting the separator newline so immediate format errors
++	// fall back cleanly without requiring file truncation.
++	var probe [4096]byte
++	probeN, probeErr := io.ReadFull(guarded, probe[:])
++	if probeErr != nil && probeErr != io.EOF && probeErr != io.ErrUnexpectedEOF {
++		return writeRawFallback(fmt.Errorf("failed to decompress %s data: %w", encoding, probeErr))
++	}
++
++	var rollback rollbackCapableWriter
++	var bodyMark int64
++	if rc, ok := w.(rollbackCapableWriter); ok {
++		if off, errMark := rc.MarkRollbackOffset(); errMark == nil {
++			rollback = rc
++			bodyMark = off
++		}
++	}
++
++	if !bytesStartWithLeadingNewline(probe[:probeN]) {
++		if _, errWrite := io.WriteString(w, "\n"); errWrite != nil {
++			return errWrite
++		}
++	}
++	if probeN > 0 {
++		if _, errWrite := w.Write(probe[:probeN]); errWrite != nil {
++			return errWrite
++		}
++	}
++
++	if probeErr == nil {
++		bufPtr := copyBuf64KPool.Get().(*[]byte)
++		buf := *bufPtr
++		var streamDecompErr error
++		for {
++			nr, errRead := guarded.Read(buf)
++			if nr > 0 {
++				if _, errWrite := w.Write(buf[:nr]); errWrite != nil {
++					copyBuf64KPool.Put(bufPtr)
++					return errWrite
++				}
++			}
++			if errRead == io.EOF {
++				break
++			}
++			if errRead != nil {
++				streamDecompErr = fmt.Errorf("failed to decompress %s data: %w", encoding, errRead)
++				break
++			}
++		}
++		copyBuf64KPool.Put(bufPtr)
++		if streamDecompErr != nil {
++			if rollback != nil && rollback.RollbackToOffset(bodyMark) == nil {
++				return writeRawFallback(streamDecompErr)
++			}
++			if _, errWrite := io.WriteString(w, fmt.Sprintf("\n[DECOMPRESSION ERROR: %v]", streamDecompErr)); errWrite != nil {
++				return errWrite
++			}
++		}
++	}
++
++	if trailingNewline {
++		if _, errWrite := io.WriteString(w, "\n"); errWrite != nil {
++			return errWrite
++		}
++	}
++	return nil
++}
++
++func readBombGuardedDecompressed(r io.Reader, rawLen int64) ([]byte, error) {
++	guarded := &decompressionBombGuardReader{
++		r:        r,
++		rawLen:   rawLen,
++		minBytes: responseDecompressBombMinBytes,
++		maxRatio: responseDecompressBombMaxRatio,
++	}
++	return io.ReadAll(guarded)
++}
++
++// decompressGzip decompresses gzip-encoded data using a pooled reader.
+ func (l *FileRequestLogger) decompressGzip(data []byte) ([]byte, error) {
+-	reader, err := gzip.NewReader(bytes.NewReader(data))
++	r, cleanup, err := openDecompressReader("gzip", data)
+ 	if err != nil {
+-		return nil, fmt.Errorf("failed to create gzip reader: %w", err)
++		return nil, err
+ 	}
+-	defer func() {
+-		if errClose := reader.Close(); errClose != nil {
+-			log.WithError(errClose).Warn("failed to close gzip reader in request logger")
+-		}
+-	}()
++	defer cleanup()
+ 
+-	decompressed, err := io.ReadAll(reader)
++	decompressed, err := readBombGuardedDecompressed(r, int64(len(data)))
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to decompress gzip data: %w", err)
+ 	}
+@@ -608,22 +911,14 @@ func (l *FileRequestLogger) decompressGzip(data []byte) ([]byte, error) {
+ }
+ 
+ // decompressDeflate decompresses deflate-encoded data.
+-//
+-// Parameters:
+-//   - data: The deflate-encoded data to decompress
+-//
+-// Returns:
+-//   - []byte: The decompressed data
+-//   - error: An error if decompression fails, nil otherwise
+ func (l *FileRequestLogger) decompressDeflate(data []byte) ([]byte, error) {
+-	reader := flate.NewReader(bytes.NewReader(data))
+-	defer func() {
+-		if errClose := reader.Close(); errClose != nil {
+-			log.WithError(errClose).Warn("failed to close deflate reader in request logger")
+-		}
+-	}()
++	r, cleanup, err := openDecompressReader("deflate", data)
++	if err != nil {
++		return nil, err
++	}
++	defer cleanup()
+ 
+-	decompressed, err := io.ReadAll(reader)
++	decompressed, err := readBombGuardedDecompressed(r, int64(len(data)))
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to decompress deflate data: %w", err)
+ 	}
+@@ -632,17 +927,14 @@ func (l *FileRequestLogger) decompressDeflate(data []byte) ([]byte, error) {
+ }
+ 
+ // decompressBrotli decompresses brotli-encoded data.
+-//
+-// Parameters:
+-//   - data: The brotli-encoded data to decompress
+-//
+-// Returns:
+-//   - []byte: The decompressed data
+-//   - error: An error if decompression fails, nil otherwise
+ func (l *FileRequestLogger) decompressBrotli(data []byte) ([]byte, error) {
+-	reader := brotli.NewReader(bytes.NewReader(data))
++	r, cleanup, err := openDecompressReader("br", data)
++	if err != nil {
++		return nil, err
++	}
++	defer cleanup()
+ 
+-	decompressed, err := io.ReadAll(reader)
++	decompressed, err := readBombGuardedDecompressed(r, int64(len(data)))
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to decompress brotli data: %w", err)
+ 	}
+@@ -650,22 +942,15 @@ func (l *FileRequestLogger) decompressBrotli(data []byte) ([]byte, error) {
+ 	return decompressed, nil
+ }
+ 
+-// decompressZstd decompresses zstd-encoded data.
+-//
+-// Parameters:
+-//   - data: The zstd-encoded data to decompress
+-//
+-// Returns:
+-//   - []byte: The decompressed data
+-//   - error: An error if decompression fails, nil otherwise
++// decompressZstd decompresses zstd-encoded data using a pooled single-concurrency decoder.
+ func (l *FileRequestLogger) decompressZstd(data []byte) ([]byte, error) {
+-	decoder, err := zstd.NewReader(bytes.NewReader(data))
++	r, cleanup, err := openDecompressReader("zstd", data)
+ 	if err != nil {
+-		return nil, fmt.Errorf("failed to create zstd reader: %w", err)
++		return nil, err
+ 	}
+-	defer decoder.Close()
++	defer cleanup()
+ 
+-	decompressed, err := io.ReadAll(decoder)
++	decompressed, err := readBombGuardedDecompressed(r, int64(len(data)))
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to decompress zstd data: %w", err)
+ 	}
 diff --git a/internal/logging/request_logger_streaming.go b/internal/logging/request_logger_streaming.go
-index 15c67163..6065b1f4 100644
+index 15c67163..2eb95691 100644
 --- a/internal/logging/request_logger_streaming.go
 +++ b/internal/logging/request_logger_streaming.go
-@@ -2,7 +2,6 @@ package logging
+@@ -1,11 +1,13 @@
+ package logging
  
  import (
++	"bufio"
  	"bytes"
 -	"fmt"
++	"io"
  	"net/http"
  	"os"
  	"strings"
-@@ -83,7 +82,7 @@ type FileStreamingLogWriter struct {
++	"sync"
+ 	"time"
+ 
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+@@ -34,16 +36,24 @@ type FileStreamingLogWriter struct {
+ 	// requestHeaders stores the request headers.
+ 	requestHeaders map[string][]string
+ 
+-	// requestBodyPath is a temporary file path holding the request body.
++	// requestBodyPath is a temporary file path holding small spooled request bodies.
+ 	requestBodyPath string
+ 
++	// requestBodySource holds a pre-spooled file-backed request body (avoids duplicate copy).
++	requestBodySource *FileBodySource
++
+ 	// responseBodyPath is a temporary file path holding the streaming response body.
+ 	responseBodyPath string
+ 
+ 	// responseBodyFile is the temp file where chunks are appended by the async writer.
+ 	responseBodyFile *os.File
+ 
+-	// chunkChan is a channel for receiving response chunks to spool.
++	// stagingMu protects the pooled 32 KiB coalescing slab and channel close state.
++	stagingMu     sync.Mutex
++	staging       []byte
++	stagingClosed bool
++
++	// chunkChan is a buffered channel of coalesced slabs for async disk spooling.
+ 	chunkChan chan []byte
+ 
+ 	// closeChan is a channel for signaling when the writer is closed.
+@@ -83,25 +93,57 @@ type FileStreamingLogWriter struct {
  	apiResponseTimestamp time.Time
  }
  
 -// WriteChunkAsync writes a response chunk asynchronously (non-blocking).
-+// WriteChunkAsync queues a response chunk, applying backpressure if disk falls behind.
++// WriteChunkAsync coalesces response chunks into a pooled 32 KiB staging slab
++// before handing full slabs to the async disk writer, avoiding per-token heap churn
++// and absorbing bursty SSE tokens without blocking HTTP writes.
  //
  // Parameters:
  //   - chunk: The response chunk to write
-@@ -96,12 +95,7 @@ func (w *FileStreamingLogWriter) WriteChunkAsync(chunk []byte) {
- 	chunkCopy := make([]byte, len(chunk))
- 	copy(chunkCopy, chunk)
- 
+ func (w *FileStreamingLogWriter) WriteChunkAsync(chunk []byte) {
+-	if w.chunkChan == nil {
++	if len(chunk) == 0 {
+ 		return
+ 	}
+-
+-	// Make a copy of the chunk to avoid data races
+-	chunkCopy := make([]byte, len(chunk))
+-	copy(chunkCopy, chunk)
+-
 -	// Non-blocking send
 -	select {
 -	case w.chunkChan <- chunkCopy:
 -	default:
 -		// Channel is full, skip this chunk to avoid blocking
--	}
-+	w.chunkChan <- chunkCopy
++	w.stagingMu.Lock()
++	if w.stagingClosed || w.chunkChan == nil {
++		w.stagingMu.Unlock()
++		return
++	}
++	// If chunk fits in the current pooled 32 KiB slab, coalesce without allocation.
++	if w.staging == nil && len(chunk) <= bodySourceBufSize {
++		bufPtr := stagingBuf32KPool.Get().(*[]byte)
++		w.staging = (*bufPtr)[:0]
++	}
++	if w.staging != nil && len(w.staging)+len(chunk) <= cap(w.staging) {
++		w.staging = append(w.staging, chunk...)
++		if len(w.staging) >= bodySourceBufSize/2 {
++			slab := w.staging
++			w.staging = nil
++			w.chunkChan <- slab
++		}
++		w.stagingMu.Unlock()
++		return
++	}
++	// Flush any existing partial slab first to preserve strict chunk ordering.
++	if len(w.staging) > 0 {
++		slab := w.staging
++		w.staging = nil
++		w.chunkChan <- slab
+ 	}
++	if len(chunk) <= bodySourceBufSize {
++		bufPtr := stagingBuf32KPool.Get().(*[]byte)
++		slab := append((*bufPtr)[:0], chunk...)
++		if len(slab) >= bodySourceBufSize/2 {
++			w.chunkChan <- slab
++		} else {
++			w.staging = slab
++		}
++	} else {
++		// Copy large chunks directly so they do not bloat the 32 KiB slab pool.
++		chunkCopy := make([]byte, len(chunk))
++		copy(chunkCopy, chunk)
++		w.chunkChan <- chunkCopy
++	}
++	w.stagingMu.Unlock()
  }
  
  // WriteStatus buffers the response status and headers for later writing.
-@@ -240,19 +234,7 @@ func (w *FileStreamingLogWriter) Close() error {
+@@ -215,14 +257,32 @@ func (w *FileStreamingLogWriter) SetFirstChunkTimestamp(timestamp time.Time) {
+ // Returns:
+ //   - error: An error if closing fails, nil otherwise
+ func (w *FileStreamingLogWriter) Close() error {
+-	if w.chunkChan != nil {
+-		close(w.chunkChan)
++	w.stagingMu.Lock()
++	if !w.stagingClosed {
++		w.stagingClosed = true
++		if w.chunkChan != nil {
++			if len(w.staging) > 0 {
++				slab := w.staging
++				w.staging = nil
++				w.chunkChan <- slab
++			} else if w.staging != nil {
++				slab := w.staging[:0]
++				w.staging = nil
++				if cap(slab) == bodySourceBufSize {
++					stagingBuf32KPool.Put(&slab)
++				}
++			}
++			close(w.chunkChan)
++		}
+ 	}
++	w.stagingMu.Unlock()
+ 
+ 	// Wait for async writer to finish spooling chunks
+ 	if w.closeChan != nil {
+ 		<-w.closeChan
++		w.stagingMu.Lock()
+ 		w.chunkChan = nil
++		w.stagingMu.Unlock()
+ 	}
+ 
+ 	select {
+@@ -240,19 +300,7 @@ func (w *FileStreamingLogWriter) Close() error {
  		w.logFilename = "error-" + w.logFilename
  	}
  
@@ -151,18 +2602,233 @@ index 15c67163..6065b1f4 100644
 -			writeErr = errClose
 -		}
 -	}
-+	writeErr := publishRequestLog(w.logsDir, w.logFilename, w.writeFinalLog)
++	writeErr := publishRequestLog(w.logsDir, w.logFilename, w.writeFinalLog, nil)
  
  	w.cleanupTempFiles()
  	return writeErr
-diff --git a/internal/logging/request_logger_writer.go b/internal/logging/request_logger_writer.go
-index 8d6c446d..a12009aa 100644
---- a/internal/logging/request_logger_writer.go
-+++ b/internal/logging/request_logger_writer.go
-@@ -133,42 +133,32 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
- 		responseToWrite = response
+@@ -267,33 +315,59 @@ func (w *FileStreamingLogWriter) Discard() error {
+ 	return w.Close()
+ }
+ 
+-// asyncWriter runs in a goroutine to buffer chunks from the channel.
+-// It continuously reads chunks from the channel and appends them to a temp file for later assembly.
++// asyncWriter runs in a goroutine to buffer chunks from the channel through a pooled 32 KiB writer.
+ func (w *FileStreamingLogWriter) asyncWriter() {
+ 	defer close(w.closeChan)
+ 
+-	for chunk := range w.chunkChan {
+-		if w.responseBodyFile == nil {
+-			continue
++	var bw *bufio.Writer
++	if w.responseBodyFile != nil {
++		bw = bufioWriter32KPool.Get().(*bufio.Writer)
++		bw.Reset(w.responseBodyFile)
++	}
++	releaseWriter := func() {
++		if bw != nil {
++			bw.Reset(io.Discard)
++			bufioWriter32KPool.Put(bw)
++			bw = nil
+ 		}
+-		if _, errWrite := w.responseBodyFile.Write(chunk); errWrite != nil {
+-			select {
+-			case w.errorChan <- errWrite:
+-			default:
+-			}
+-			if errClose := w.responseBodyFile.Close(); errClose != nil {
++	}
++	defer releaseWriter()
++
++	for chunk := range w.chunkChan {
++		if w.responseBodyFile != nil && bw != nil {
++			if _, errWrite := bw.Write(chunk); errWrite != nil {
+ 				select {
+-				case w.errorChan <- errClose:
++				case w.errorChan <- errWrite:
+ 				default:
+ 				}
++				releaseWriter()
++				if errClose := w.responseBodyFile.Close(); errClose != nil {
++					select {
++					case w.errorChan <- errClose:
++					default:
++					}
++				}
++				w.responseBodyFile = nil
+ 			}
+-			w.responseBodyFile = nil
++		}
++		if cap(chunk) == bodySourceBufSize {
++			slab := chunk[:0]
++			stagingBuf32KPool.Put(&slab)
+ 		}
  	}
  
+ 	if w.responseBodyFile == nil {
+ 		return
+ 	}
++	if bw != nil {
++		if errFlush := bw.Flush(); errFlush != nil {
++			select {
++			case w.errorChan <- errFlush:
++			default:
++			}
++		}
++		releaseWriter()
++	}
+ 	if errClose := w.responseBodyFile.Close(); errClose != nil {
+ 		select {
+ 		case w.errorChan <- errClose:
+@@ -303,8 +377,8 @@ func (w *FileStreamingLogWriter) asyncWriter() {
+ 	w.responseBodyFile = nil
+ }
+ 
+-func (w *FileStreamingLogWriter) writeFinalLog(logFile *os.File) error {
+-	if errWrite := writeRequestInfoWithBody(logFile, w.url, w.method, w.requestHeaders, nil, w.requestBodyPath, w.timestamp, "http", inferUpstreamTransport(w.apiRequest, w.apiRequestSource, w.apiResponse, w.apiResponseSource, w.apiWebsocketTimeline, nil, nil), true); errWrite != nil {
++func (w *FileStreamingLogWriter) writeFinalLog(logFile io.Writer) error {
++	if errWrite := writeRequestInfoWithBodySource(logFile, w.url, w.method, w.requestHeaders, nil, w.requestBodyPath, w.requestBodySource, w.timestamp, "http", inferUpstreamTransport(w.apiRequest, w.apiRequestSource, w.apiResponse, w.apiResponseSource, w.apiWebsocketTimeline, nil, nil), true); errWrite != nil {
+ 		return errWrite
+ 	}
+ 	if errWrite := writeAPISection(logFile, "=== API WEBSOCKET TIMELINE ===\n", "=== API WEBSOCKET TIMELINE", w.apiWebsocketTimeline, time.Time{}); errWrite != nil {
+@@ -334,10 +408,17 @@ func (w *FileStreamingLogWriter) writeFinalLog(logFile *os.File) error {
+ }
+ 
+ func (w *FileStreamingLogWriter) cleanupTempFiles() {
++	if w.requestBodySource != nil {
++		if errCleanup := w.requestBodySource.Cleanup(); errCleanup != nil {
++			log.WithError(errCleanup).Warn("failed to clean up request body source")
++		}
++		w.requestBodySource = nil
++	}
+ 	if w.requestBodyPath != "" {
+ 		if errRemove := os.Remove(w.requestBodyPath); errRemove != nil {
+ 			log.WithError(errRemove).Warn("failed to remove request body temp file")
+ 		}
++		unregisterActiveLogTemp(w.requestBodyPath)
+ 		w.requestBodyPath = ""
+ 	}
+ 
+@@ -345,6 +426,7 @@ func (w *FileStreamingLogWriter) cleanupTempFiles() {
+ 		if errRemove := os.Remove(w.responseBodyPath); errRemove != nil {
+ 			log.WithError(errRemove).Warn("failed to remove response body temp file")
+ 		}
++		unregisterActiveLogTemp(w.responseBodyPath)
+ 		w.responseBodyPath = ""
+ 	}
+ }
+diff --git a/internal/logging/request_logger_writer.go b/internal/logging/request_logger_writer.go
+index 8d6c446d..1423f0c1 100644
+--- a/internal/logging/request_logger_writer.go
++++ b/internal/logging/request_logger_writer.go
+@@ -1,6 +1,7 @@
+ package logging
+ 
+ import (
++	"bufio"
+ 	"bytes"
+ 	"context"
+ 	"fmt"
+@@ -10,14 +11,20 @@ import (
+ 	"regexp"
+ 	"sort"
+ 	"strings"
++	"sync"
+ 	"sync/atomic"
++	"testing"
+ 	"time"
+ 
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+ 	log "github.com/sirupsen/logrus"
+ )
+ 
+-var requestLogID atomic.Uint64
++var (
++	requestLogID          atomic.Uint64
++	filenameUnsafeCharsRe = regexp.MustCompile(`[<>:"|?*\s]`)
++	filenameMultiHyphenRe = regexp.MustCompile(`-+`)
++)
+ 
+ // LogRequest logs a complete non-streaming request/response cycle to a file.
+ //
+@@ -58,22 +65,26 @@ func (l *FileRequestLogger) LogRequestWithOptionsAndSources(url, method string,
+ 
+ // LogRequestWithOptionsAndAllSources logs a request with optional file-backed request and response sections.
+ func (l *FileRequestLogger) LogRequestWithOptionsAndAllSources(url, method string, requestHeaders map[string][]string, body []byte, statusCode int, responseHeaders map[string][]string, response, websocketTimeline []byte, websocketTimelineSource *FileBodySource, apiRequest []byte, apiRequestSource *FileBodySource, apiResponse []byte, apiResponseSource *FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *FileBodySource, apiResponseErrors []*interfaces.ErrorMessage, force bool, requestID string, requestTimestamp, apiResponseTimestamp time.Time) error {
+-	return l.logRequestWithSources(url, method, requestHeaders, body, statusCode, responseHeaders, response, websocketTimeline, websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, apiWebsocketTimeline, apiWebsocketTimelineSource, apiResponseErrors, force, requestID, requestTimestamp, apiResponseTimestamp)
++	return l.logRequestWithAllBodySources(url, method, requestHeaders, body, nil, statusCode, responseHeaders, response, websocketTimeline, websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, apiWebsocketTimeline, apiWebsocketTimelineSource, apiResponseErrors, force, requestID, requestTimestamp, apiResponseTimestamp)
++}
++
++// LogRequestWithAllBodySources logs a request with optional file-backed client request body and upstream sections.
++func (l *FileRequestLogger) LogRequestWithAllBodySources(url, method string, requestHeaders map[string][]string, body []byte, requestBodySource *FileBodySource, statusCode int, responseHeaders map[string][]string, response, websocketTimeline []byte, websocketTimelineSource *FileBodySource, apiRequest []byte, apiRequestSource *FileBodySource, apiResponse []byte, apiResponseSource *FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *FileBodySource, apiResponseErrors []*interfaces.ErrorMessage, force bool, requestID string, requestTimestamp, apiResponseTimestamp time.Time) error {
++	return l.logRequestWithAllBodySources(url, method, requestHeaders, body, requestBodySource, statusCode, responseHeaders, response, websocketTimeline, websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, apiWebsocketTimeline, apiWebsocketTimelineSource, apiResponseErrors, force, requestID, requestTimestamp, apiResponseTimestamp)
+ }
+ 
+ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHeaders map[string][]string, body []byte, statusCode int, responseHeaders map[string][]string, response, websocketTimeline []byte, websocketTimelineSource *FileBodySource, apiRequest []byte, apiRequestSource *FileBodySource, apiResponse []byte, apiResponseSource *FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *FileBodySource, apiResponseErrors []*interfaces.ErrorMessage, force bool, requestID string, requestTimestamp, apiResponseTimestamp time.Time) error {
+-	defer cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
++	return l.logRequestWithAllBodySources(url, method, requestHeaders, body, nil, statusCode, responseHeaders, response, websocketTimeline, websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, apiWebsocketTimeline, apiWebsocketTimelineSource, apiResponseErrors, force, requestID, requestTimestamp, apiResponseTimestamp)
++}
++
++func (l *FileRequestLogger) logRequestWithAllBodySources(url, method string, requestHeaders map[string][]string, body []byte, requestBodySource *FileBodySource, statusCode int, responseHeaders map[string][]string, response, websocketTimeline []byte, websocketTimelineSource *FileBodySource, apiRequest []byte, apiRequestSource *FileBodySource, apiResponse []byte, apiResponseSource *FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *FileBodySource, apiResponseErrors []*interfaces.ErrorMessage, force bool, requestID string, requestTimestamp, apiResponseTimestamp time.Time) error {
++	defer cleanupFileBodySources(requestBodySource, websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
+ 
+ 	if !l.enabled && !force {
+ 		return nil
+ 	}
+ 
+ 	if l.homeEnabled && l.enabled {
+-		responseToWrite, decompressErr := l.decompressResponse(responseHeaders, response)
+-		if decompressErr != nil {
+-			responseToWrite = response
+-		}
+-
+ 		var buf bytes.Buffer
+ 		writeErr := l.writeNonStreamingLog(
+ 			&buf,
+@@ -82,6 +93,7 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
+ 			requestHeaders,
+ 			body,
+ 			"",
++			requestBodySource,
+ 			websocketTimeline,
+ 			websocketTimelineSource,
+ 			apiRequest,
+@@ -93,8 +105,7 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
+ 			apiResponseErrors,
+ 			statusCode,
+ 			responseHeaders,
+-			responseToWrite,
+-			decompressErr,
++			response,
+ 			requestTimestamp,
+ 			apiResponseTimestamp,
+ 		)
+@@ -115,66 +126,41 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
+ 		filename = l.generateErrorFilename(url, requestID)
+ 	}
+ 
+-	requestBodyPath, errTemp := l.writeRequestBodyTempFile(body)
+-	if errTemp != nil {
+-		log.WithError(errTemp).Warn("failed to create request body temp file, falling back to direct write")
+-	}
+-	if requestBodyPath != "" {
+-		defer func() {
+-			if errRemove := os.Remove(requestBodyPath); errRemove != nil {
+-				log.WithError(errRemove).Warn("failed to remove request body temp file")
++	var onPublished func()
++	if force && !l.enabled {
++		onPublished = func() {
++			if errCleanup := l.cleanupOldErrorLogs(); errCleanup != nil {
++				log.WithError(errCleanup).Warn("failed to clean up old error logs")
+ 			}
+-		}()
+-	}
+-
+-	responseToWrite, decompressErr := l.decompressResponse(responseHeaders, response)
+-	if decompressErr != nil {
+-		// If decompression fails, continue with original response and annotate the log output.
+-		responseToWrite = response
+-	}
+-
 -	logFile, _, errOpen := createUniqueLogFile(l.logsDir, filename)
 -	if errOpen != nil {
 -		return fmt.Errorf("failed to create log file: %w", errOpen)
@@ -195,18 +2861,25 @@ index 8d6c446d..a12009aa 100644
 -		log.WithError(errClose).Warn("failed to close request log file")
 -		if writeErr == nil {
 -			return errClose
--		}
--	}
+ 		}
+ 	}
 -	if writeErr != nil {
 -		return fmt.Errorf("failed to write log file: %w", writeErr)
-+	if errWrite := publishRequestLog(l.logsDir, filename, func(logFile *os.File) error {
+-	}
+ 
+-	if force && !l.enabled {
+-		if errCleanup := l.cleanupOldErrorLogs(); errCleanup != nil {
+-			log.WithError(errCleanup).Warn("failed to clean up old error logs")
+-		}
++	if errWrite := publishRequestLog(l.logsDir, filename, func(logFile io.Writer) error {
 +		return l.writeNonStreamingLog(
 +			logFile,
 +			url,
 +			method,
 +			requestHeaders,
 +			body,
-+			requestBodyPath,
++			"",
++			requestBodySource,
 +			websocketTimeline,
 +			websocketTimelineSource,
 +			apiRequest,
@@ -218,26 +2891,116 @@ index 8d6c446d..a12009aa 100644
 +			apiResponseErrors,
 +			statusCode,
 +			responseHeaders,
-+			responseToWrite,
-+			decompressErr,
++			response,
 +			requestTimestamp,
 +			apiResponseTimestamp,
 +		)
-+	}); errWrite != nil {
++	}, onPublished); errWrite != nil {
 +		return fmt.Errorf("failed to publish request log: %w", errWrite)
  	}
  
- 	if force && !l.enabled {
-@@ -265,7 +255,7 @@ func (l *FileRequestLogger) generateErrorFilename(url string, requestID ...strin
+ 	return nil
+@@ -193,6 +179,12 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
+ //   - StreamingLogWriter: A writer for streaming response chunks
+ //   - error: An error if logging initialization fails, nil otherwise
+ func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[string][]string, body []byte, requestID string) (StreamingLogWriter, error) {
++	return l.LogStreamingRequestWithSource(url, method, headers, body, nil, requestID)
++}
++
++// LogStreamingRequestWithSource initiates streaming logging using an optional pre-spooled
++// file-backed request body source (taking ownership of bodySource on success).
++func (l *FileRequestLogger) LogStreamingRequestWithSource(url, method string, headers map[string][]string, body []byte, bodySource *FileBodySource, requestID string) (StreamingLogWriter, error) {
+ 	if !l.enabled {
+ 		return &NoOpStreamingLogWriter{}, nil
+ 	}
+@@ -202,6 +194,12 @@ func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[
+ 		if client == nil || !client.HeartbeatOK() {
+ 			return &NoOpStreamingLogWriter{}, nil
+ 		}
++		if len(body) == 0 && bodySource != nil && bodySource.HasPayload() {
++			body, _ = bodySource.Bytes()
++		}
++		if bodySource != nil {
++			_ = bodySource.Cleanup()
++		}
+ 		return newHomeStreamingLogWriter(url, method, headers, body, requestID), nil
+ 	}
+ 
+@@ -220,32 +218,42 @@ func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[
+ 		requestHeaders[key] = headerValues
+ 	}
+ 
+-	requestBodyPath, errTemp := l.writeRequestBodyTempFile(body)
+-	if errTemp != nil {
+-		return nil, fmt.Errorf("failed to create request body temp file: %w", errTemp)
++	var requestBodyPath string
++	if bodySource == nil || !bodySource.HasPayload() {
++		var errTemp error
++		requestBodyPath, errTemp = l.writeRequestBodyTempFile(body)
++		if errTemp != nil {
++			return nil, fmt.Errorf("failed to create request body temp file: %w", errTemp)
++		}
++		bodySource = nil
+ 	}
+ 
+-	responseBodyFile, errCreate := os.CreateTemp(l.logsDir, "response-body-*.tmp")
++	responseBodyFile, errCreate := os.CreateTemp(l.logsDir, "response-body-"+pidTempSegment()+"*.tmp")
+ 	if errCreate != nil {
+-		_ = os.Remove(requestBodyPath)
++		if requestBodyPath != "" {
++			_ = os.Remove(requestBodyPath)
++			unregisterActiveLogTemp(requestBodyPath)
++		}
+ 		return nil, fmt.Errorf("failed to create response body temp file: %w", errCreate)
+ 	}
+ 	responseBodyPath := responseBodyFile.Name()
++	registerActiveLogTemp(responseBodyPath)
+ 
+-	// Create streaming writer
++	// Create streaming writer with a 64-slab buffered channel (up to ~2 MiB coalesced).
+ 	writer := &FileStreamingLogWriter{
+-		logsDir:          l.logsDir,
+-		logFilename:      filename,
+-		url:              url,
+-		method:           method,
+-		timestamp:        time.Now(),
+-		requestHeaders:   requestHeaders,
+-		requestBodyPath:  requestBodyPath,
+-		responseBodyPath: responseBodyPath,
+-		responseBodyFile: responseBodyFile,
+-		chunkChan:        make(chan []byte, 100), // Buffered channel for async writes
+-		closeChan:        make(chan struct{}),
+-		errorChan:        make(chan error, 1),
++		logsDir:           l.logsDir,
++		logFilename:       filename,
++		url:               url,
++		method:            method,
++		timestamp:         time.Now(),
++		requestHeaders:    requestHeaders,
++		requestBodyPath:   requestBodyPath,
++		requestBodySource: bodySource,
++		responseBodyPath:  responseBodyPath,
++		responseBodyFile:  responseBodyFile,
++		chunkChan:         make(chan []byte, 64),
++		closeChan:         make(chan struct{}),
++		errorChan:         make(chan error, 1),
+ 	}
+ 
+ 	// Start async writer goroutine
+@@ -265,8 +273,11 @@ func (l *FileRequestLogger) generateErrorFilename(url string, requestID ...strin
  //   - error: An error if directory creation fails, nil otherwise
  func (l *FileRequestLogger) ensureLogsDir() error {
  	if _, err := os.Stat(l.logsDir); os.IsNotExist(err) {
 -		return os.MkdirAll(l.logsDir, 0755)
-+		return os.MkdirAll(l.logsDir, 0700)
++		if errMkdir := os.MkdirAll(l.logsDir, 0700); errMkdir != nil {
++			return errMkdir
++		}
  	}
++	ensureProcessLogDirLock(l.logsDir)
  	return nil
  }
-@@ -315,8 +305,44 @@ func (l *FileRequestLogger) generateFilename(url string, requestID ...string) st
+ 
+@@ -315,8 +326,177 @@ func (l *FileRequestLogger) generateFilename(url string, requestID ...string) st
  // createUniqueLogFile atomically opens a unique log file within dir. If a file with filename already exists,
  // it avoids overwriting by injecting an incrementing sequence number before the trailing request ID component.
  func createUniqueLogFile(dir, filename string) (*os.File, string, error) {
@@ -252,39 +3015,172 @@ index 8d6c446d..a12009aa 100644
 +	return file, path, err
 +}
 +
-+// publishRequestLog writes to a private sibling first. A hard link publishes
-+// the complete inode atomically without replacing a concurrent log's name.
-+func publishRequestLog(dir, filename string, write func(*os.File) error) error {
-+	tmp, err := os.CreateTemp(dir, ".poolpilot-trace-*.tmp")
-+	if err != nil {
-+		return err
-+	}
-+	defer os.Remove(tmp.Name())
++type bufferedFileRollbackWriter struct {
++	file *os.File
++	bw   *bufio.Writer
++}
 +
-+	if err = write(tmp); err == nil {
-+		err = tmp.Sync()
++func (w *bufferedFileRollbackWriter) Write(p []byte) (int, error) {
++	return w.bw.Write(p)
++}
++
++func (w *bufferedFileRollbackWriter) WriteString(s string) (int, error) {
++	return w.bw.WriteString(s)
++}
++
++func (w *bufferedFileRollbackWriter) MarkRollbackOffset() (int64, error) {
++	if errFlush := w.bw.Flush(); errFlush != nil {
++		return 0, errFlush
 +	}
-+	errClose := tmp.Close()
-+	if err != nil {
-+		return err
++	return w.file.Seek(0, io.SeekCurrent)
++}
++
++func (w *bufferedFileRollbackWriter) RollbackToOffset(offset int64) error {
++	if errFlush := w.bw.Flush(); errFlush != nil {
++		return errFlush
++	}
++	if _, errSeek := w.file.Seek(offset, io.SeekStart); errSeek != nil {
++		return errSeek
++	}
++	return w.file.Truncate(offset)
++}
++
++type durablePublishJob struct {
++	dir         string
++	filename    string
++	tmp         *os.File
++	tmpPath     string
++	onPublished func()
++}
++
++const (
++	durablePublishWorkers   = 4
++	durablePublishQueueSize = 256
++)
++
++var (
++	durablePublishOnce  sync.Once
++	durablePublishQueue chan durablePublishJob
++	durablePublishWg    sync.WaitGroup
++)
++
++func startDurablePublishWorkers() {
++	durablePublishOnce.Do(func() {
++		durablePublishQueue = make(chan durablePublishJob, durablePublishQueueSize)
++		for i := 0; i < durablePublishWorkers; i++ {
++			go func() {
++				for job := range durablePublishQueue {
++					if err := finishDurablePublishJob(job); err != nil {
++						log.WithError(err).Warnf("request logger: async durable publish failed for %s", job.filename)
++					}
++					durablePublishWg.Done()
++				}
++			}()
++		}
++	})
++}
++
++func finishDurablePublishJob(job durablePublishJob) error {
++	defer func() {
++		_ = os.Remove(job.tmpPath)
++		unregisterActiveLogTemp(job.tmpPath)
++	}()
++	errSync := job.tmp.Sync()
++	errClose := job.tmp.Close()
++	if errSync != nil {
++		return errSync
 +	}
 +	if errClose != nil {
 +		return errClose
 +	}
-+
-+	_, err = claimUniqueLogPath(dir, filename, func(target string) error {
-+		return os.Link(tmp.Name(), target)
++	_, errLink := claimUniqueLogPath(job.dir, job.filename, func(target string) error {
++		return os.Link(job.tmpPath, target)
 +	})
-+	return err
++	if errLink != nil {
++		return errLink
++	}
++	if job.onPublished != nil {
++		job.onPublished()
++	}
++	return nil
++}
++
++// FlushPendingRequestLogs blocks until all queued background durable trace publications finish.
++func FlushPendingRequestLogs() {
++	durablePublishWg.Wait()
++}
++
++func validateLogFilename(filename string) error {
++	if filename == "" || filename == "." || filename == ".." || strings.ContainsAny(filename, "/\\") || strings.Contains(filename, "..") || filepath.Base(filename) != filename {
++		return fmt.Errorf("invalid log filename: %q", filename)
++	}
++	return nil
++}
++
++// publishRequestLog writes through a pooled 64 KiB buffer to a private PID-tagged sibling first,
++// then preserves power-loss durability via tmp.Sync() before atomic os.Link(). In production,
++// Sync()+Link() runs on a bounded background publisher queue so HTTP completion never stalls on fsync;
++// under backpressure or in go test, it runs synchronously inline.
++func publishRequestLog(dir, filename string, write func(io.Writer) error, onPublished func()) error {
++	return publishRequestLogWithMode(dir, filename, write, onPublished, !testing.Testing())
++}
++
++func publishRequestLogWithMode(dir, filename string, write func(io.Writer) error, onPublished func(), async bool) error {
++	if errValidate := validateLogFilename(filename); errValidate != nil {
++		return errValidate
++	}
++	ensureProcessLogDirLock(dir)
++	tmp, err := os.CreateTemp(dir, ".poolpilot-trace-"+pidTempSegment()+"*.tmp")
++	if err != nil {
++		return err
++	}
++	tmpPath := tmp.Name()
++	registerActiveLogTemp(tmpPath)
++
++	bw := bufioWriter64KPool.Get().(*bufio.Writer)
++	bw.Reset(tmp)
++	rw := &bufferedFileRollbackWriter{file: tmp, bw: bw}
++	err = write(rw)
++	if err == nil {
++		err = bw.Flush()
++	}
++	bw.Reset(io.Discard)
++	bufioWriter64KPool.Put(bw)
++
++	if err != nil {
++		_ = tmp.Close()
++		_ = os.Remove(tmpPath)
++		unregisterActiveLogTemp(tmpPath)
++		return err
++	}
++
++	job := durablePublishJob{
++		dir:         dir,
++		filename:    filename,
++		tmp:         tmp,
++		tmpPath:     tmpPath,
++		onPublished: onPublished,
++	}
++	if async {
++		startDurablePublishWorkers()
++		durablePublishWg.Add(1)
++		select {
++		case durablePublishQueue <- job:
++			return nil
++		default:
++			durablePublishWg.Done()
++		}
++	}
++	return finishDurablePublishJob(job)
 +}
 +
 +func claimUniqueLogPath(dir, filename string, claim func(string) error) (string, error) {
-+	if filename == "" || filename == "." || filename == ".." || strings.ContainsAny(filename, "/\\") || strings.Contains(filename, "..") || filepath.Base(filename) != filename {
-+		return "", fmt.Errorf("invalid log filename: %q", filename)
++	if errValidate := validateLogFilename(filename); errValidate != nil {
++		return "", errValidate
  	}
  	ext := filepath.Ext(filename)
  	base := strings.TrimSuffix(filename, ext)
-@@ -328,27 +354,19 @@ func createUniqueLogFile(dir, filename string) (*os.File, string, error) {
+@@ -328,27 +508,19 @@ func createUniqueLogFile(dir, filename string) (*os.File, string, error) {
  		idPart = base[idx+1:]
  	}
  
@@ -322,6 +3218,57 @@ index 8d6c446d..a12009aa 100644
  }
  
  // sanitizeForFilename replaces characters that are not safe for filenames.
+@@ -369,8 +541,7 @@ func (l *FileRequestLogger) sanitizeForFilename(path string) string {
+ 	sanitized = strings.ReplaceAll(sanitized, ":", "-")
+ 
+ 	// Replace other problematic characters with hyphens
+-	reg := regexp.MustCompile(`[<>:"|?*\s]`)
+-	sanitized = reg.ReplaceAllString(sanitized, "-")
++	sanitized = filenameUnsafeCharsRe.ReplaceAllString(sanitized, "-")
+ 
+ 	// Never let a parent-directory sequence survive.
+ 	for strings.Contains(sanitized, "..") {
+@@ -378,8 +549,7 @@ func (l *FileRequestLogger) sanitizeForFilename(path string) string {
+ 	}
+ 
+ 	// Remove multiple consecutive hyphens
+-	reg = regexp.MustCompile(`-+`)
+-	sanitized = reg.ReplaceAllString(sanitized, "-")
++	sanitized = filenameMultiHyphenRe.ReplaceAllString(sanitized, "-")
+ 
+ 	// Remove leading/trailing hyphens and dots
+ 	sanitized = strings.Trim(sanitized, "-.")
+@@ -443,19 +613,24 @@ func (l *FileRequestLogger) cleanupOldErrorLogs() error {
+ }
+ 
+ func (l *FileRequestLogger) writeRequestBodyTempFile(body []byte) (string, error) {
+-	tmpFile, errCreate := os.CreateTemp(l.logsDir, "request-body-*.tmp")
++	tmpFile, errCreate := os.CreateTemp(l.logsDir, "request-body-"+pidTempSegment()+"*.tmp")
+ 	if errCreate != nil {
+ 		return "", errCreate
+ 	}
+ 	tmpPath := tmpFile.Name()
+-
+-	if _, errCopy := io.Copy(tmpFile, bytes.NewReader(body)); errCopy != nil {
+-		_ = tmpFile.Close()
+-		_ = os.Remove(tmpPath)
+-		return "", errCopy
++	registerActiveLogTemp(tmpPath)
++
++	if len(body) > 0 {
++		if _, errWrite := tmpFile.Write(body); errWrite != nil {
++			_ = tmpFile.Close()
++			_ = os.Remove(tmpPath)
++			unregisterActiveLogTemp(tmpPath)
++			return "", errWrite
++		}
+ 	}
+ 	if errClose := tmpFile.Close(); errClose != nil {
+ 		_ = os.Remove(tmpPath)
++		unregisterActiveLogTemp(tmpPath)
+ 		return "", errClose
+ 	}
+ 	return tmpPath, nil
 diff --git a/internal/util/provider.go b/internal/util/provider.go
 index e29e5c1e..5bcc4804 100644
 --- a/internal/util/provider.go

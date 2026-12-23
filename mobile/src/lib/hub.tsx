@@ -16,6 +16,15 @@ const HUB_KEY = 'poolpilot.hub';
 const CACHE_KEY = 'poolpilot.cache';
 const POLL_MS = 15000;
 
+function hashString(value: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${value.length}:${hash >>> 0}`;
+}
+
 export type Connection = 'idle' | 'ok' | 'unreachable' | 'forbidden' | 'unavailable' | 'error';
 
 interface HubContextValue {
@@ -76,20 +85,28 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   // older reads are dropped.
   const generation = useRef(0);
   const inFlight = useRef<Promise<void> | null>(null);
+  const lastCachedHash = useRef('');
 
   const request = useCallback(<T,>(path: string, body?: unknown, timeout?: number) => {
     if (!hubRef.current) return Promise.reject(new HubError('Connect to a hub first.', 'failed'));
     return hubRequest<T>(hubRef.current, path, body, timeout);
   }, []);
 
-  const apply = useCallback((next: Snapshot) => {
+  const apply = useCallback((next: Snapshot, forcePersist = false) => {
+    const now = Date.now();
     snapshotRef.current = next;
     setSnapshot(next);
-    setUpdatedAt(Date.now());
+    setUpdatedAt(now);
     setConnection('ok');
     setConnectionMessage('');
-    if (hubRef.current) {
-      AsyncStorage.setItem(CACHE_KEY, JSON.stringify({ hub: hubRef.current, snapshot: next, at: Date.now() })).catch(() => {});
+    const currentHub = hubRef.current;
+    if (currentHub) {
+      const snapshotJson = JSON.stringify(next);
+      const nextHash = hashString(`${currentHub}\0${snapshotJson}`);
+      if (forcePersist || nextHash !== lastCachedHash.current) {
+        lastCachedHash.current = nextHash;
+        AsyncStorage.setItem(CACHE_KEY, `{"hub":${JSON.stringify(currentHub)},"snapshot":${snapshotJson},"at":${now}}`).catch(() => {});
+      }
     }
   }, []);
 
@@ -132,6 +149,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
           const cached = JSON.parse((await AsyncStorage.getItem(CACHE_KEY)) || 'null');
           if (cached?.hub === saved && cached.snapshot) {
             snapshotRef.current = cached.snapshot;
+            lastCachedHash.current = hashString(`${saved}\0${JSON.stringify(cached.snapshot)}`);
             setSnapshot(cached.snapshot);
             setUpdatedAt(cached.at);
           }
@@ -167,9 +185,10 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       throw new HubError('That address answered, but not like a PoolPilot hub.', 'invalid');
     }
     hubRef.current = address;
+    lastCachedHash.current = '';
     setHub(address);
     await AsyncStorage.setItem(HUB_KEY, address);
-    apply(next);
+    apply(next, true);
     hubRequest<Stats>(address, '/api/stats').then(setStats).catch(() => {});
     return next;
   }, [apply]);
@@ -177,6 +196,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   const disconnect = useCallback(async () => {
     hubRef.current = null;
     snapshotRef.current = null;
+    lastCachedHash.current = '';
     setHub(null);
     setSnapshot(null);
     setStats(null);

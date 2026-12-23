@@ -2,7 +2,8 @@ import json, tempfile, unittest
 from pathlib import Path
 
 from reauth import ReauthError
-from resets import CLAUDE_STATUS_URL, CONSUME_URL, CREDITS_URL, BankedResets
+from resets import (CLAUDE_STATUS_URL, CONSUME_URL, CREDITS_URL,
+                    BankedResets, claude_grants, fable_grants, fable_summary, summary)
 
 
 class FakeProxy:
@@ -115,3 +116,42 @@ class ResetTest(unittest.TestCase):
                 resets.redeem('acct', 'Main', 'idx', None, 'claude', fable=True)
             self.assertEqual((raised.exception.status, proxy.posts, resets.fable_for('acct')['available']), (409, [], 1))
             self.assertIn(text, str(raised.exception))
+
+    def test_lossless_huge_grant_counts_and_sqlite_spill_cache(self):
+        huge = {'cedar_ember': {'eligible': True, 'grants': [
+            {**grant('huge-std', 10**9, False), 'ends_at': '2028-03-09T07:59:00+00:00'},
+            {**grant('earlier-std', 2, False), 'ends_at': '2027-01-01T00:00:00+00:00'},
+            grant('bool-std', True, False),
+            {**grant('huge-fable', 50_000, True, {'seven_day_overage_included': 50}),
+             'clears': ['seven_day_overage_included'], 'ends_at': '2028-03-09T07:59:00+00:00'},
+            {**grant('session-fable', 3, True, {'seven_day_overage_included': 50}),
+             'clears': ['five_hour', 'seven_day_overage_included'], 'ends_at': '2027-02-01T00:00:00+00:00'},
+            grant('bool-fable', True, True, {'seven_day_overage_included': 50}),
+        ]}}
+        std = claude_grants(huge)
+        fab = fable_grants(huge)
+        self.assertEqual((len(std), summary(std)), (10**9 + 2, {'available': 10**9 + 2, 'next_expiry': '2027-01-01T00:00:00+00:00'}))
+        self.assertEqual(len(std[1:]), 10**9 + 1)
+        self.assertEqual(fable_summary(fab), {'available': 50_003, 'next_expiry': '2027-02-01T00:00:00+00:00', 'clears_session': True})
+
+        resets = BankedResets(FakeProxy([]), self.state, hot_limit=4)
+        self.addCleanup(resets.close)
+        for i in range(10):
+            resets.remember(f'acct-{i}', {'available': i + 1, 'next_expiry': None}, now=100.0)
+            resets.remember_fable(f'acct-{i}', {'available': i, 'next_expiry': None, 'clears_session': i % 2 == 0})
+        self.assertEqual(len(resets.cache), 4)
+        self.assertEqual(resets._db.execute('PRAGMA cache_size').fetchone()[0], -128)
+        # All 10 accounts (including those spilled to SQLite) remain 100% accessible.
+        for i in range(10):
+            self.assertEqual(resets.summary_for(f'acct-{i}')['available'], i + 1)
+            self.assertFalse(resets.due(f'acct-{i}', 200.0))
+            self.assertEqual(resets.fable_for(f'acct-{i}')['available'], i)
+        # Empty active_ids never wipes cached entries.
+        self.assertEqual(resets.prune([]), 0)
+        self.assertEqual(resets.summary_for('acct-0')['available'], 1)
+        # Pruning with real active_ids drops stale entries from both RAM and SQLite spill.
+        self.assertEqual(resets.prune(['acct-0', 'acct-9']), 16)
+        self.assertIsNotNone(resets.summary_for('acct-0'))
+        self.assertIsNotNone(resets.summary_for('acct-9'))
+        self.assertIsNone(resets.summary_for('acct-5'))
+        self.assertIsNone(resets.fable_for('acct-5'))

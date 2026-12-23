@@ -1,9 +1,20 @@
 <clickhouse>
-  <!-- 1.5 GiB in a 2 GiB container. At 768 MiB, with about 20 GB of traces, the server sat at its cap even
-       when idle, so merges failed, the traces table hit 3,000 parts and every insert was refused. -->
-  <max_server_memory_usage>1610612736</max_server_memory_usage>
-  <mark_cache_size>67108864</mark_cache_size>
-  <uncompressed_cache_size>33554432</uncompressed_cache_size>
+  <!-- Mount into /etc/clickhouse-server/config.d/server-limits.xml (and mount user-limits.xml into users.d/).
+       Bounded to 768 MiB so idle + a single ZSTD(9) merge + interactive queries stay comfortably inside cap. -->
+  <max_server_memory_usage>805306368</max_server_memory_usage>
+  <mark_cache_size>16777216</mark_cache_size>
+  <index_mark_cache_size>4194304</index_mark_cache_size>
+  <!-- Disable uncompressed and mmap caches on RAM-constrained hosts; the OS page cache handles hot pages. -->
+  <uncompressed_cache_size>0</uncompressed_cache_size>
+  <mmap_cache_size>0</mmap_cache_size>
+  <!-- Serialize background merges (1 thread) so concurrent ZSTD(9) merges cannot stack in RAM. -->
+  <background_pool_size>1</background_pool_size>
+  <background_schedule_pool_size>4</background_schedule_pool_size>
+  <max_concurrent_queries>16</max_concurrent_queries>
+  <merge_tree>
+    <!-- Defer loading primary.idx until a part is queried instead of pinning every part's index at startup. -->
+    <primary_key_lazy_load>1</primary_key_lazy_load>
+  </merge_tree>
   <!-- A small server cannot afford ClickHouse's own diagnostics tables: their merges ran out of memory
        and starved trace ingestion. crash_log stays for troubleshooting; errors still reach clickhouse-server.err.log. -->
   <asynchronous_insert_log remove="1"/>

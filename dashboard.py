@@ -1,18 +1,29 @@
 #!/usr/bin/env python3
 """Private account, model, and trace dashboard for a local CLIProxyAPI instance."""
 import argparse
+import asyncio
+import base64
+import codecs
 from collections import deque
+from concurrent.futures import CancelledError as FutureCancelledError, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import datetime, timezone
-from concurrent.futures import ThreadPoolExecutor
+from email.utils import formatdate
+import gzip
 import hashlib
+from http import HTTPStatus, client as http_client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
+import inspect
+import io
 import json
 import math
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
+import socket
+import sqlite3
 import subprocess
 import sys
 from threading import Event, Lock, Thread
@@ -20,6 +31,8 @@ import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
+import weakref
+import zlib
 
 import speeds
 import trace_chunks
@@ -54,7 +67,41 @@ DISK_CHECK_SECONDS = 300
 DISK_WARN_FREE = 0.15
 DISK_CRITICAL_FREE = 0.05
 NOISE_SQL = "status = 499 OR (status = 404 AND model = '' AND provider = '')"
-ERROR_REASONS_KEPT = 5000
+ERROR_REASONS_KEPT = 256
+MAX_TAILNET_DEVICES = 512
+ROUTING_CACHE_SECONDS = 10.0
+ROUTING_BURST_COALESCE_SECONDS = 1.5
+ROUTING_MAX_CLIENTS = 4096
+CODEX_CATALOG_CACHE_SECONDS = 15.0
+EVENTS_CACHE_SECONDS = 2.0
+TRACE_STREAM_SLICE_BYTES = 32768
+TRACE_LIST_DEFAULT_LIMIT = 50
+TRACE_LIST_UINT32_MAX = 0xFFFFFFFF
+HTTP_MAX_WORKERS = 32
+HTTP_MAX_STREAM_WORKERS = 16
+HTTP_MAX_CONNECTIONS = 4096
+HTTP_IDLE_TIMEOUT = 15.0
+HTTP_REQUEST_TIMEOUT = 30.0
+HTTP_MAX_HEADER_BYTES = 32768
+HTTP_MAX_HEADERS = 100
+_SECURITY_HEADERS_BYTES = (
+    b"Cache-Control: no-store\r\n"
+    b"X-Content-Type-Options: nosniff\r\n"
+    b"Referrer-Policy: no-referrer\r\n"
+    b"Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; "
+    b"frame-ancestors 'none'; object-src 'none'; base-uri 'none'\r\n"
+)
+_OVERLOADED_BODY = b'{"error":"Server is busy. Try again shortly."}'
+_OVERLOADED_RESPONSE = (
+    b"HTTP/1.1 503 Service Unavailable\r\n"
+    b"Content-Type: application/json; charset=utf-8\r\n"
+    b"Retry-After: 2\r\n"
+    b"Connection: close\r\n"
+    + f"Content-Length: {len(_OVERLOADED_BODY)}\r\n".encode("ascii")
+    + _SECURITY_HEADERS_BYTES
+    + b"\r\n"
+    + _OVERLOADED_BODY
+)
 # Failed traces whose message isn't in memory (a restart came between ingestion and the feed) are read back from
 # storage, at most this many per feed pass.
 STORED_REASON_READS = 10
@@ -147,22 +194,36 @@ def burn_window(seconds, sums, turns, first_at, now):
 def live_window(stored, unpublished, seconds=LIVE_BURN_SECONDS):
     """Tokens a second over the turns that finished in the last `seconds`.
 
-    `stored` are turns already in `turn_speeds`; `unpublished` are finished turns of WebSocket sessions still open
-    (see `speeds.open_turns`). A session's turns move from the second list to the first when it closes, so a turn
-    in both is counted once, by its `key`."""
-    known = {turn["key"] for turn in stored}
-    extra = [turn for turn in unpublished if turn["key"] not in known]
-    turns = [*stored, *extra]
-    sums = {kind: sum(int(turn[kind]) for turn in turns) for kind in BURN_KINDS}
+    `stored` may be a single SQL-aggregated totals dict (`{"turns", ...BURN_KINDS}`) or an iterable of turns
+    already in `turn_speeds`; `unpublished` are finished turns of WebSocket sessions still open (either a list
+    of turn dicts or a pre-aggregated totals dict). When both are iterables of turn dicts, a turn in both is
+    counted once, by its `key`."""
+    if isinstance(stored, dict):
+        stored_turns = int(stored.get("turns") or 0)
+        stored_sums = {kind: int(stored.get(kind) or 0) for kind in BURN_KINDS}
+        if isinstance(unpublished, dict):
+            extra_count = int(unpublished.get("turns") or 0)
+            sums = {kind: stored_sums[kind] + int(unpublished.get(kind) or 0) for kind in BURN_KINDS}
+        else:
+            extra_count = len(unpublished)
+            sums = {kind: stored_sums[kind] + sum(int(turn[kind]) for turn in unpublished) for kind in BURN_KINDS}
+        total_turns = stored_turns + extra_count
+    else:
+        known = {turn["key"] for turn in stored}
+        extra = [turn for turn in unpublished if turn["key"] not in known]
+        extra_count = len(extra)
+        turns = [*stored, *extra]
+        total_turns = len(turns)
+        sums = {kind: sum(int(turn[kind]) for turn in turns) for kind in BURN_KINDS}
     tokens = sums["input_tokens"] + sums["output_tokens"]
-    window = {"seconds": seconds, "turns": len(turns), "open_session_turns": len(extra), "tokens": tokens,
+    window = {"seconds": seconds, "turns": total_turns, "open_session_turns": extra_count, "tokens": tokens,
               "per_second": round(tokens / seconds, 1), **sums,
               **{f"{kind}_per_second": round(sums[kind] / seconds, 1) for kind in BURN_KINDS}}
     window["message"] = (
         f"{window['per_second']:,.1f} tokens a second over the last {seconds // 60} minutes: "
         f"{window['input_tokens_per_second']:,.1f} input ({window['cached_input_tokens_per_second']:,.1f} cached) and "
-        f"{window['output_tokens_per_second']:,.1f} output, from {len(turns):,} turns"
-        + (f", {len(extra):,} of them in sessions still open." if extra else "."))
+        f"{window['output_tokens_per_second']:,.1f} output, from {total_turns:,} turns"
+        + (f", {extra_count:,} of them in sessions still open." if extra_count else "."))
     return window
 
 
@@ -283,6 +344,210 @@ def ultrafast_entitlement(seat, plan, native_tiers, account_models, configured_m
     return [], None
 
 
+class CachedResponse:
+    """Immutable pre-serialized JSON response bytes + lazily compressed gzip bytes."""
+    __slots__ = ("raw", "_gz")
+
+    def __init__(self, payload):
+        self.raw = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._gz = None
+
+    def bytes_for(self, gzip_ok):
+        if not gzip_ok:
+            return self.raw, False
+        gz = self._gz
+        if gz is None:
+            gz = gzip.compress(self.raw, compresslevel=5)
+            self._gz = gz
+        return gz, True
+
+
+def _iter_rows(db, sql, params=None):
+    """Stream ClickHouse rows when `db.iter_rows` is available, else fall back to `db.rows`."""
+    if hasattr(db, "iter_rows"):
+        return db.iter_rows(sql, params)
+    return iter(db.rows(sql, params))
+
+
+def _stream_response_lines(resp, chunk_size=65536):
+    """Yield lines from an HTTPResponse in fixed-size reads without byte-at-a-time chunked readline()."""
+    buf = bytearray()
+    while True:
+        chunk = resp.read(chunk_size)
+        if not chunk:
+            if buf:
+                yield bytes(buf).rstrip(b"\r\n")
+            return
+        start = 0
+        while True:
+            nl = chunk.find(b"\n", start)
+            if nl < 0:
+                buf.extend(chunk[start:])
+                break
+            if buf:
+                buf.extend(chunk[start:nl])
+                yield bytes(buf).rstrip(b"\r")
+                buf.clear()
+            else:
+                yield chunk[start:nl].rstrip(b"\r")
+            start = nl + 1
+
+
+def _pack_catalog(catalog):
+    """Store one Codex catalog dict zlib-compressed in RAM."""
+    if isinstance(catalog, (bytes, bytearray)):
+        return bytes(catalog)
+    return zlib.compress(json.dumps(catalog, separators=(",", ":")).encode("utf-8"), level=6)
+
+
+def _unpack_catalog(value):
+    if isinstance(value, (bytes, bytearray)):
+        return json.loads(zlib.decompress(value))
+    return value
+
+
+def _fallback_iter_body_chunks(db, trace_id, started_at=None, batch_ids=16, slice_bytes=262144):
+    """Streaming body chunk iterator fallback when `trace_chunks.iter_body_chunks` is not present."""
+    if not re.fullmatch(r"[0-9a-f]{64}", trace_id):
+        return
+    where = " AND started_at = parseDateTime64BestEffort({started:String}, 3, 'UTC')" if started_at else ""
+    params = {"id": trace_id, **({"started": started_at} if started_at else {})}
+    # Prefer chunk_ids, then legacy hash chunks, then legacy whole trace.
+    rows = db.rows(
+        f"SELECT arrayStringConcat(arrayMap(x -> toString(x), chunk_ids), ',') AS chunk_ids, "
+        f"arrayStringConcat(chunks, ',') AS chunks, length(trace) AS n "
+        f"FROM traces WHERE trace_id = {{id:String}}{where} ORDER BY ingested_at DESC LIMIT 1 "
+        f"SETTINGS max_threads = 1, max_block_size = 8",
+        params,
+    )
+    if not rows:
+        return
+    meta = rows[0]
+    raw_ids = meta.get("chunk_ids") or ""
+    if raw_ids:
+        id_list = [int(value) for value in raw_ids.split(",") if value]
+        for offset in range(0, len(id_list), batch_ids):
+            batch = id_list[offset:offset + batch_ids]
+            unique = sorted(set(batch))
+            found = {}
+            sql = (f"SELECT id, base64Encode(data) AS data FROM {trace_chunks.CHUNK_TABLE} "
+                   "WHERE id IN {ids:Array(UInt64)} SETTINGS max_threads = 1, max_block_size = 64, "
+                   "output_format_parallel_formatting = 0")
+            qparams = {"ids": "[" + ",".join(map(str, unique)) + "]"}
+            for row in _iter_rows(db, sql, qparams):
+                found[int(row["id"])] = base64.b64decode(row["data"])
+            for cid in batch:
+                yield found.get(cid, trace_chunks.MISSING)
+        return
+    raw_hashes = meta.get("chunks") or ""
+    if raw_hashes:
+        hash_list = [value for value in raw_hashes.split(",") if re.fullmatch(r"[0-9a-f]{32}", value)]
+        for offset in range(0, len(hash_list), batch_ids):
+            batch = hash_list[offset:offset + batch_ids]
+            unique = sorted(set(batch))
+            found = {}
+            sql = (f"SELECT hash, base64Encode(data) AS data FROM {trace_chunks.HASH_TABLE} "
+                   "WHERE hash IN {h:Array(String)} LIMIT 1 BY hash SETTINGS max_threads = 1, "
+                   "max_block_size = 64, output_format_parallel_formatting = 0")
+            qparams = {"h": "[" + ",".join("'" + h + "'" for h in unique) + "]"}
+            for row in _iter_rows(db, sql, qparams):
+                found[row["hash"]] = base64.b64decode(row["data"])
+            for hval in batch:
+                yield found.get(hval, trace_chunks.MISSING)
+        return
+    length = int(meta.get("n") or 0)
+    for offset in range(0, length, slice_bytes):
+        slice_rows = db.rows(
+            f"SELECT base64Encode(substring(trace, {offset + 1}, {slice_bytes})) AS data FROM traces "
+            f"WHERE trace_id = {{id:String}}{where} AND empty(chunk_ids) AND empty(chunks) "
+            "ORDER BY ingested_at DESC LIMIT 1 SETTINGS max_threads = 1, max_block_size = 1",
+            params,
+        )
+        if slice_rows and slice_rows[0].get("data"):
+            yield base64.b64decode(slice_rows[0]["data"])
+
+
+def _fallback_read_tail_chunks(db, trace_id, started_at=None, max_chunks=2, tail_bytes=262144):
+    """Fetch trailing chunks scanning backward until `=== RESPONSE ===` or `tail_bytes` is reached."""
+    if not re.fullmatch(r"[0-9a-f]{64}", trace_id):
+        return b""
+    where = " AND started_at = parseDateTime64BestEffort({started:String}, 3, 'UTC')" if started_at else ""
+    params = {"id": trace_id, **({"started": started_at} if started_at else {})}
+    max_bytes = max(4096, int(tail_bytes))
+    initial = max(1, int(max_chunks))
+    rows = db.rows(
+        f"SELECT arrayStringConcat(arrayMap(x -> toString(x), chunk_ids), ',') AS chunk_ids, "
+        f"arrayStringConcat(chunks, ',') AS chunks, length(trace) AS n "
+        f"FROM traces WHERE trace_id = {{id:String}}{where} ORDER BY ingested_at DESC LIMIT 1 "
+        f"SETTINGS max_threads = 1, max_block_size = 8",
+        params,
+    )
+    if not rows:
+        return b""
+    meta = rows[0]
+    raw_ids = meta.get("chunk_ids") or ""
+    if raw_ids:
+        id_list = [int(value) for value in raw_ids.split(",") if value]
+        if not id_list:
+            return b""
+        parts = []
+        total = 0
+        end = len(id_list)
+        step = initial
+        while end > 0 and total < max_bytes:
+            start = max(0, end - step)
+            window = id_list[start:end]
+            found = {}
+            sql = (f"SELECT id, base64Encode(data) AS data FROM {trace_chunks.CHUNK_TABLE} "
+                   "WHERE id IN {ids:Array(UInt64)} SETTINGS max_threads = 1, max_block_size = 64")
+            for row in _iter_rows(db, sql, {"ids": "[" + ",".join(map(str, sorted(set(window)))) + "]"}):
+                found[int(row["id"])] = base64.b64decode(row["data"])
+            chunk_blob = b"".join(found.get(cid, b"") for cid in window)
+            parts.append(chunk_blob)
+            total += len(chunk_blob)
+            if b"=== RESPONSE ===" in chunk_blob:
+                break
+            end = start
+            step = 4
+        return b"".join(reversed(parts))
+    raw_hashes = meta.get("chunks") or ""
+    if raw_hashes:
+        hash_list = [value for value in raw_hashes.split(",") if re.fullmatch(r"[0-9a-f]{32}", value)]
+        if not hash_list:
+            return b""
+        parts = []
+        total = 0
+        end = len(hash_list)
+        step = initial
+        while end > 0 and total < max_bytes:
+            start = max(0, end - step)
+            window = hash_list[start:end]
+            found = {}
+            sql = (f"SELECT hash, base64Encode(data) AS data FROM {trace_chunks.HASH_TABLE} "
+                   "WHERE hash IN {h:Array(String)} LIMIT 1 BY hash SETTINGS max_threads = 1, max_block_size = 64")
+            for row in _iter_rows(db, sql, {"h": "[" + ",".join("'" + h + "'" for h in sorted(set(window))) + "]"}):
+                found[row["hash"]] = base64.b64decode(row["data"])
+            chunk_blob = b"".join(found.get(hval, b"") for hval in window)
+            parts.append(chunk_blob)
+            total += len(chunk_blob)
+            if b"=== RESPONSE ===" in chunk_blob:
+                break
+            end = start
+            step = 4
+        return b"".join(reversed(parts))
+    length = int(meta.get("n") or 0)
+    if length <= 0:
+        return b""
+    start = max(1, length - max_bytes + 1)
+    slice_rows = db.rows(
+        f"SELECT base64Encode(substring(trace, {start}, {max_bytes})) AS data FROM traces "
+        f"WHERE trace_id = {{id:String}}{where} AND empty(chunk_ids) AND empty(chunks) "
+        "ORDER BY ingested_at DESC LIMIT 1 SETTINGS max_threads = 1, max_block_size = 1",
+        params,
+    )
+    return base64.b64decode(slice_rows[0]["data"]) if slice_rows and slice_rows[0].get("data") else b""
+
+
 def http(url, headers=None, method="GET", data=None, timeout=12):
     request = Request(url, headers=headers or {}, method=method, data=data)
     with urlopen(request, timeout=timeout) as response:
@@ -290,31 +555,119 @@ def http(url, headers=None, method="GET", data=None, timeout=12):
 
 
 class ClickHouse:
+    _POOL_MAX = 8
+    _POOL_IDLE_TTL = 55.0
+
     def __init__(self, config):
         self.url = config["url"].rstrip("/") + "/"
         self.database = config.get("database", "poolpilot")
         self.lock = Lock()
+        parsed = urlsplit(self.url)
+        self._scheme = parsed.scheme or "http"
+        self._host = parsed.hostname or "127.0.0.1"
+        self._port = parsed.port or (443 if self._scheme == "https" else 80)
+        self._base_path = parsed.path or "/"
+        self._pool = []  # [(conn, returned_monotonic), ...]
+        self._pool_lock = Lock()
 
         self.headers = {
             "X-ClickHouse-User": config["user"],
             "X-ClickHouse-Key": Path(config["password_file"]).read_text().strip(),
             "Content-Type": "application/octet-stream",
+            "Connection": "keep-alive",
         }
 
-    def query(self, sql, params=None, data=None):
+    def _new_conn(self, timeout=35):
+        if self._scheme == "https":
+            return http_client.HTTPSConnection(self._host, self._port, timeout=timeout)
+        return http_client.HTTPConnection(self._host, self._port, timeout=timeout)
+
+    def _acquire(self, timeout=35):
+        now = time.monotonic()
+        with self._pool_lock:
+            while self._pool:
+                conn, returned_at = self._pool.pop()
+                if now - returned_at < self._POOL_IDLE_TTL and conn.sock is not None:
+                    conn.timeout = timeout
+                    try:
+                        conn.sock.settimeout(timeout)
+                    except OSError:
+                        self._close_conn(conn)
+                        continue
+                    return conn, True
+                self._close_conn(conn)
+        return self._new_conn(timeout), False
+
+    def _release(self, conn, reusable):
+        if not reusable:
+            self._close_conn(conn)
+            return
+        with self._pool_lock:
+            if len(self._pool) < self._POOL_MAX:
+                self._pool.append((conn, time.monotonic()))
+                return
+        self._close_conn(conn)
+
+    @staticmethod
+    def _close_conn(conn):
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def close(self):
+        with self._pool_lock:
+            conns, self._pool = self._pool, []
+        for conn, _ in conns:
+            self._close_conn(conn)
+
+    def _request_target(self, sql, params=None):
         query = {"database": self.database, "query": sql}
         query.update({f"param_{key}": value for key, value in (params or {}).items()})
-        with self.lock:
-            return http(self.url + "?" + urlencode(query), self.headers, "POST", data or b"", timeout=35)
+        return self._base_path + "?" + urlencode(query)
 
+    def _open_response(self, sql, params=None, data=None, timeout=35):
+        target = self._request_target(sql, params)
+        body = data or b""
+        for attempt in (0, 1):
+            conn, reused = self._acquire(timeout)
+            try:
+                conn.request("POST", target, body=body, headers=self.headers)
+                resp = conn.getresponse()
+            except (http_client.HTTPException, OSError):
+                self._close_conn(conn)
+                if reused and attempt == 0:
+                    continue
+                raise
+            if resp.status >= 400:
+                err_body = b""
+                try:
+                    err_body = resp.read(8192)
+                finally:
+                    self._close_conn(conn)
+                raise HTTPError(self.url + target.lstrip("/"), resp.status, resp.reason, resp.headers,
+                                io.BytesIO(err_body))
+            return conn, resp
+        raise OSError("ClickHouse connection failed")
 
-    def rows(self, sql, params=None):
+    def query(self, sql, params=None, data=None):
+        conn, resp = self._open_response(sql, params, data, timeout=35)
+        reusable = False
+        try:
+            payload = resp.read()
+            reusable = not resp.will_close
+            return payload
+        finally:
+            self._release(conn, reusable)
+
+    def iter_lines(self, sql, params=None, data=None):
+        """Stream response lines from ClickHouse over a pooled keep-alive connection."""
         # ClickHouse can briefly cancel a read at its server-wide cap while another
-        # task releases memory. Retry only that error, without holding the query lock.
+        # task releases memory. Retry only that error before yielding any rows.
         for delay in (0.2, 0.5, 1, 2, None):
             try:
-                raw = self.query(sql + " FORMAT JSONEachRow", params)
-                return [json.loads(line) for line in raw.splitlines() if line]
+                conn, resp = self._open_response(sql, params, data, timeout=35)
+                break
             except HTTPError as error:
                 if delay is None or error.code != 500:
                     raise
@@ -322,6 +675,22 @@ class ClickHouse:
                     if b"MEMORY_LIMIT_EXCEEDED" not in error.read(8192):
                         raise
                 time.sleep(delay)
+        reusable = False
+        try:
+            for line in _stream_response_lines(resp):
+                yield line
+            reusable = not resp.will_close
+        finally:
+            self._release(conn, reusable)
+
+    def iter_rows(self, sql, params=None):
+        """Stream parsed JSONEachRow dicts line-by-line without buffering the full response."""
+        for line in self.iter_lines(sql + " FORMAT JSONEachRow", params):
+            if line:
+                yield json.loads(line)
+
+    def rows(self, sql, params=None):
+        return list(self.iter_rows(sql, params))
 
 
 def paid_cap(config, label, name):
@@ -583,14 +952,167 @@ def version_floor_message(subject, client, user_agent, presented, required):
             f"upgrade CLIProxyAPI to a newer Claude baseline.")
 
 
-def load_devices(path):
+def load_devices(path, limit=None):
     """Saved tailnet devices (address -> name and OS); none if the file is missing or unreadable."""
     try:
         saved = json.loads(path.read_text())
-        return {address: {"name": entry["name"], "os": entry.get("os", ""), "self": False}
-                for address, entry in saved.items() if isinstance(entry, dict) and entry.get("name")}
+        entries = [(address, {"name": entry["name"], "os": entry.get("os", ""), "self": False})
+                   for address, entry in saved.items() if isinstance(entry, dict) and entry.get("name")]
+        return dict(entries[-limit:] if limit and len(entries) > limit else entries)
     except (OSError, ValueError, AttributeError):
         return {}
+
+
+class _SQLiteStore:
+    """Small WAL-backed SQLite store with a 128 KiB page cache cap and safe reconnect."""
+
+    def __init__(self, path, schema_sql):
+        self.path = Path(path)
+        self.lock = Lock()
+        self._db = None
+        self._schema_sql = schema_sql
+        os.close(os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600))
+        self.path.chmod(0o600)
+        self._run(lambda db: db.executescript(self._schema_sql))
+
+    def _open(self):
+        if self._db is None:
+            db = sqlite3.connect(self.path, timeout=10, check_same_thread=False)
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA cache_size = -128")
+            db.execute("PRAGMA synchronous = NORMAL")
+            db.execute("PRAGMA journal_size_limit = 2097152")
+            db.execute("PRAGMA busy_timeout = 10000")
+            self._db = db
+        return self._db
+
+    def _run(self, fn):
+        with self.lock:
+            db = None
+            try:
+                db = self._open()
+                with db:
+                    return fn(db)
+            except sqlite3.Error as error:
+                if db is not None:
+                    try:
+                        db.close()
+                    except sqlite3.Error:
+                        pass
+                    if self._db is db:
+                        self._db = None
+                raise OSError(f"SQLite store {self.path.name} unavailable") from error
+
+    def close(self):
+        with self.lock:
+            if self._db is not None:
+                try:
+                    self._db.close()
+                except sqlite3.Error:
+                    pass
+                self._db = None
+
+    def __del__(self):
+        db = getattr(self, "_db", None)
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+            self._db = None
+
+
+class DeviceStore(_SQLiteStore):
+    """Lossless tailnet device history backed by SQLite (<=128 KiB cache) and migrated from devices.json."""
+
+    def __init__(self, state_dir, legacy_json_path=None):
+        super().__init__(
+            Path(state_dir) / "devices.sqlite3",
+            """
+            CREATE TABLE IF NOT EXISTS devices (
+                ip TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                os TEXT NOT NULL DEFAULT '',
+                last_seen REAL NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS devices_last_seen ON devices(last_seen DESC);
+            """,
+        )
+        if legacy_json_path is not None:
+            self.migrate_json(legacy_json_path)
+
+    def migrate_json(self, json_path):
+        path = Path(json_path)
+        if not path.exists():
+            return 0
+        entries = load_devices(path, limit=None)
+        if not entries:
+            return 0
+        try:
+            seen = float(path.stat().st_mtime)
+        except OSError:
+            seen = 0.0
+        rows = [(ip, item["name"], item.get("os", ""), seen) for ip, item in entries.items()]
+        return self._run(lambda db: db.executemany(
+            "INSERT OR IGNORE INTO devices (ip, name, os, last_seen) VALUES (?, ?, ?, ?)", rows
+        ).rowcount)
+
+    def upsert_many(self, entries, now=None):
+        if not entries:
+            return
+        seen = time.time() if now is None else float(now)
+        rows = [(ip, item["name"], item.get("os", ""), seen)
+                for ip, item in entries.items() if isinstance(item, dict) and item.get("name")]
+        if not rows:
+            return
+        self._run(lambda db: db.executemany(
+            "INSERT OR REPLACE INTO devices (ip, name, os, last_seen) VALUES (?, ?, ?, ?)", rows
+        ))
+
+    def get(self, ip):
+        row = self._run(lambda db: db.execute(
+            "SELECT name, os FROM devices WHERE ip = ?", (ip,)
+        ).fetchone())
+        if row is None:
+            return None
+        return {"name": row[0], "os": row[1], "self": False}
+
+    def recent(self, limit=MAX_TAILNET_DEVICES):
+        rows = self._run(lambda db: db.execute(
+            "SELECT ip, name, os FROM devices ORDER BY last_seen DESC LIMIT ?", (int(limit),)
+        ).fetchall())
+        # Oldest first so the newest sit at the MRU end of the insertion-ordered dict.
+        return {ip: {"name": name, "os": os_name, "self": False} for ip, name, os_name in reversed(rows)}
+
+
+class ErrorReasonStore(_SQLiteStore):
+    """Lossless side-table of provider error reasons (<=300 chars) indexed by trace_id."""
+
+    def __init__(self, state_dir):
+        super().__init__(
+            Path(state_dir) / "error-reasons.sqlite3",
+            """
+            CREATE TABLE IF NOT EXISTS error_reasons (
+                trace_id TEXT PRIMARY KEY,
+                reason TEXT NOT NULL,
+                recorded_at REAL NOT NULL
+            );
+            """,
+        )
+
+    def put(self, trace_id, reason, now=None):
+        recorded = time.time() if now is None else float(now)
+        text = (reason or "")[:300]
+        self._run(lambda db: db.execute(
+            "INSERT OR REPLACE INTO error_reasons (trace_id, reason, recorded_at) VALUES (?, ?, ?)",
+            (trace_id, text, recorded),
+        ))
+
+    def get(self, trace_id):
+        row = self._run(lambda db: db.execute(
+            "SELECT reason FROM error_reasons WHERE trace_id = ?", (trace_id,)
+        ).fetchone())
+        return row[0] if row is not None else None
 
 
 def claude_plan(organization):
@@ -692,22 +1214,55 @@ class Dashboard:
         self.token_burn_cache = (0.0, None)
         self.live_burn_cache = (0.0, None)
         self.live_burn_lock = Lock()
-        self.open_turn_files = {}
+        if hasattr(speeds, "OpenTurnCache"):
+            try:
+                if "state_dir" in inspect.signature(speeds.OpenTurnCache).parameters:
+                    self.open_turn_files = speeds.OpenTurnCache(state_dir=self.state)
+                else:
+                    self.open_turn_files = speeds.OpenTurnCache()
+            except (TypeError, ValueError):
+                self.open_turn_files = speeds.OpenTurnCache()
+        else:
+            self.open_turn_files = {}
         self.speed_failures = 0
+        self._error_reason_lock = Lock()
         self.error_reasons = {}
+        self.error_reason_store = ErrorReasonStore(self.state)
         self.tailnet_lock = Lock()
         self.devices_file = self.state / 'devices.json'
-        self.tailnet_names = load_devices(self.devices_file)
+        self.device_store = DeviceStore(self.state, legacy_json_path=self.devices_file)
+        self.tailnet_names = self.device_store.recent(MAX_TAILNET_DEVICES)
+        self._hub_device = {}
         self.tailnet_checked = float("-inf")
-        self.policy = ModelPolicy(self.proxy, self.state)
+        self.policy = ModelPolicy(self.proxy, self.state, config_path=config.get("proxy", {}).get("config_file"))
         self.catalog_lock = Lock()
         self.catalog_file = self.state / 'codex-catalog.json'
         self.catalogs = {}
         if self.catalog_file.exists():
             try:
-                self.catalogs = json.loads(self.catalog_file.read_text())
+                loaded_catalogs = json.loads(self.catalog_file.read_text())
+                if isinstance(loaded_catalogs, dict):
+                    self.catalogs = {
+                        key: _pack_catalog(value)
+                        for key, value in list(loaded_catalogs.items())[:4]
+                        if isinstance(value, dict)
+                    }
             except ValueError:
                 self.catalogs = {}
+        self._snapshot_version = 0
+        self._collect_pool = None
+        self._status_cache_lock = Lock()
+        self._status_cache = None
+        self._display_cache = None
+        self._speed_policy_cache = None
+        self._codex_cache_lock = Lock()
+        self._codex_cache = {}
+        self._codex_inflight = {}
+        self._events_cache_lock = Lock()
+        self._events_cache = {}
+        self._routing_lock = Lock()
+        self._routing_cache = {}
+        self._routing_inflight = {}
         # None forces the first inventory pass to reconcile a policy file left by an earlier run.
         self.ultrafast_auth_ids = None
         self.ultrafast_model_map = None
@@ -845,6 +1400,31 @@ class Dashboard:
                 print(f"Alert update failed: {type(error).__name__}", file=sys.stderr, flush=True)
             time.sleep(60)
 
+    def _bump_snapshot(self):
+        self._snapshot_version = getattr(self, "_snapshot_version", 0) + 1
+
+    def _get_collect_pool(self):
+        pool = getattr(self, "_collect_pool", None)
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="hub-collect")
+            self._collect_pool = pool
+            weakref.finalize(self, pool.shutdown, wait=False)
+        return pool
+
+    def _prune_removed_accounts(self, active_ids, active_names):
+        # Never wipe persisted operator/safety state (ReserveFlags, HeldOut, UltrafastChecks) on transient
+        # credential disappearance, and never prune in-memory caches when the proxy returned an empty list.
+        if not active_ids:
+            return
+        with self.lock:
+            for stale_id in [k for k in self.paid_reads if k not in active_ids]:
+                del self.paid_reads[stale_id]
+            for stale_name in [k for k in self.billing_seen if k not in active_names]:
+                del self.billing_seen[stale_name]
+            for stale_name in [k for k in self.weekly_seen if k not in active_names]:
+                del self.weekly_seen[stale_name]
+            self.quota_stale.intersection_update(active_ids)
+
     def probe_native_catalogs(self, files, cache, now):
         """Refresh each signed-in Codex account's own upstream catalog at a slow cadence."""
         jobs = []
@@ -867,12 +1447,12 @@ class Dashboard:
                 return identifier, None
 
         if jobs:
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                for identifier, tiers in pool.map(fetch, jobs):
-                    previous = cache.get(identifier, (float("-inf"), {}))[1]
-                    # A failed probe keeps earlier evidence and retries after a short delay.
-                    cache[identifier] = (now if tiers is not None else now - NATIVE_CATALOG_SECONDS + 120,
-                                         previous if tiers is None else tiers)
+            pool = self._get_collect_pool()
+            for identifier, tiers in pool.map(fetch, jobs):
+                previous = cache.get(identifier, (float("-inf"), {}))[1]
+                # A failed probe keeps earlier evidence and retries after a short delay.
+                cache[identifier] = (now if tiers is not None else now - NATIVE_CATALOG_SECONDS + 120,
+                                     previous if tiers is None else tiers)
 
     def probe_claude_plans(self, files, cache, now):
         """Refresh each signed-in Claude account's plan, which sets its share of the pool."""
@@ -895,11 +1475,11 @@ class Dashboard:
                 return identifier, None
 
         if jobs:
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                for identifier, plan in pool.map(fetch, jobs):
-                    previous = cache.get(identifier, (float("-inf"), ""))[1]
-                    cache[identifier] = (now if plan is not None else now - CLAUDE_PLAN_SECONDS + 600,
-                                         previous if plan is None else plan)
+            pool = self._get_collect_pool()
+            for identifier, plan in pool.map(fetch, jobs):
+                previous = cache.get(identifier, (float("-inf"), ""))[1]
+                cache[identifier] = (now if plan is not None else now - CLAUDE_PLAN_SECONDS + 600,
+                                     previous if plan is None else plan)
 
     def policy_path(self):
         """The scheduler plugin's policy file. `tier_policy_file` is the older name for the same setting."""
@@ -935,6 +1515,7 @@ class Dashboard:
         temporary.replace(path)
         self.ultrafast_auth_ids = auth_ids
         self.ultrafast_model_map = models
+        self._speed_policy_cache = None
 
     def collect(self):
         quota_cache = {}
@@ -1049,6 +1630,7 @@ class Dashboard:
                     self.pending_fields = {key: value for key, value in self.pending_fields.items() if current < value[0]}
                     self.snapshot = {"accounts": rows, "models": models, "proxy_ok": True, "updated_at": int(time.time())}
                     self.ultrafast_targets = ultrafast_targets
+                    self._bump_snapshot()
                 try:
                     self.publish_tier_policy([auth for _, _, auth in sorted(ultrafast_ids)], ultrafast_map)
                 except OSError as error:
@@ -1060,67 +1642,88 @@ class Dashboard:
                             return job, self.proxy.quota(provider, auth_index, upstream_id), None
                         except Exception as error:
                             return job, ({}, None), error
-                    with ThreadPoolExecutor(max_workers=3) as pool:
-                        for job, (quota, body), error in pool.map(fetch, quota_jobs):
-                            identifier, provider, auth_index, upstream_id = job
-                            old = quota_cache.get(identifier, (float("-inf"), {}))
-                            # A Codex usage reply names the account's current plan, so a plan change shows within
-                            # one usage read. A failed read keeps the last plan.
-                            live = body.get("plan_type") if provider == "codex" and isinstance(body, dict) else None
-                            if isinstance(live, str) and live:
-                                previous = plan_cache.get(identifier, (0, ""))[1]
-                                if live != previous:
-                                    known = "" if live in PLAN_WEIGHTS else " (unknown plan, its weight isn't set)"
-                                    label = plan_sources[identifier][0].get("label", names[identifier])
-                                    print(f"Codex plan: {label} reads {live}"
-                                          f"{f', was {previous}' if previous else ''}{known}", file=sys.stderr, flush=True)
-                                plan_cache[identifier] = (now, live)
-                            if quota:
-                                quota_cache[identifier] = (now, quota)
-                                quota_retry.pop(identifier, None)
-                                if provider == "codex":
-                                    self.release_quota_hold(identifier, plan_sources[identifier][1], upstream_id, quota, body)
-                            else:
-                                # Keep the last numbers and try again soon, backing off while it keeps failing,
-                                # so one refusal doesn't blank the account (or its drain place) for a whole interval.
-                                failed = quota_retry.get(identifier, (0, 0))[0] + 1
-                                wait = min(QUOTA_SECONDS, QUOTA_RETRY_SECONDS * 2 ** (failed - 1))
-                                quota_retry[identifier] = (failed, now + wait)
-                                quota_cache[identifier] = (old[0], old[1])
-                                reason = str(error) if isinstance(error, UsageReadError) else type(error).__name__ if error else "no usage windows"
-                                print(f"Usage read failed: {provider} {auth_index} {reason}; retry in {wait}s",
-                                      file=sys.stderr, flush=True)
-                            figures = drain.paid_usage(body) if provider == "claude" else None
-                            if figures is not None:
-                                self.paid_reads[identifier] = (time.time(), figures)
-                            if (provider == "claude" and isinstance(body, dict) and "cedar_ember" in body
-                                    and isinstance(body["cedar_ember"], (dict, type(None)))):
-                                self.resets.remember(identifier, reset_summary(claude_grants(body)), now)
-                                self.resets.remember_fable(identifier, fable_summary(fable_grants(body)))
+                    pool = self._get_collect_pool()
+                    for job, (quota, body), error in pool.map(fetch, quota_jobs):
+                        identifier, provider, auth_index, upstream_id = job
+                        old = quota_cache.get(identifier, (float("-inf"), {}))
+                        # A Codex usage reply names the account's current plan, so a plan change shows within
+                        # one usage read. A failed read keeps the last plan.
+                        live = body.get("plan_type") if provider == "codex" and isinstance(body, dict) else None
+                        if isinstance(live, str) and live:
+                            previous = plan_cache.get(identifier, (0, ""))[1]
+                            if live != previous:
+                                known = "" if live in PLAN_WEIGHTS else " (unknown plan, its weight isn't set)"
+                                label = plan_sources[identifier][0].get("label", names[identifier])
+                                print(f"Codex plan: {label} reads {live}"
+                                      f"{f', was {previous}' if previous else ''}{known}", file=sys.stderr, flush=True)
+                            plan_cache[identifier] = (now, live)
+                        if quota:
+                            quota_cache[identifier] = (now, quota)
+                            quota_retry.pop(identifier, None)
+                            if provider == "codex":
+                                self.release_quota_hold(identifier, plan_sources[identifier][1], upstream_id, quota, body)
+                        else:
+                            # Keep the last numbers and try again soon, backing off while it keeps failing,
+                            # so one refusal doesn't blank the account (or its drain place) for a whole interval.
+                            failed = quota_retry.get(identifier, (0, 0))[0] + 1
+                            wait = min(QUOTA_SECONDS, QUOTA_RETRY_SECONDS * 2 ** (failed - 1))
+                            quota_retry[identifier] = (failed, now + wait)
+                            quota_cache[identifier] = (old[0], old[1])
+                            reason = str(error) if isinstance(error, UsageReadError) else type(error).__name__ if error else "no usage windows"
+                            print(f"Usage read failed: {provider} {auth_index} {reason}; retry in {wait}s",
+                                  file=sys.stderr, flush=True)
+                        figures = drain.paid_usage(body) if provider == "claude" else None
+                        if figures is not None:
+                            self.paid_reads[identifier] = (time.time(), figures)
+                        if (provider == "claude" and isinstance(body, dict) and "cedar_ember" in body
+                                and isinstance(body["cedar_ember"], (dict, type(None)))):
+                            self.resets.remember(identifier, reset_summary(claude_grants(body)), now)
+                            self.resets.remember_fable(identifier, fable_summary(fable_grants(body)))
                     with self.lock:
-                        for row in rows:
-                            row["quota"] = quota_cache.get(row["id"], (0, {}))[1]
-                            if row["provider"] == "codex":
-                                row["plan"], row["weight"] = account_plan(
+                        updated_rows = []
+                        for row in self.snapshot["accounts"]:
+                            updates = {"quota": quota_cache.get(row["id"], (0, {}))[1]}
+                            if row["provider"] == "codex" and row["id"] in plan_sources:
+                                plan_val, weight_val = account_plan(
                                     "codex", *plan_sources[row["id"]], plan_cache.get(row["id"], (0, ""))[1])
-                                row["capacity_known"] = row["weight"] is not None
+                                updates["plan"] = plan_val
+                                updates["weight"] = weight_val
+                                updates["capacity_known"] = weight_val is not None
                             if row["provider"] == "claude":
-                                row["resets"] = self.resets.summary_for(row["id"])
-                                row["fable_resets"] = self.resets.fable_for(row["id"])
+                                updates["resets"] = self.resets.summary_for(row["id"])
+                                updates["fable_resets"] = self.resets.fable_for(row["id"])
+                            updated_rows.append({**row, **updates})
+                        rows = updated_rows
+                        self.snapshot = {**self.snapshot, "accounts": rows}
+                        self._bump_snapshot()
                 if reset_jobs:
-                    with ThreadPoolExecutor(max_workers=3) as pool:
-                        list(pool.map(lambda job: self.resets.poll(*job[:3], now, job[3]), reset_jobs))
+                    pool = self._get_collect_pool()
+                    list(pool.map(lambda job: self.resets.poll(*job[:3], now, job[3]), reset_jobs))
                     with self.lock:
-                        for row in rows:
-                            if row["provider"] in ("codex", "claude"):
-                                row["resets"] = self.resets.summary_for(row["id"])
+                        updated_rows = [
+                            ({**row, "resets": self.resets.summary_for(row["id"])}
+                             if row["provider"] in ("codex", "claude") else row)
+                            for row in self.snapshot["accounts"]
+                        ]
+                        rows = updated_rows
+                        self.snapshot = {**self.snapshot, "accounts": rows}
+                        self._bump_snapshot()
                 self.apply_drain_order(rows, names)
+                active_names = {file["name"] for file in files if file.get("name")}
+                active_ids = set(names)
+                if active_ids:
+                    for cache_dict in (quota_cache, quota_retry, native_cache, plan_cache):
+                        for stale_id in [k for k in cache_dict if k not in active_ids]:
+                            del cache_dict[stale_id]
+                    self._prune_removed_accounts(active_ids, active_names)
             except Exception as error:  # The thread must survive any bad pass and retry.
                 with self.lock:
                     self.snapshot = {**self.snapshot, "proxy_ok": False}
+                    self._bump_snapshot()
                 print(f"Inventory unavailable: {type(error).__name__}", file=sys.stderr, flush=True)
             with self.lock:
                 self.passes_done = current
+                self._bump_snapshot()
             self.inventory_changed.wait(15)
 
     def release_quota_hold(self, identifier, previous, upstream_id, quota, body):
@@ -1156,13 +1759,25 @@ class Dashboard:
     def apply_drain_order(self, rows, names):
         """Publish the Claude drain order as credential priorities and switch out accounts that would bill extra
         usage when they shouldn't; see drain.py."""
+        now_utc = datetime.now(timezone.utc)
         with self.lock:
-            for row in rows:
+            snap_accounts = self.snapshot.get("accounts") or ()
+            use_snapshot = bool(snap_accounts) and all(row["id"] in names for row in snap_accounts)
+            source_rows = snap_accounts if use_snapshot else rows
+            prepared = []
+            for row in source_rows:
                 if row["provider"] == "claude":
-                    row["paid"] = self.paid_state(row["id"], names[row["id"]], row["label"])
                     percent, reset = self.weekly_seen.get(names[row["id"]], (None, None))
-                    row["weekly_seen"] = percent if reset and reset > datetime.now(timezone.utc) else None
-            accounts = [dict(row) for row in rows]
+                    prepared.append({
+                        **row,
+                        "paid": self.paid_state(row["id"], names[row["id"]], row["label"]),
+                        "weekly_seen": percent if reset and reset > now_utc else None,
+                    })
+                else:
+                    prepared.append(dict(row))
+            if use_snapshot:
+                self.snapshot = {**self.snapshot, "accounts": prepared}
+            accounts = [dict(row) for row in prepared]
         order = drain.plan(accounts)
         for row in accounts:
             if row["provider"] != "claude":
@@ -1193,16 +1808,26 @@ class Dashboard:
                 print(f"Drain order update failed: {type(error).__name__}", file=sys.stderr, flush=True)
                 order.pop(row["id"])
         with self.lock:
-            for row in rows:
+            current_rows = self.snapshot["accounts"] if use_snapshot else prepared
+            final_rows = []
+            for row in current_rows:
                 step = order.get(row["id"])
                 if step is not None:
-                    row.update(priority=step["priority"], drain={"position": step["position"], "note": step["note"],
-                                                                  "out_until": step["out_until"]})
-                    if step["pause"]:
-                        row.update(available=False, status="Held out")
+                    updates = {
+                        "priority": step["priority"],
+                        "drain": {"position": step["position"], "note": step["note"], "out_until": step["out_until"]},
+                    }
+                    if step["pause"] and "paused" not in self.pending_fields.get(row["id"], (0, {}))[1]:
+                        updates.update(available=False, status="Held out")
+                    final_rows.append({**row, **updates})
+                else:
+                    final_rows.append(row)
+            if use_snapshot:
+                self.snapshot = {**self.snapshot, "accounts": final_rows}
             self.drain_head = {identifier for identifier, step in order.items() if step["watch"]}
             self.paid_serving = {names[identifier] for identifier, step in order.items()
                                  if step["priority"] == drain.PAID_PRIORITY and not step["pause"]}
+            self._bump_snapshot()
 
     def refresh_catalog(self):
         while True:
@@ -1216,6 +1841,7 @@ class Dashboard:
 
     def ingest(self):
         while True:
+            imported = 0
             try:
                 if not self.db_ready:
                     traces.init_schema(self.db)
@@ -1235,7 +1861,9 @@ class Dashboard:
                 self.record_ingest(False)
                 print(f"Trace ingestion failed: {type(error).__name__}", file=sys.stderr, flush=True)
             self.check_storage_space()
-            time.sleep(3)
+            batch_limit = getattr(traces, "MAX_FILES_PER_PASS", 500) or 500
+            if imported < batch_limit:
+                time.sleep(3)
 
     def on_trace(self, trace, raw, modified_ns):
         """Data derived from each trace as it's saved: per-turn speeds, the provider's message for a failure, and extra-usage billing."""
@@ -1251,26 +1879,71 @@ class Dashboard:
         self.note_billing(trace, raw)
         self.note_weekly(trace, raw)
 
-    def remember_reason(self, trace_id, reason):
-        if len(self.error_reasons) >= ERROR_REASONS_KEPT:
-            self.error_reasons.pop(next(iter(self.error_reasons)))
-        self.error_reasons[trace_id] = reason
-
-    def error_reason(self, trace_id, budget):
-        """A failed trace's provider message. Kept from ingestion, or read back from storage after a restart.
-
-        `budget` is a one-item list of stored reads still allowed in this feed pass, so a burst stays cheap."""
-        known = self.error_reasons.get(trace_id)
-        if known is not None or budget[0] <= 0:
-            return known or ""
-        budget[0] -= 1
+    def remember_reason(self, trace_id, reason, persist=True):
+        text = (reason or "")[:300]
+        lock = getattr(self, "_error_reason_lock", None)
+        if lock is not None:
+            lock.acquire()
         try:
-            stored = self.trace(trace_id)
-            reason = traces.error_reason(stored["trace"].encode()) if stored else ""
+            self.error_reasons.pop(trace_id, None)
+            while len(self.error_reasons) >= ERROR_REASONS_KEPT:
+                self.error_reasons.pop(next(iter(self.error_reasons)))
+            self.error_reasons[trace_id] = text
+        finally:
+            if lock is not None:
+                lock.release()
+        if persist:
+            store = getattr(self, "error_reason_store", None)
+            if store is not None:
+                try:
+                    store.put(trace_id, text)
+                except OSError:
+                    pass
+
+    def error_reason(self, trace_id, budget, started_at=None, persisted_reason=None):
+        """A failed trace's provider message. Served from the 256-entry RAM LRU, persistent SQLite side-table,
+        or read back from ClickHouse storage for legacy traces within `budget`."""
+        lock = getattr(self, "_error_reason_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            if trace_id in self.error_reasons:
+                known = self.error_reasons.pop(trace_id)
+                self.error_reasons[trace_id] = known
+                return known
+        finally:
+            if lock is not None:
+                lock.release()
+        if isinstance(persisted_reason, str) and persisted_reason:
+            text = persisted_reason[:300]
+            self.remember_reason(trace_id, text, persist=True)
+            return text
+        store = getattr(self, "error_reason_store", None)
+        if store is not None:
+            try:
+                stored_reason = store.get(trace_id)
+            except OSError:
+                stored_reason = None
+            if stored_reason is not None:
+                self.remember_reason(trace_id, stored_reason, persist=False)
+                return stored_reason
+        if budget[0] <= 0:
+            return ""
+        budget[0] -= 1
+        fetched_ok = True
+        try:
+            if "trace" in self.__dict__:
+                stored = self.trace(trace_id)
+                reason = traces.error_reason(stored["trace"].encode()) if stored else ""
+            else:
+                tail = self._read_trace_tail(trace_id, started_at=started_at, tail_bytes=262144)
+                reason = traces.error_reason(tail) if tail else ""
         except Exception:
             reason = ""
-        self.remember_reason(trace_id, reason)
-        return reason
+            fetched_ok = False
+        text = (reason or "")[:300]
+        self.remember_reason(trace_id, text, persist=fetched_ok)
+        return text
 
     def note_billing(self, trace, raw):
         """A Claude reply billed as extra usage counts at once, not at the account's next usage read: unless the
@@ -1341,34 +2014,144 @@ class Dashboard:
         except (OSError, ValueError, KeyError, IndexError):
             self.storage_space = None
 
-    def status(self):
+    def _auth_history_sig(self):
+        auth = getattr(self, "auth_history", None)
+        if auth is None:
+            return None
+        version = getattr(auth, "_version", None)
+        if version is not None:
+            return ("v", version)
+        path = getattr(auth, "path", None)
+        if path is not None:
+            try:
+                st = os.stat(path)
+                wal_sig = None
+                try:
+                    wst = os.stat(str(path) + "-wal")
+                    wal_sig = (wst.st_ino, wst.st_mtime_ns, wst.st_size)
+                except OSError:
+                    pass
+                return ("stat", st.st_ino, st.st_mtime_ns, st.st_size, wal_sig)
+            except OSError:
+                return ("missing",)
+        return None
+
+    def status(self, _policy=None, _display=None, _speed_policy=None):
         with self.lock:
-            snapshot = json.loads(json.dumps(self.snapshot))
+            base = self.snapshot
+            snapshot = {
+                **base,
+                "accounts": [dict(account) for account in base["accounts"]],
+                "models": {provider: [dict(model) for model in catalog] for provider, catalog in base["models"].items()},
+            }
             passes = {"passes_started": self.passes_started, "passes_done": self.passes_done}
-        rules, revision = self.policy.read()
+        rules, revision = self.policy.read() if _policy is None else _policy
         summaries, started = self.auth_history.summary()
         for account in snapshot['accounts']:
             account['auth'] = summaries.get(account['id'], {})
         for provider, catalog in snapshot['models'].items():
+            provider_rules = rules.get(provider, ())
             for model in catalog:
-                model['enabled'] = not excluded(model.get('slug') or model.get('id'), rules.get(provider, []))
-        return {**snapshot, **passes, 'auth_tracking_started_at': started, 'model_revision': revision, "trace_storage_ok": self.ingest_ok, "last_trace_import": self.last_import,
+                model['enabled'] = not excluded(model.get('slug') or model.get('id'), provider_rules)
+        return {**snapshot, **passes, 'auth_tracking_started_at': started, 'model_revision': revision,
+                "trace_storage_ok": self.ingest_ok, "last_trace_import": self.last_import,
                 'hub_name': self.config.get('name', 'PoolPilot'),
                 "deferred_oversize_traces": self.deferred_oversize_traces,
                 "last_catalog_refresh": self.last_catalog_refresh,
                 "ultrafast_models": self.config.get("ultrafast_models", []),
-                "speed_policy": self.speed_policy(),
-                "display": self.display(),
+                "speed_policy": self.speed_policy() if _speed_policy is None else _speed_policy,
+                "display": self.display() if _display is None else _display,
                 "inference_url": self.config["inference_url"]}
+
+    def _status_cache_key(self, revision, auth_sig, display, speed_policy):
+        with self.lock:
+            return (
+                getattr(self, "_snapshot_version", 0), id(self.snapshot),
+                self.passes_started, self.passes_done, self.ingest_ok,
+                self.last_import, self.deferred_oversize_traces, self.last_catalog_refresh,
+                revision, auth_sig, display["show_fable"],
+                speed_policy["configured"], speed_policy["ultrafast_fallback"],
+            )
+
+    def peek_status_cached(self):
+        """Non-blocking cache lookup for `/api/status` safe to call directly on the asyncio event loop."""
+        if "status" in self.__dict__:
+            return None
+        cache_lock = getattr(self, "_status_cache_lock", None)
+        if cache_lock is None:
+            return None
+        policy_peek = getattr(self.policy, "peek", None)
+        if policy_peek is None:
+            return None
+        pol = policy_peek()
+        if pol is None:
+            return None
+        display = self._peek_display()
+        speed_policy = self._peek_speed_policy()
+        auth_sig = self._auth_history_sig()
+        if display is None or speed_policy is None or auth_sig is None:
+            return None
+        key = self._status_cache_key(pol[1], auth_sig, display, speed_policy)
+        with cache_lock:
+            cached = getattr(self, "_status_cache", None)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+        return None
+
+    def status_cached(self):
+        """Pre-serialized immutable `/api/status` response bytes; 0 B/req on cache hits."""
+        rules, revision = self.policy.read()
+        display = self.display()
+        speed_policy = self.speed_policy()
+        auth_sig = self._auth_history_sig()
+        key = self._status_cache_key(revision, auth_sig, display, speed_policy)
+        cache_lock = getattr(self, "_status_cache_lock", None)
+        if cache_lock is not None and auth_sig is not None:
+            with cache_lock:
+                cached = getattr(self, "_status_cache", None)
+                if cached is not None and cached[0] == key:
+                    return cached[1]
+        entry = CachedResponse(self.status(_policy=(rules, revision), _display=display, _speed_policy=speed_policy))
+        if cache_lock is not None and auth_sig is not None:
+            with cache_lock:
+                self._status_cache = (key, entry)
+        return entry
+
+    def _peek_display(self):
+        display_file = getattr(self, "display_file", None)
+        if display_file is None:
+            return None
+        try:
+            st = os.stat(display_file)
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        cached = getattr(self, "_display_cache", None)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        return None
 
     def display(self):
         """Shared display settings. show_fable: whether the web UI and the menu show each Claude account's Fable
         weekly limit; on unless it was turned off."""
         try:
-            data = json.loads(self.display_file.read_text())
-        except (OSError, ValueError):
-            data = {}
-        return {"show_fable": not (isinstance(data, dict) and data.get("show_fable") is False)}
+            st = os.stat(self.display_file)
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        cached = getattr(self, "_display_cache", None)
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1])
+        if sig is None:
+            result = {"show_fable": True}
+        else:
+            try:
+                data = json.loads(self.display_file.read_text())
+            except (OSError, ValueError):
+                data = {}
+            result = {"show_fable": not (isinstance(data, dict) and data.get("show_fable") is False)}
+        self._display_cache = (sig, result)
+        return dict(result)
 
     def set_display(self, show_fable):
         if not isinstance(show_fable, bool):
@@ -1378,7 +2161,22 @@ class Dashboard:
             temporary = self.display_file.with_name(f".{self.display_file.name}.{os.getpid()}.tmp")
             temporary.write_text(json.dumps(settings))
             temporary.replace(self.display_file)
+            self._display_cache = None
         return self.display()
+
+    def _peek_speed_policy(self):
+        path = self.policy_path()
+        if not path:
+            return {"configured": False, "editable": False, "ultrafast_fallback": True}
+        try:
+            st = os.stat(path)
+            sig = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = (str(path), None)
+        cached = getattr(self, "_speed_policy_cache", None)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        return None
 
     def speed_policy(self):
         """The scheduler plugin's live policy file. Fallback is on unless the file says false."""
@@ -1386,12 +2184,26 @@ class Dashboard:
         if not path:
             return {"configured": False, "editable": False, "ultrafast_fallback": True}
         try:
-            data = json.loads(path.read_text())
-        except (OSError, ValueError):
-            return {"configured": False, "editable": False, "ultrafast_fallback": True}
-        configured = isinstance(data, dict) and policy_has_ultrafast(data)
-        return {"configured": configured, "editable": configured,
-                "ultrafast_fallback": configured and data.get("ultrafast_fallback") is not False}
+            st = os.stat(path)
+            sig = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = (str(path), None)
+        cached = getattr(self, "_speed_policy_cache", None)
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1])
+        if sig[1] is None:
+            result = {"configured": False, "editable": False, "ultrafast_fallback": True}
+        else:
+            try:
+                data = json.loads(path.read_text())
+            except (OSError, ValueError):
+                result = {"configured": False, "editable": False, "ultrafast_fallback": True}
+            else:
+                configured = isinstance(data, dict) and policy_has_ultrafast(data)
+                result = {"configured": configured, "editable": configured,
+                          "ultrafast_fallback": configured and data.get("ultrafast_fallback") is not False}
+        self._speed_policy_cache = (sig, result)
+        return dict(result)
 
     def set_ultrafast_fallback(self, enabled):
         if not isinstance(enabled, bool):
@@ -1411,6 +2223,7 @@ class Dashboard:
                 output.flush()
                 os.fsync(output.fileno())
             temporary.replace(path)
+            self._speed_policy_cache = None
         return self.speed_policy()
 
     def codex_catalog(self, version):
@@ -1426,27 +2239,115 @@ class Dashboard:
             catalog = self.build_codex_catalog(version)
         except (OSError, ValueError, KeyError, TypeError, ReauthError):
             with self.catalog_lock:
-                cached = self.catalogs.get(version) or next(iter(self.catalogs.values()), None)
-            if cached is None:
+                packed = self.catalogs.get(version) or next(iter(self.catalogs.values()), None)
+            if packed is None:
                 raise OSError("Codex catalog is not available yet")
-            catalog = cached
+            catalog = _unpack_catalog(packed)
         else:
             self.remember_catalog(version, catalog)
         # Apply after cache lookup, since startup can reuse another client's catalog.
         return {**catalog, "models": [codex_picker_model(m, version) for m in catalog["models"]]}
 
+    def peek_codex_catalog_cached(self, version):
+        """Non-blocking cache lookup for `/codex/models` safe to call directly on the asyncio event loop."""
+        if "codex_catalog" in self.__dict__:
+            return None
+        if not re.fullmatch(r"\d{1,3}\.\d{1,4}\.\d{1,4}", version):
+            raise ValueError("invalid client version")
+        policy_peek = getattr(self.policy, "peek", None)
+        if policy_peek is None:
+            return None
+        pol = policy_peek()
+        if pol is None:
+            return None
+        policy_rev = pol[1]
+        with self.lock:
+            cache_key = (
+                version, getattr(self, "_snapshot_version", 0), id(self.snapshot),
+                self.snapshot.get("updated_at"), getattr(self, "last_catalog_refresh", None), policy_rev,
+            )
+        lock = getattr(self, "_codex_cache_lock", None)
+        cache = getattr(self, "_codex_cache", None)
+        if lock is None or cache is None:
+            return None
+        now = time.monotonic()
+        with lock:
+            cached = cache.get(version)
+            if cached is not None and cached[0] == cache_key and now < cached[1]:
+                return cached[2]
+        return None
+
+    def codex_catalog_cached(self, version):
+        """Singleflight pre-serialized immutable `/codex/models` response bytes; 0 B/req on cache hits."""
+        if not re.fullmatch(r"\d{1,3}\.\d{1,4}\.\d{1,4}", version):
+            raise ValueError("invalid client version")
+        try:
+            _, policy_rev = self.policy.read()
+        except Exception:
+            policy_rev = None
+        with self.lock:
+            cache_key = (
+                version, getattr(self, "_snapshot_version", 0), id(self.snapshot),
+                self.snapshot.get("updated_at"), getattr(self, "last_catalog_refresh", None), policy_rev,
+            )
+        lock = self.__dict__.setdefault("_codex_cache_lock", Lock())
+        cache = self.__dict__.setdefault("_codex_cache", {})
+        inflight = self.__dict__.setdefault("_codex_inflight", {})
+        waited = False
+        while True:
+            now = time.monotonic()
+            with lock:
+                cached = cache.get(version)
+                if cached is not None and cached[0] == cache_key and now < cached[1]:
+                    return cached[2]
+                waiter = inflight.get(version)
+                if waiter is None or waited:
+                    waiter = Event()
+                    inflight[version] = waiter
+                    leader = True
+                else:
+                    leader = False
+            if not leader:
+                waiter.wait(timeout=20)
+                waited = True
+                continue
+            try:
+                entry = CachedResponse(self.codex_catalog(version))
+                ttl = CODEX_CATALOG_CACHE_SECONDS if cache_key[3] is not None else 5.0
+                with lock:
+                    cache.pop(version, None)
+                    while len(cache) >= 8:
+                        cache.pop(next(iter(cache)))
+                    cache[version] = (cache_key, time.monotonic() + ttl, entry)
+                return entry
+            finally:
+                with lock:
+                    if inflight.get(version) is waiter:
+                        inflight.pop(version, None)
+                    waiter.set()
+
     def remember_catalog(self, version, catalog):
+        packed = _pack_catalog(catalog)
         with self.catalog_lock:
-            if self.catalogs.get(version) == catalog:
+            existing = self.catalogs.get(version)
+            if existing is not None and (_pack_catalog(existing) if not isinstance(existing, bytes) else existing) == packed:
                 return
             # Keep the newest client version first; older clients rarely coexist for long.
-            self.catalogs = {version: catalog, **{key: value for key, value in self.catalogs.items()
-                                                   if key != version}}
+            self.catalogs = {version: packed, **{key: value for key, value in self.catalogs.items()
+                                                 if key != version}}
             self.catalogs = dict(list(self.catalogs.items())[:4])
             temporary = self.catalog_file.with_suffix('.tmp')
             try:
-                with open(temporary, 'w', opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
-                    json.dump(self.catalogs, output)
+                with open(temporary, 'wb', opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
+                    output.write(b"{")
+                    for index, (key, value) in enumerate(self.catalogs.items()):
+                        if index:
+                            output.write(b",")
+                        output.write(json.dumps(key).encode("utf-8"))
+                        output.write(b":")
+                        raw_json = zlib.decompress(value) if isinstance(value, (bytes, bytearray)) else json.dumps(value).encode("utf-8")
+                        output.write(raw_json)
+                    output.write(b"}")
                 temporary.replace(self.catalog_file)
             except OSError as error:
                 print(f"Catalog cache write failed: {type(error).__name__}", file=sys.stderr, flush=True)
@@ -1507,9 +2408,12 @@ class Dashboard:
                 with self.lock:
                     target = self.passes_started + 1
                     self.pending_fields[identifier] = (target, {**self.pending_fields.get(identifier, (0, {}))[1], **fields})
-                    for row in self.snapshot["accounts"]:
-                        if row["id"] == identifier:
-                            row.update(fields)
+                    new_accounts = [
+                        ({**row, **fields} if row["id"] == identifier else row)
+                        for row in self.snapshot["accounts"]
+                    ]
+                    self.snapshot = {**self.snapshot, "accounts": new_accounts}
+                    self._bump_snapshot()
                 self.inventory_changed.set()
                 return {"id": identifier, **fields, "settle": target}
         raise KeyError(identifier)
@@ -1530,9 +2434,12 @@ class Dashboard:
                     with self.lock:
                         target = self.passes_started + 1
                         self.pending_fields[identifier] = (target, {**self.pending_fields.get(identifier, (0, {}))[1], **fields})
-                        for row in self.snapshot["accounts"]:
-                            if row["id"] == identifier:
-                                row.update(fields)
+                        new_accounts = [
+                            ({**row, **fields} if row["id"] == identifier else row)
+                            for row in self.snapshot["accounts"]
+                        ]
+                        self.snapshot = {**self.snapshot, "accounts": new_accounts}
+                        self._bump_snapshot()
                 self.inventory_changed.set()
                 return {"id": identifier, "paused": paused, "settle": target}
         raise KeyError(identifier)
@@ -1557,41 +2464,68 @@ class Dashboard:
         result = self.resets.redeem(identifier, label, record["auth_index"], upstream_id, provider, kind == "fable")
         with self.lock:
             self.quota_stale.add(identifier)
+            resets_summary = self.resets.summary_for(identifier)
+            fable_summary_val = self.resets.fable_for(identifier) if provider == "claude" else None
+            new_accounts = []
             for row in self.snapshot["accounts"]:
                 if row["id"] == identifier:
-                    row["resets"] = self.resets.summary_for(identifier)
+                    updated = {**row, "resets": resets_summary}
                     if provider == "claude":
-                        row["fable_resets"] = self.resets.fable_for(identifier)
+                        updated["fable_resets"] = fable_summary_val
+                    new_accounts.append(updated)
+                else:
+                    new_accounts.append(row)
+            self.snapshot = {**self.snapshot, "accounts": new_accounts}
+            self._bump_snapshot()
         return {"id": identifier, **result, "settle": self.recollect()}
 
-    def trace_list(self, query):
-        model = query.get("model", [""])[0][:120]
-        provider = query.get("provider", [""])[0][:25]
-        tier = query.get("tier", [""])[0][:25]
-        before = query.get("before", [""])[0]
+    def _parse_trace_list_query(self, query):
+        model = (query.get("model") or [""])[0][:120]
+        provider = (query.get("provider") or [""])[0][:25]
+        tier = (query.get("tier") or [""])[0][:25]
+        before = (query.get("before") or [""])[0]
         if before and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,110}", before):
             raise ValueError("invalid cursor")
+        raw_limit = (query.get("limit") or [""])[0].strip()
+        if not raw_limit:
+            limit = TRACE_LIST_DEFAULT_LIMIT
+        else:
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                raise ValueError("invalid limit")
+            limit = max(1, min(limit, TRACE_LIST_UINT32_MAX))
         cursor = """
               AND (started_at, trace_id) < (
                   SELECT tuple(started_at, trace_id) FROM trace_metadata
                   WHERE trace_id = {before:String} LIMIT 1)
         """ if before else ""
-        rows = self.db.rows("""
-            SELECT DISTINCT trace_id, started_at, method, path, status, model, provider,
+        sql = """
+            SELECT trace_id, started_at, method, path, status, model, provider,
                    requested_tier, effective_tier, response_tier, account,
                    downstream_transport, upstream_transport, size_bytes, client_ip, user_agent
-            FROM trace_metadata
+            FROM trace_metadata FINAL
             WHERE ({model:String} = '' OR model = {model:String})
               AND ({provider:String} = '' OR provider = {provider:String})
               AND ({tier:String} = '' OR requested_tier = {tier:String})
             """ + cursor + """
-            ORDER BY started_at DESC, trace_id DESC LIMIT 50
+            ORDER BY started_at DESC, trace_id DESC LIMIT {limit:UInt32}
             SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096,
-                     optimize_read_in_order = 0, optimize_distinct_in_order = 0""",
-            {"model": model, "provider": provider, "tier": tier, "before": before})
-        for row in rows:
-            self.describe_trace(row)
-        return rows
+                     optimize_read_in_order = 1"""
+        params = {"model": model, "provider": provider, "tier": tier, "before": before, "limit": limit}
+        return sql, params
+
+    def iter_trace_list(self, query):
+        """Stream `/api/traces` rows one at a time directly from ClickHouse in O(1) RAM."""
+        sql, params = self._parse_trace_list_query(query)
+        def _gen():
+            for row in _iter_rows(self.db, sql, params):
+                self.describe_trace(row)
+                yield row
+        return _gen()
+
+    def trace_list(self, query):
+        return list(self.iter_trace_list(query))
 
     def describe_trace(self, row):
         row['fallback'] = tier_name(row.get('effective_tier', '')) if is_fallback(row) else ''
@@ -1601,37 +2535,67 @@ class Dashboard:
         row['client'] = {'device': device['name'], 'app': client_app(row.pop('user_agent', '')), 'self': device['self']}
         return row
 
-    def trace(self, identifier):
+    def _iter_trace_body_chunks(self, identifier, started_at=None):
+        if hasattr(trace_chunks, "iter_body_chunks"):
+            yield from trace_chunks.iter_body_chunks(identifier, self.db, started_at=started_at)
+            return
+        yield from _fallback_iter_body_chunks(self.db, identifier, started_at=started_at)
+
+    def _read_trace_tail(self, identifier, started_at=None, max_chunks=2, tail_bytes=262144):
+        if hasattr(trace_chunks, "read_tail_chunks"):
+            try:
+                return trace_chunks.read_tail_chunks(
+                    identifier, self.db, max_chunks=max_chunks, started_at=started_at, tail_bytes=tail_bytes
+                )
+            except TypeError:
+                return trace_chunks.read_tail_chunks(
+                    identifier, self.db, max_chunks=max_chunks, started_at=started_at
+                )
+        return _fallback_read_tail_chunks(
+            self.db, identifier, started_at=started_at, max_chunks=max_chunks, tail_bytes=tail_bytes
+        )
+
+    def trace_meta(self, identifier):
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,110}", identifier):
             raise ValueError("invalid trace")
         metadata = self.db.rows("SELECT started_at FROM trace_metadata WHERE trace_id = {id:String} LIMIT 1",
                                 {"id": identifier})
         if not metadata:
-            return None
+            return None, None
+        started_at = metadata[0]["started_at"]
         # The time and ID together match the raw table's primary key.
         rows = self.db.rows("""
             SELECT * EXCEPT (trace, chunks, chunk_ids) FROM traces
             WHERE started_at = parseDateTime64BestEffort({started:String}, 3, 'UTC') AND trace_id = {id:String}
             ORDER BY ingested_at DESC LIMIT 1 SETTINGS max_threads = 1
-            """, {"id": identifier, "started": metadata[0]["started_at"]})
+            """, {"id": identifier, "started": started_at})
         if not rows:
+            return None, None
+        return self.describe_trace(rows[0]), started_at
+
+    def trace(self, identifier):
+        meta, started_at = self.trace_meta(identifier)
+        if meta is None:
             return None
-        body = trace_chunks.bodies(self.db, [identifier], metadata[0]["started_at"]).get(identifier, b"")
-        return self.describe_trace({**rows[0], "trace": body.decode("utf-8", "replace")})
+        body = b"".join(self._iter_trace_body_chunks(identifier, started_at))
+        return {**meta, "trace": body.decode("utf-8", "replace")}
 
     def tailnet(self):
         """Tailnet address -> device, refreshed at most every five minutes and never on the request path twice.
 
-        Every device ever seen stays in devices.json, so traces keep their machine names after a device leaves the
-        tailnet or while Tailscale is unavailable. A live name replaces a saved one for the same address."""
+        Every tailnet device ever seen is persisted losslessly in SQLite (`devices.sqlite3`), fronted by a
+        512-entry hot RAM LRU so historical traces never lose machine names even at huge device counts."""
         with self.tailnet_lock:
             if time.monotonic() - self.tailnet_checked < 300:
                 return self.tailnet_names
             self.tailnet_checked = time.monotonic()
-            binary = self.config.get("tailscale_cli") or shutil.which("tailscale") or TAILSCALE_APP
+            configured = self.config.get("tailscale_cli")
+            binary = (shutil.which(configured) or configured) if configured else (shutil.which("tailscale") or TAILSCALE_APP)
             try:
+                # Pass close_fds=False with an absolute executable path so Python 3.9 uses posix_spawn on macOS
+                # instead of fork(), avoiding COW page-table duplication across the hub process.
                 status = json.loads(subprocess.run([binary, "status", "--json"], capture_output=True,
-                                                   timeout=4, check=True,
+                                                   close_fds=False, timeout=4, check=True,
                                                    env={**os.environ, "TAILSCALE_BE_CLI": "1"}).stdout)
                 live = {}
                 peers = [(status.get("Self") or {}, True)] + [(peer, False) for peer in (status.get("Peer") or {}).values()]
@@ -1642,14 +2606,40 @@ class Dashboard:
                             live[address] = {"name": name, "os": peer.get("OS", ""), "self": is_self}
             except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
                 return self.tailnet_names
-            known = {address: {**entry, "self": False} for address, entry in self.tailnet_names.items()}
-            known.update(live)
-            if known != self.tailnet_names:
-                self.tailnet_names = known
+            store = getattr(self, "device_store", None)
+            if store is not None and live:
+                try:
+                    store.upsert_many(live)
+                except OSError as error:
+                    print(f"Could not save device names: {error}", file=sys.stderr, flush=True)
+            for entry in live.values():
+                if entry.get("self"):
+                    self._hub_device = dict(entry)
+                    break
+            # Keep offline devices in recency order, then live devices at the MRU end, bounded to MAX_TAILNET_DEVICES.
+            known = {}
+            for address, entry in self.tailnet_names.items():
+                if address not in live:
+                    known[address] = {**entry, "self": False}
+            for address, entry in live.items():
+                known[address] = entry
+            while len(known) > MAX_TAILNET_DEVICES:
+                evict = next((addr for addr, ent in known.items() if not ent.get("self")), next(iter(known)))
+                known.pop(evict, None)
+            changed = known != self.tailnet_names
+            self.tailnet_names = known
+            if store is None and changed and hasattr(self, "devices_file"):
                 self.save_devices()
             return self.tailnet_names
 
     def save_devices(self):
+        store = getattr(self, "device_store", None)
+        if store is not None:
+            try:
+                store.upsert_many(self.tailnet_names)
+            except OSError as error:
+                print(f"Could not save device names: {error}", file=sys.stderr, flush=True)
+            return
         saved = {address: {"name": entry["name"], "os": entry["os"]} for address, entry in sorted(self.tailnet_names.items())}
         temporary = self.devices_file.with_name(f".{self.devices_file.name}.{os.getpid()}.tmp")
         try:
@@ -1661,18 +2651,118 @@ class Dashboard:
         except OSError as error:
             print(f"Could not save device names: {error}", file=sys.stderr, flush=True)
 
+    def _lookup_tailnet_device(self, address):
+        self.tailnet()
+        with self.tailnet_lock:
+            found = self.tailnet_names.get(address)
+            if found is not None:
+                if len(self.tailnet_names) > 1:
+                    self.tailnet_names.pop(address, None)
+                    self.tailnet_names[address] = found
+                return found
+        store = getattr(self, "device_store", None)
+        if store is None:
+            return {}
+        try:
+            found = store.get(address)
+        except OSError:
+            return {}
+        if found is None:
+            return {}
+        with self.tailnet_lock:
+            self.tailnet_names.pop(address, None)
+            while len(self.tailnet_names) >= MAX_TAILNET_DEVICES:
+                evict = next((addr for addr, ent in self.tailnet_names.items() if not ent.get("self")),
+                             next(iter(self.tailnet_names)))
+                self.tailnet_names.pop(evict, None)
+            self.tailnet_names[address] = found
+        return found
+
     def device(self, address, agent):
         if not address and not agent:
             return {"key": "untracked", "name": "Before client tracking", "os": "", "self": False}
         named = self.config.get("device_names", {})
         if not address:
             return {"key": "local", "name": named.get("local", "This hub"), "os": "macOS", "self": True}
-        found = self.tailnet().get(address, {})
+        found = self._lookup_tailnet_device(address)
         return {"key": address, "name": named.get(address) or found.get("name") or address,
                 "os": found.get("os", ""), "self": bool(found.get("self"))}
 
+    def _routing_is_fresh(self, cached, last_import, now):
+        computed_at, cached_import, burst_until, _, _ = cached
+        if cached_import == last_import:
+            return now - computed_at < ROUTING_CACHE_SECONDS
+        return now < burst_until
+
+    def peek_routing_cached(self, window):
+        """Non-blocking cache lookup for `/api/routing` safe to call directly on the asyncio event loop."""
+        if "routing" in self.__dict__:
+            return None
+        win = window if window in ROUTING_WINDOWS else "1h"
+        lock = getattr(self, "_routing_lock", None)
+        cache = getattr(self, "_routing_cache", None)
+        if lock is None or cache is None:
+            return None
+        last_import = getattr(self, "last_import", None)
+        now = time.monotonic()
+        with lock:
+            cached = cache.get(win)
+            if cached is not None and self._routing_is_fresh(cached, last_import, now):
+                return cached[4]
+        return None
+
+    def _routing_entry(self, window):
+        win = window if window in ROUTING_WINDOWS else "1h"
+        lock = self.__dict__.setdefault("_routing_lock", Lock())
+        cache = self.__dict__.setdefault("_routing_cache", {})
+        inflight = self.__dict__.setdefault("_routing_inflight", {})
+        waited = False
+        while True:
+            now = time.monotonic()
+            last_import = getattr(self, "last_import", None)
+            with lock:
+                cached = cache.get(win)
+                if cached is not None and self._routing_is_fresh(cached, last_import, now):
+                    return cached[3], cached[4]
+                waiter = inflight.get(win)
+                if waiter is None or waited:
+                    waiter = Event()
+                    inflight[win] = waiter
+                    leader = True
+                else:
+                    leader = False
+            if not leader:
+                waiter.wait(timeout=35)
+                waited = True
+                continue
+            try:
+                compute_import = getattr(self, "last_import", None)
+                result = self._compute_routing(win)
+                entry = CachedResponse(result)
+                finished = time.monotonic()
+                with lock:
+                    prev = cache.get(win)
+                    # Immediate recompute on a single new ingest; coalesce 1.5s during continuous bursts.
+                    if prev is not None and prev[1] != compute_import and (finished - prev[0]) < ROUTING_BURST_COALESCE_SECONDS:
+                        burst_until = finished + ROUTING_BURST_COALESCE_SECONDS
+                    else:
+                        burst_until = 0.0
+                    cache[win] = (finished, compute_import, burst_until, result, entry)
+                return result, entry
+            finally:
+                with lock:
+                    if inflight.get(win) is waiter:
+                        inflight.pop(win, None)
+                    waiter.set()
+
     def routing(self, window):
-        seconds, bucket = ROUTING_WINDOWS.get(window, ROUTING_WINDOWS["1h"])
+        return self._routing_entry(window)[0]
+
+    def routing_cached(self, window):
+        return self._routing_entry(window)[1]
+
+    def _compute_routing(self, win):
+        seconds, bucket = ROUTING_WINDOWS.get(win, ROUTING_WINDOWS["1h"])
         # Both values come from the fixed window table, so they are safe to place in the SQL text.
         since = f"started_at >= now() - INTERVAL {int(seconds)} SECOND"
         # Trace metadata is immutable for a given trace ID; deduplicate the narrow projection
@@ -1681,52 +2771,187 @@ class Dashboard:
                          FROM trace_metadata WHERE {since})"""
         settings = "SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096, optimize_read_in_order = 0, read_in_order_use_buffering = 0, optimize_distinct_in_order = 0, optimize_aggregation_in_order = 0"
         headline_errors = f"countIf(status >= 400 AND NOT ({HEADLINE_NOISE_SQL})) AS errors"
-        grouped = self.db.rows(f"""
-            SELECT account, provider, client_ip, user_agent,
+        app_sql = (
+            "multiIf("
+            "startsWith(lowerUTF8(user_agent), 'claude-cli/'), 'Claude Code', "
+            "startsWith(lowerUTF8(user_agent), 'codex desktop'), 'Codex desktop', "
+            "startsWith(lowerUTF8(user_agent), 'codex-tui') OR startsWith(lowerUTF8(user_agent), 'codex_cli_rs') "
+            "OR startsWith(lowerUTF8(user_agent), 'codex_exec') OR startsWith(lowerUTF8(user_agent), 'codex-cli'), 'Codex CLI', "
+            "user_agent = '', '', "
+            "if(empty(extract(user_agent, '^[^/ (;]+')), 'Other client', substring(extract(user_agent, '^[^/ (;]+'), 1, 40))"
+            ") AS app"
+        )
+        grouped_sql = f"""
+            SELECT account, provider, client_ip, {app_sql},
                    count() AS requests, {headline_errors},
                    toUInt32(toUnixTimestamp(max(started_at))) AS last_at,
                    argMax(model, started_at) AS last_model
             FROM {metadata}
-            GROUP BY account, provider, client_ip, user_agent {settings}""")
-        buckets = self.db.rows(f"""
+            GROUP BY account, provider, client_ip, app
+            ORDER BY requests DESC {settings}"""
+        accounts_sql = f"""
+            SELECT account,
+                   count() AS requests, {headline_errors},
+                   toUInt32(toUnixTimestamp(max(started_at))) AS last_at,
+                   argMax(model, started_at) AS last_model
+            FROM {metadata}
+            GROUP BY account {settings}"""
+        buckets_sql = f"""
             SELECT intDiv(toUInt32(toUnixTimestamp(started_at)), {int(bucket)}) * {int(bucket)} AS t,
                    count() AS requests, {headline_errors}
             FROM {metadata}
-            GROUP BY t ORDER BY t {settings}""")
-        current = self.db.rows(f"""
+            GROUP BY t ORDER BY t {settings}"""
+        current_sql = f"""
             SELECT provider, argMax(account, started_at) AS current_account
             FROM {metadata} WHERE status < 400 AND account != ''
-            GROUP BY provider {settings}""")
+            GROUP BY provider {settings}"""
+
         accounts, clients, edges = {}, {}, {}
-        for row in grouped:
+        total = 0
+        other_key = "other|Other"
+        other_client = None
+        other_edges = {}
+
+        def ensure_other_client():
+            nonlocal other_client
+            if other_client is None:
+                other_client = {
+                    "key": other_key,
+                    "device": {"key": "other", "name": "Other", "os": "", "self": False},
+                    "app": "Other", "requests": 0, "errors": 0, "last_at": 0, "providers": [],
+                }
+            return other_client
+
+        def fold_into_other(evicted_keys):
+            if not evicted_keys:
+                return
+            bucket_client = ensure_other_client()
+            for ckey in evicted_keys:
+                evicted = clients.pop(ckey)
+                bucket_client["requests"] += evicted["requests"]
+                bucket_client["errors"] += evicted["errors"]
+                if evicted["last_at"] > bucket_client["last_at"]:
+                    bucket_client["last_at"] = evicted["last_at"]
+                for prov in evicted["providers"]:
+                    if prov not in bucket_client["providers"]:
+                        bucket_client["providers"].append(prov)
+            evicted_set = set(evicted_keys)
+            for edge_key in [ek for ek in edges if ek[1] in evicted_set]:
+                edge = edges.pop(edge_key)
+                handle = edge_key[0]
+                oe = other_edges.setdefault(handle, {"account": handle, "client": other_key, "requests": 0})
+                oe["requests"] += edge["requests"]
+
+        self.tailnet()
+        named_devices = self.config.get("device_names", {})
+        device_cache = {}
+        account_handles = {}
+
+        def get_handle(acct_name):
+            handle = account_handles.get(acct_name)
+            if handle is None:
+                handle = account_id({"name": acct_name})
+                if len(account_handles) < 256:
+                    account_handles[acct_name] = handle
+            return handle
+
+        def resolve_device(address, has_agent):
+            if not address and not has_agent:
+                return {"key": "untracked", "name": "Before client tracking", "os": "", "self": False}
+            if not address:
+                found = device_cache.get("")
+                if found is None:
+                    found = {"key": "local", "name": named_devices.get("local", "This hub"), "os": "macOS", "self": True}
+                    device_cache[""] = found
+                return found
+            cached_dev = device_cache.get(address)
+            if cached_dev is not None:
+                return cached_dev
+            entry = self._lookup_tailnet_device(address)
+            named = named_devices.get(address)
+            if entry or named is not None:
+                found = {"key": address, "name": named or entry.get("name") or address,
+                         "os": entry.get("os", "") if entry else "", "self": bool(entry.get("self")) if entry else False}
+                if len(device_cache) < 512:
+                    device_cache[address] = found
+                return found
+            return {"key": address, "name": address, "os": "", "self": False}
+
+        for row in _iter_rows(self.db, grouped_sql):
             requests, errors, last = int(row["requests"]), int(row["errors"]), int(row["last_at"])
-            device = self.device(row["client_ip"], row["user_agent"])
-            app = client_app(row["user_agent"]) or ("Unknown client" if device["key"] != "untracked" else "Earlier requests")
-            client_key = f'{device["key"]}|{app}'
-            client = clients.setdefault(client_key, {"key": client_key, "device": device, "app": app,
-                                                     "requests": 0, "errors": 0, "last_at": 0, "providers": []})
+            if "app" in row:
+                normalized_app = row["app"] or ""
+                has_agent = bool(normalized_app)
+            else:
+                raw_ua = row.get("user_agent", "")
+                normalized_app = client_app(raw_ua)
+                has_agent = bool(raw_ua)
+            device = resolve_device(row["client_ip"], has_agent)
+            app_name = normalized_app or ("Unknown client" if device["key"] != "untracked" else "Earlier requests")
+            client_key = f'{device["key"]}|{app_name}'
+            client = clients.get(client_key)
+            if client is None:
+                client = {"key": client_key, "device": device, "app": app_name,
+                          "requests": 0, "errors": 0, "last_at": 0, "providers": []}
+                clients[client_key] = client
             client["requests"] += requests
             client["errors"] += errors
-            client["last_at"] = max(client["last_at"], last)
-            if row["provider"] and row["provider"] not in client["providers"]:
-                client["providers"].append(row["provider"])
-            if not row["account"]:
-                continue
-            handle = account_id({"name": row["account"]})
-            account = accounts.setdefault(handle, {"id": handle, "requests": 0, "errors": 0, "last_at": 0, "last_model": ""})
-            account["requests"] += requests
-            account["errors"] += errors
-            if last >= account["last_at"]:
-                account["last_at"], account["last_model"] = last, row["last_model"]
-            edge = edges.setdefault((handle, client_key), {"account": handle, "client": client_key, "requests": 0})
-            edge["requests"] += requests
-        hub = next((entry for entry in self.tailnet().values() if entry["self"]), {})
-        return {"window": window if window in ROUTING_WINDOWS else "1h", "seconds": seconds, "bucket_seconds": bucket,
+            if last > client["last_at"]:
+                client["last_at"] = last
+            provider = row["provider"]
+            if provider and provider not in client["providers"]:
+                client["providers"].append(provider)
+            acct_name = row["account"]
+            if acct_name:
+                handle = get_handle(acct_name)
+                edge_key = (handle, client_key)
+                edge = edges.get(edge_key)
+                if edge is None:
+                    edge = {"account": handle, "client": client_key, "requests": 0}
+                    edges[edge_key] = edge
+                edge["requests"] += requests
+            if len(clients) > ROUTING_MAX_CLIENTS * 2:
+                ranked = sorted(clients, key=lambda k: clients[k]["requests"], reverse=True)
+                fold_into_other(ranked[ROUTING_MAX_CLIENTS:])
+
+        for row in _iter_rows(self.db, accounts_sql):
+            requests, errors, last = int(row["requests"]), int(row["errors"]), int(row["last_at"])
+            total += requests
+            acct_name = row.get("account") or ""
+            if acct_name:
+                handle = get_handle(acct_name)
+                account = accounts.get(handle)
+                if account is None:
+                    account = {"id": handle, "requests": 0, "errors": 0, "last_at": 0, "last_model": ""}
+                    accounts[handle] = account
+                account["requests"] += requests
+                account["errors"] += errors
+                if last >= account["last_at"]:
+                    account["last_at"], account["last_model"] = last, row.get("last_model", "")
+
+        device_cache.clear()
+        account_handles.clear()
+        if len(clients) > ROUTING_MAX_CLIENTS:
+            ranked = sorted(clients, key=lambda k: clients[k]["requests"], reverse=True)
+            fold_into_other(ranked[ROUTING_MAX_CLIENTS:])
+
+        client_list = sorted(clients.values(), key=lambda c: -c["requests"])
+        edge_list = list(edges.values())
+        if other_client is not None and other_client["requests"] > 0:
+            client_list.append(other_client)
+            edge_list.extend(other_edges.values())
+
+        buckets = [{key: int(value) for key, value in row.items()} for row in _iter_rows(self.db, buckets_sql)]
+        current = {row["provider"]: account_id({"name": row["current_account"]})
+                   for row in _iter_rows(self.db, current_sql) if row["provider"]}
+        with self.tailnet_lock:
+            hub = next((entry for entry in self.tailnet_names.values() if entry.get("self")), None)
+        if not hub:
+            hub = getattr(self, "_hub_device", None) or {}
+        return {"window": win, "seconds": seconds, "bucket_seconds": bucket,
                 "generated_at": int(time.time()), "hub_device": hub.get("name", ""),
-                "total": sum(int(row["requests"]) for row in grouped),
-                "accounts": list(accounts.values()), "clients": sorted(clients.values(), key=lambda c: -c["requests"]),
-                "edges": list(edges.values()), "buckets": [{key: int(value) for key, value in row.items()} for row in buckets],
-                "current": {row["provider"]: account_id({"name": row["current_account"]}) for row in current if row["provider"]}}
+                "total": total, "accounts": list(accounts.values()), "clients": client_list,
+                "edges": edge_list, "buckets": buckets, "current": current}
 
     def stats(self):
         return self.db.rows("""
@@ -1876,25 +3101,87 @@ class Dashboard:
         except (OSError, ValueError, KeyError, IndexError):
             return None
 
+    def _stored_turn_keys(self, turns):
+        if not turns:
+            return set()
+        candidates = {turn["key"] for turn in turns if "key" in turn}
+        if not candidates:
+            return set()
+        asked_list = sorted({int(key[0]) for key in candidates})
+        known = set()
+        for offset in range(0, len(asked_list), 500):
+            batch = asked_list[offset:offset + 500]
+            sql = (f"SELECT toUnixTimestamp64Milli(started_at) AS asked_ms, input_tokens, output_tokens "
+                   f"FROM {speeds.SPEED_TABLE} FINAL "
+                   f"WHERE started_at >= fromUnixTimestamp64Milli({{lo:Int64}}) "
+                   f"AND started_at <= fromUnixTimestamp64Milli({{hi:Int64}}) "
+                   f"AND toUnixTimestamp64Milli(started_at) IN {{ms:Array(Int64)}} "
+                   f"SETTINGS max_threads = 1")
+            params = {"lo": batch[0], "hi": batch[-1], "ms": "[" + ",".join(map(str, batch)) + "]"}
+            for row in _iter_rows(self.db, sql, params):
+                key = speeds.turn_key(row["asked_ms"], row["input_tokens"], row["output_tokens"])
+                if key in candidates:
+                    known.add(key)
+        return known
+
+    def _dedup_open_turns(self, unpublished):
+        if not unpublished:
+            return []
+        known = self._stored_turn_keys(unpublished)
+        if not known:
+            return unpublished
+        return [turn for turn in unpublished if turn["key"] not in known]
+
+    def _dedup_open_summary(self, summary):
+        recent = summary.get("recent_turns") or ()
+        if not recent:
+            return summary
+        known = self._stored_turn_keys(recent)
+        if not known:
+            return summary
+        adjusted = {"turns": int(summary.get("turns") or 0),
+                    **{kind: int(summary.get(kind) or 0) for kind in BURN_KINDS}}
+        deduped = set()
+        for turn in recent:
+            key = turn.get("key")
+            if key in known and key not in deduped:
+                deduped.add(key)
+                adjusted["turns"] = max(0, adjusted["turns"] - 1)
+                for kind in BURN_KINDS:
+                    adjusted[kind] = max(0, adjusted[kind] - int(turn.get(kind) or 0))
+        return adjusted
+
     def live_burn(self):
         """Tokens a second over the last five minutes, from every turn that finished in them (see `live_window`).
 
-        A WebSocket session's trace is published only when the socket closes, so its finished turns are also read
-        from the proxy's spool files while it is still open; otherwise Codex would show up minutes late."""
+        Aggregates `turn_speeds` in ClickHouse SQL (1 row, O(1) memory even at 1M turns/5m) and adds finished turns
+        of open WebSocket sessions not yet published to ClickHouse."""
         with self.live_burn_lock:
             cached_at, cached = self.live_burn_cache
             if cached is not None and time.time() - cached_at < LIVE_BURN_CACHE_SECONDS:
                 return cached
             seconds = LIVE_BURN_SECONDS
-            stored = [{"key": speeds.turn_key(row["asked_ms"], row["input_tokens"], row["output_tokens"]), **row}
-                      for row in self.db.rows(f"""
-                SELECT toUnixTimestamp64Milli(started_at) AS asked_ms, {', '.join(BURN_KINDS)}
+            sums_sql = ", ".join(f"sum({kind}) AS {kind}" for kind in BURN_KINDS)
+            agg_rows = self.db.rows(f"""
+                SELECT count() AS turns, {sums_sql}
                 FROM {speeds.SPEED_TABLE} FINAL
                 WHERE started_at >= now() - INTERVAL {seconds + LIVE_BURN_LONGEST_TURN} SECOND
                   AND started_at + toIntervalMillisecond(total_ms) >= now64(3) - INTERVAL {seconds} SECOND
-                SETTINGS max_threads = 1""")]
-            unpublished = speeds.open_turns(self.logs, time.time() - seconds, self.open_turn_files)
-            result = live_window(stored, unpublished, seconds)
+                SETTINGS max_threads = 1""")
+            stored_totals = agg_rows[0] if agg_rows else {"turns": 0, **{kind: 0 for kind in BURN_KINDS}}
+            since = time.time() - seconds
+            if hasattr(speeds, "open_turns_summary"):
+                try:
+                    summary = speeds.open_turns_summary(
+                        self.logs, since, self.open_turn_files, check_stored=self._stored_turn_keys
+                    )
+                except TypeError:
+                    summary = speeds.open_turns_summary(self.logs, since, self.open_turn_files)
+                unpublished = self._dedup_open_summary(summary)
+            else:
+                raw_open = speeds.open_turns(self.logs, since, self.open_turn_files)
+                unpublished = self._dedup_open_turns(raw_open)
+            result = live_window(stored_totals, unpublished, seconds)
             self.live_burn_cache = (time.time(), result)
             return result
 
@@ -1974,13 +3261,14 @@ class Dashboard:
         since = min(now, max(float(since), now - EVENT_WINDOW))
         limit = max(1, min(int(limit), 500))
         with self.lock:
-            snapshot = json.loads(json.dumps(self.snapshot))
+            snapshot = {"proxy_ok": self.snapshot.get("proxy_ok"),
+                        "accounts": [dict(account) for account in self.snapshot.get("accounts", ())]}
         seats = ", ".join(account["label"] for account in snapshot["accounts"]
                           if account["provider"] == "codex" and account.get("ultrafast")) or "the Ultrafast account"
         public = self.config.get("public_url", "").rstrip("/")
         items, cursor, traces_ok = [], since, True
         try:
-            rows = self.db.rows("""
+            rows = list(_iter_rows(self.db, """
                 SELECT trace_id, toUnixTimestamp64Milli(started_at) AS started_ms,
                        toUnixTimestamp64Milli(max(ingested_at)) AS ingested_ms, status, method, path, model, provider,
                        account, requested_tier, effective_tier, client_ip, user_agent
@@ -1989,7 +3277,7 @@ class Dashboard:
                   AND ((status >= 400 AND NOT (""" + NOISE_SQL + """)) OR (""" + FALLBACK_SQL + """))
                 GROUP BY ALL
                 ORDER BY ingested_ms DESC, trace_id DESC LIMIT {limit:UInt32}
-                SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096, optimize_read_in_order = 0, read_in_order_use_buffering = 0, optimize_distinct_in_order = 0, optimize_aggregation_in_order = 0""", {"since": int(since * 1000), "limit": limit})
+                SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096, optimize_read_in_order = 0, read_in_order_use_buffering = 0, optimize_distinct_in_order = 0, optimize_aggregation_in_order = 0""", {"since": int(since * 1000), "limit": limit}))
         except (OSError, ValueError, KeyError):
             rows, traces_ok = [], False
         reads = [STORED_REASON_READS]
@@ -2003,13 +3291,20 @@ class Dashboard:
             subject = row["model"] or row["path"] or "A request"
             fallback = is_fallback(row)
             served = tier_name(row["effective_tier"])
-            base = {"id": f"trace:{row['trace_id']}", "at": int(row["started_ms"]) / 1000, "recorded_at": recorded,
+            started_ms = int(row["started_ms"])
+            base = {"id": f"trace:{row['trace_id']}", "at": started_ms / 1000, "recorded_at": recorded,
                     "provider": row["provider"], "account": label, "model": row["model"], "status": status,
                     "client": client, "fallback": fallback, "trace_id": row["trace_id"],
                     "url": f"{public}/#traces/{row['trace_id']}" if public else ""}
             where = f" on {label}" if label else ""
             source = f" ({client})" if client else ""
-            reason = self.error_reason(row["trace_id"], reads) if status >= 400 else ""
+            if status >= 400:
+                started_str = (datetime.fromtimestamp(started_ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.")
+                               + f"{started_ms % 1000:03d}") if started_ms > 0 else None
+                reason = self.error_reason(row["trace_id"], reads, started_at=started_str,
+                                           persisted_reason=row.get("error_reason"))
+            else:
+                reason = ""
             floor = VERSION_FLOOR.search(reason)
             if floor:
                 items.append({**base, "kind": "client_version_rejected", "severity": "error", "reason": reason,
@@ -2052,22 +3347,176 @@ class Dashboard:
                 "open_issues": self.open_issues(snapshot), "events": items[:limit], "request_fidelity": fidelity,
                 "speeds": speed_report, "token_burn": self.optional_token_burn() if traces_ok else None}
 
+    def _events_cache_key(self, since, limit, now, speed_policy):
+        if not math.isfinite(since):
+            raise ValueError("Invalid event cursor")
+        since_val = float(since)
+        since_norm = ("window",) if since_val <= now - EVENT_WINDOW else round(min(now, since_val), 3)
+        limit_norm = max(1, min(int(limit), 500))
+        auth_sig = self._auth_history_sig()
+        health = self.trace_health(now)
+        with self.lock:
+            state_key = (
+                getattr(self, "_snapshot_version", 0), id(self.snapshot),
+                getattr(self, "last_import", None), self.ingest_ok,
+                getattr(self, "deferred_oversize_traces", 0),
+                getattr(self, "last_catalog_refresh", None),
+                auth_sig, speed_policy["ultrafast_fallback"],
+                self.storage_space, health,
+            )
+        return (since_norm, limit_norm, state_key)
+
+    def peek_events_cached(self, since=0.0, limit=100):
+        """Non-blocking cache lookup for `/api/events` safe to call directly on the asyncio event loop."""
+        if "events" in self.__dict__:
+            return None
+        speed_policy = self._peek_speed_policy()
+        if speed_policy is None:
+            return None
+        now = time.time()
+        cache_key = self._events_cache_key(since, limit, now, speed_policy)
+        lock = getattr(self, "_events_cache_lock", None)
+        cache = getattr(self, "_events_cache", None)
+        if lock is None or cache is None:
+            return None
+        mono = time.monotonic()
+        with lock:
+            cached = cache.get(cache_key)
+            if cached is not None and mono < cached[0]:
+                return cached[1]
+        return None
+
+    def events_cached(self, since=0.0, limit=100):
+        """Short-lived pre-serialized `/api/events` cache (2s TTL, bounded LRU) for concurrent pollers."""
+        now = time.time()
+        cache_key = self._events_cache_key(since, limit, now, self.speed_policy())
+        lock = self.__dict__.setdefault("_events_cache_lock", Lock())
+        cache = self.__dict__.setdefault("_events_cache", {})
+        mono = time.monotonic()
+        with lock:
+            cached = cache.get(cache_key)
+            if cached is not None and mono < cached[0]:
+                return cached[1]
+        entry = CachedResponse(self.events(since, limit))
+        with lock:
+            cache.pop(cache_key, None)
+            while len(cache) >= 16:
+                cache.pop(next(iter(cache)))
+            cache[cache_key] = (time.monotonic() + EVENTS_CACHE_SECONDS, entry)
+        return entry
+
+
+_STATIC_ASSET_LOCK = Lock()
+_STATIC_ASSET_CACHE = {}  # filename -> ((ino, mtime_ns, size), CachedResponse)
+_STATIC_ASSETS = {
+    "/": ("index.html", "text/html"),
+    "/app.js": ("app.js", "text/javascript"),
+    "/style.css": ("style.css", "text/css"),
+    "/icon.svg": ("icon.svg", "image/svg+xml"),
+}
+_JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+_HEALTH_OK_RESPONSE = CachedResponse({"ok": True})
+_T3_UNAUTH_RESPONSE = CachedResponse({"error": "Present the usage-source key at the hub's public URL."})
+_INVALID_CLIENT_KEY_RESPONSE = CachedResponse({"error": "Invalid client key."})
+_INVALID_VERSION_RESPONSE = CachedResponse({"error": "Invalid client version."})
+_INVALID_EVENTS_RESPONSE = CachedResponse({"error": "Expected a numeric event cursor and an integer limit."})
+_FORBIDDEN_RESPONSE = CachedResponse({"error": "Open PoolPilot from an authorized Tailscale device."})
+_STREAM_SENTINEL = object()
+_STREAM_FLUSH_BYTES = 32768
+
+
+def _accepts_gzip_header(header):
+    if not header or "gzip" not in header.lower():
+        return False
+    for part in header.lower().split(","):
+        token, *params = [item.strip() for item in part.split(";")]
+        if token in ("gzip", "x-gzip"):
+            for param in params:
+                if param.startswith("q="):
+                    try:
+                        if float(param[2:]) <= 0:
+                            return False
+                    except ValueError:
+                        pass
+            return True
+    return False
+
+
+def _peek_static_asset(name):
+    path = WEB / name
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with _STATIC_ASSET_LOCK:
+        cached = _STATIC_ASSET_CACHE.get(name)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    return None
+
+
+def _cached_static_asset(name):
+    path = WEB / name
+    st = os.stat(path)
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with _STATIC_ASSET_LOCK:
+        cached = _STATIC_ASSET_CACHE.get(name)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    entry = CachedResponse(path.read_bytes())
+    with _STATIC_ASSET_LOCK:
+        _STATIC_ASSET_CACHE[name] = (sig, entry)
+    return entry
+
+
+def _default_max_connections():
+    """Derive connection headroom dynamically from RLIMIT_NOFILE instead of a fixed 4,096 ceiling."""
+    try:
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft > 0 and soft != resource.RLIM_INFINITY:
+            if soft > 128:
+                return max(64, min(soft - 128, int(soft * 0.75)))
+            return max(16, soft // 2)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return HTTP_MAX_CONNECTIONS
+
+
+def _status_line(status):
+    try:
+        phrase = HTTPStatus(status).phrase
+    except ValueError:
+        phrase = ""
+    return f"HTTP/1.1 {status} {phrase}\r\n".encode("ascii")
+
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     server_version = "PoolPilot"
     app: Dashboard
 
     def log_message(self, *_):
         pass
 
+    def setup(self):
+        super().setup()
+        if hasattr(self.connection, "settimeout"):
+            self.connection.settimeout(HTTP_REQUEST_TIMEOUT)
+
+    def accepts_gzip(self):
+        headers = getattr(self, "headers", None)
+        return _accepts_gzip_header(headers.get("Accept-Encoding", "") if headers else "")
+
     def handle_one_request(self):
         """Alert calls are logged with caller, status, duration and what was handed off, so a bot reporting
         "fetch failed" can be checked against whether its request ever reached the hub."""
         started = time.monotonic()
+        self.path, self.command = "", None
         self.sent_status, self.handed_off, self.failure = None, None, None
         super().handle_one_request()
         path = urlsplit(getattr(self, "path", "") or "").path
-        if path.startswith("/api/alerts"):
+        if self.command and path.startswith("/api/alerts"):
             headers = getattr(self, "headers", None) or {}
             record = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": "alerts_api", "method": self.command,
                       "path": path, "status": self.sent_status, "ms": round((time.monotonic() - started) * 1000),
@@ -2075,22 +3524,192 @@ class Handler(BaseHTTPRequestHandler):
                       "handed_off": self.handed_off, "error": self.failure}
             print(json.dumps({key: value for key, value in record.items() if value is not None}), file=sys.stderr, flush=True)
 
+    def _send_security_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+
     def respond(self, status, payload, content_type="application/json; charset=utf-8"):
         self.sent_status = status
-        data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode()
+        is_json = content_type.startswith("application/json")
+        want_gzip = is_json and self.accepts_gzip()
+        gzipped = False
+        if hasattr(payload, "bytes_for"):
+            data, gzipped = payload.bytes_for(want_gzip)
+        else:
+            data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            if want_gzip:
+                data = gzip.compress(data, compresslevel=5)
+                gzipped = True
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
+            if is_json:
+                self.send_header("Vary", "Accept-Encoding")
+            if gzipped:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+            self._send_security_headers()
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError) as error:
             self.failure = f"client hung up before the reply: {type(error).__name__}"
+            self.close_connection = True
+
+    def respond_trace_stream(self, meta, chunks_iter):
+        """Stream `/api/traces/<id>` JSON directly to `wfile` in <=64 KiB escaped UTF-8 chunks without full-body decode."""
+        it = iter(chunks_iter)
+        first = next(it, None)
+        self.sent_status = 200
+        use_gzip = self.accepts_gzip()
+        use_chunked = getattr(self, "request_version", "HTTP/1.1") >= "HTTP/1.1"
+        compressor = zlib.compressobj(5, zlib.DEFLATED, 16 + zlib.MAX_WBITS) if use_gzip else None
+        headers_sent = False
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Vary", "Accept-Encoding")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+            if use_chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            else:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self._send_security_headers()
+            self.end_headers()
+            headers_sent = True
+            if self.command == "HEAD":
+                return
+
+            def write_frame(data):
+                if not data:
+                    return
+                if use_chunked:
+                    self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                else:
+                    self.wfile.write(data)
+
+            def emit(raw_bytes):
+                if not raw_bytes:
+                    return
+                if compressor is not None:
+                    write_frame(compressor.compress(raw_bytes))
+                else:
+                    write_frame(raw_bytes)
+
+            clean_meta = {k: v for k, v in meta.items() if k != "trace"}
+            prefix = json.dumps(clean_meta, ensure_ascii=False).encode("utf-8")
+            emit(prefix[:-1] + b',"trace":"' if len(prefix) > 2 else b'{"trace":"')
+
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+            def stream_chunk(raw_chunk):
+                if not raw_chunk:
+                    return
+                view = memoryview(raw_chunk)
+                for offset in range(0, len(view), TRACE_STREAM_SLICE_BYTES):
+                    text = decoder.decode(view[offset:offset + TRACE_STREAM_SLICE_BYTES], final=False)
+                    if text:
+                        emit(json.dumps(text, ensure_ascii=False)[1:-1].encode("utf-8"))
+
+            if first is not None:
+                stream_chunk(first)
+                for chunk in it:
+                    stream_chunk(chunk)
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                emit(json.dumps(tail, ensure_ascii=False)[1:-1].encode("utf-8"))
+            emit(b'"}')
+            if compressor is not None:
+                write_frame(compressor.flush())
+            if use_chunked:
+                self.wfile.write(b"0\r\n\r\n")
+        except (BrokenPipeError, ConnectionResetError) as error:
+            self.failure = f"client hung up before the reply: {type(error).__name__}"
+            self.close_connection = True
+        except Exception:
+            if headers_sent:
+                self.close_connection = True
+                return
+            raise
+
+    def respond_json_envelope_stream(self, prefix_bytes, items_iter, suffix_bytes_or_fn):
+        """Stream a JSON array (or object wrapping an array) row-by-row over chunked HTTP in O(1) RAM."""
+        it = iter(items_iter)
+        first = next(it, _STREAM_SENTINEL)
+        self.sent_status = 200
+        use_gzip = self.accepts_gzip()
+        use_chunked = getattr(self, "request_version", "HTTP/1.1") >= "HTTP/1.1"
+        compressor = zlib.compressobj(5, zlib.DEFLATED, 16 + zlib.MAX_WBITS) if use_gzip else None
+        headers_sent = False
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", _JSON_CONTENT_TYPE)
+            self.send_header("Vary", "Accept-Encoding")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+            if use_chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            else:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self._send_security_headers()
+            self.end_headers()
+            headers_sent = True
+            if self.command == "HEAD":
+                return
+
+            buf = bytearray()
+
+            def write_frame(data):
+                if not data:
+                    return
+                if use_chunked:
+                    self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                else:
+                    self.wfile.write(data)
+
+            def flush_buf():
+                if not buf:
+                    return
+                raw = bytes(buf)
+                buf.clear()
+                if compressor is not None:
+                    write_frame(compressor.compress(raw))
+                else:
+                    write_frame(raw)
+
+            def emit(raw_bytes):
+                if not raw_bytes:
+                    return
+                buf.extend(raw_bytes)
+                if len(buf) >= _STREAM_FLUSH_BYTES:
+                    flush_buf()
+
+            emit(prefix_bytes)
+            if first is not _STREAM_SENTINEL:
+                emit(json.dumps(first, ensure_ascii=False).encode("utf-8"))
+                for item in it:
+                    emit(b",")
+                    emit(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+            suffix = suffix_bytes_or_fn() if callable(suffix_bytes_or_fn) else suffix_bytes_or_fn
+            emit(suffix)
+            flush_buf()
+            if compressor is not None:
+                write_frame(compressor.flush())
+            if use_chunked:
+                self.wfile.write(b"0\r\n\r\n")
+        except (BrokenPipeError, ConnectionResetError) as error:
+            self.failure = f"client hung up before the reply: {type(error).__name__}"
+            self.close_connection = True
+        except Exception:
+            if headers_sent:
+                self.close_connection = True
+                return
+            raise
 
     def send_error(self, code, message=None, explain=None):
         messages = {400: "Malformed HTTP request.", 404: "Not found.", 501: "This HTTP method is not supported."}
@@ -2126,12 +3745,9 @@ class Handler(BaseHTTPRequestHandler):
         key_file = self.app.config.get("events_key_file")
         if not key_file or self.client_address[0] != "127.0.0.1":
             return False
-        try:
-            key = Path(key_file).read_text().strip()
-        except OSError:
-            return False
+        expected = usage_source._cached_bearer(key_file)
         supplied = self.headers.get("Authorization", "")
-        return bool(key) and hmac.compare_digest(supplied.encode(), f"Bearer {key}".encode())
+        return bool(expected) and hmac.compare_digest(supplied.encode(), expected)
 
     def usage_source(self, url):
         """T3 Code's usage page reads the pool here; see usage_source.py."""
@@ -2139,8 +3755,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(401, {"error": "Present the usage-source key at the hub's public URL."})
             return
         try:
-            self.respond(*usage_source.handle(self.app, self.command, url.path,
-                                              lambda: self.read_body(require_content_type=False), url.query))
+            self.respond(*usage_source.handle_cached(self.app, self.command, url.path,
+                                                     lambda: self.read_body(require_content_type=False), url.query))
         except ReauthError as error:
             self.respond(error.status, {"error": str(error)})
         except (OSError, KeyError, ValueError):
@@ -2152,7 +3768,7 @@ class Handler(BaseHTTPRequestHandler):
             self.usage_source(path)
             return
         if path.path == "/health" and self.client_address[0] == "127.0.0.1":
-            self.respond(200, {"ok": True})
+            self.respond(200, _HEALTH_OK_RESPONSE)
             return
         if path.path == "/codex/models":
             auth = self.headers.get("Authorization", "")
@@ -2162,7 +3778,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 version = parse_qs(path.query).get("client_version", [CODEX_CLIENT_VERSION])[0]
-                self.respond(200, self.app.codex_catalog(version))
+                getter = getattr(self.app, "codex_catalog_cached", None) or self.app.codex_catalog
+                self.respond(200, getter(version))
             except ValueError:
                 self.respond(400, {"error": "Invalid client version."})
             except (OSError, KeyError):
@@ -2170,14 +3787,36 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.path == "/api/alerts" and (self.allowed() or self.events_key_ok()):
             try:
-                self.respond(200, {"alerts": self.app.alerts.pending(), "unacknowledged": self.app.alerts.unacknowledged_count()})
+                alerts = self.app.alerts
+                if hasattr(alerts, "iter_pending"):
+                    unacked = alerts.unacknowledged_count()
+                    suffix = f'],"unacknowledged":{int(unacked)}}}'.encode("utf-8")
+                    pending_it = alerts.iter_pending()
+                    if hasattr(pending_it, "__enter__"):
+                        with pending_it as it:
+                            self.respond_json_envelope_stream(b'{"alerts":[', it, suffix)
+                    else:
+                        self.respond_json_envelope_stream(b'{"alerts":[', pending_it, suffix)
+                else:
+                    try:
+                        rows = alerts.pending(limit=None)
+                    except TypeError:
+                        rows = alerts.pending()
+                    unacked = alerts.unacknowledged_count()
+                    self.respond_json_envelope_stream(
+                        b'{"alerts":[', iter(rows),
+                        f'],"unacknowledged":{int(unacked)}}}'.encode("utf-8"),
+                    )
             except OSError:
                 self.respond(503, {"error": "Alerts are temporarily unavailable."})
             return
         if path.path == "/api/events" and (self.allowed() or self.events_key_ok()):
             try:
                 query = parse_qs(path.query)
-                self.respond(200, self.app.events(float(query.get("since", ["0"])[0]), int(query.get("limit", ["100"])[0])))
+                since = float(query.get("since", ["0"])[0])
+                limit = int(query.get("limit", ["100"])[0])
+                getter = getattr(self.app, "events_cached", None) or self.app.events
+                self.respond(200, getter(since, limit))
             except ValueError:
                 self.respond(400, {"error": "Expected a numeric event cursor and an integer limit."})
             except (OSError, KeyError, IndexError):
@@ -2187,13 +3826,12 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(403, {"error": "Open PoolPilot from an authorized Tailscale device."})
             return
         try:
-            assets = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
-                      "/style.css": ("style.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
-            if path.path in assets:
-                name, content_type = assets[path.path]
-                self.respond(200, (WEB / name).read_bytes(), content_type + "; charset=utf-8")
+            if path.path in _STATIC_ASSETS:
+                name, content_type = _STATIC_ASSETS[path.path]
+                self.respond(200, _cached_static_asset(name), content_type + "; charset=utf-8")
             elif path.path == "/api/status":
-                self.respond(200, self.app.status())
+                getter = getattr(self.app, "status_cached", None) or self.app.status
+                self.respond(200, getter())
             elif path.path == '/api/auth/history':
                 query = parse_qs(path.query)
                 account = query.get('account', [''])[0]
@@ -2207,14 +3845,27 @@ class Handler(BaseHTTPRequestHandler):
                                    "token_burn": self.app.optional_token_burn(),
                                    "live_burn": self.app.optional_live_burn()})
             elif path.path == "/api/routing":
-                self.respond(200, self.app.routing(parse_qs(path.query).get("window", ["1h"])[0]))
+                getter = getattr(self.app, "routing_cached", None) or self.app.routing
+                self.respond(200, getter(parse_qs(path.query).get("window", ["1h"])[0]))
             elif re.fullmatch(r'/api/reauth/[A-Za-z0-9_-]{43}', path.path):
                 self.respond(200, self.app.reauth.status(path.path.rsplit('/', 1)[1], self.headers.get('Tailscale-User-Login', '').casefold()))
             elif path.path == "/api/traces":
-                self.respond(200, self.app.trace_list(parse_qs(path.query)))
+                query = parse_qs(path.query, keep_blank_values=True)
+                if hasattr(self.app, "iter_trace_list") and "trace_list" not in self.app.__dict__:
+                    self.respond_json_envelope_stream(b"[", self.app.iter_trace_list(query), b"]")
+                else:
+                    self.respond(200, self.app.trace_list(query))
             elif path.path.startswith("/api/traces/"):
-                trace = self.app.trace(path.path.removeprefix("/api/traces/"))
-                self.respond(200 if trace else 404, trace or {"error": "Trace not found."})
+                identifier = path.path.removeprefix("/api/traces/")
+                if hasattr(self.app, "trace_meta") and "trace" not in self.app.__dict__:
+                    meta, started_at = self.app.trace_meta(identifier)
+                    if meta is None:
+                        self.respond(404, {"error": "Trace not found."})
+                    else:
+                        self.respond_trace_stream(meta, self.app._iter_trace_body_chunks(identifier, started_at))
+                else:
+                    trace = self.app.trace(identifier)
+                    self.respond(200 if trace else 404, trace or {"error": "Trace not found."})
             else:
                 self.respond(404, {"error": "Not found."})
         except ReauthError as error:
@@ -2222,6 +3873,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as error:
             messages = {"Invalid history filter": "Invalid sign-in history account or cursor.",
                         "invalid cursor": "Invalid trace cursor. Refresh the trace list.",
+                        "invalid limit": "Invalid trace limit.",
                         "invalid trace": "Invalid trace identifier."}
             self.respond(400, {"error": messages.get(str(error), "Invalid request parameters.")})
         except (OSError, KeyError, IndexError):
@@ -2229,9 +3881,45 @@ class Handler(BaseHTTPRequestHandler):
                         "/api/auth/history": "Sign-in history"}.get(path.path, "Dashboard data")
             self.respond(503, {"error": f"{resource} is temporarily unavailable. Try again shortly."})
 
+    def respond_alerts_claim(self):
+        alerts = self.app.alerts
+        if hasattr(alerts, "claim_stream"):
+            with alerts.claim_stream() as stream:
+                handed = []
+                overflow = 0
+
+                def tracked():
+                    nonlocal overflow
+                    for alert in stream:
+                        if len(handed) < 4096:
+                            handed.append(f"{alert['id']}:{alert['reason']}")
+                        else:
+                            overflow += 1
+                        yield alert
+
+                prefix = f'{{"generated_at":{json.dumps(stream.generated_at)},"alerts":['.encode("utf-8")
+                self.respond_json_envelope_stream(
+                    prefix,
+                    tracked(),
+                    lambda: f'],"unacknowledged":{int(stream.unacknowledged)}}}'.encode("utf-8"),
+                )
+                if overflow:
+                    handed.append(f"...+{overflow} more")
+                self.handed_off = handed
+            return
+        try:
+            result = alerts.claim(limit=None)
+        except TypeError:
+            result = alerts.claim()
+        self.handed_off = [f"{alert['id']}:{alert['reason']}" for alert in result["alerts"]]
+        self.respond(200, result)
+
     def alert_action(self, body):
         if self.path == "/api/alerts/claim":
-            result = self.app.alerts.claim()
+            try:
+                result = self.app.alerts.claim(limit=None)
+            except TypeError:
+                result = self.app.alerts.claim()
             self.handed_off = [f"{alert['id']}:{alert['reason']}" for alert in result["alerts"]]
             return result
         if self.path == "/api/alerts/ack":
@@ -2248,7 +3936,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/api/alerts/claim", "/api/alerts/ack") and self.events_key_ok():
             try:
                 body = self.read_body(require_content_type=False)
-                self.respond(200, self.alert_action(body))
+                if self.path == "/api/alerts/claim":
+                    self.respond_alerts_claim()
+                else:
+                    self.respond(200, self.alert_action(body))
             except ReauthError as error:
                 self.respond(error.status, {"error": str(error)})
             except ValueError:
@@ -2277,7 +3968,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.app.refresh.set()
                 self.respond(200, result)
                 return
-            if self.path in ("/api/alerts/claim", "/api/alerts/ack"):
+            if self.path == "/api/alerts/claim":
+                self.respond_alerts_claim()
+                return
+            if self.path == "/api/alerts/ack":
                 self.respond(200, self.alert_action(body))
                 return
             if self.path == "/api/speed-policy":
@@ -2346,6 +4040,552 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(503, {"error": "The proxy could not apply this action."})
 
 
+async def _async_write_and_drain(writer, data):
+    writer.write(data)
+    await writer.drain()
+
+
+class _AsyncWFile:
+    """Backpressured binary writer bridging a worker thread's Handler.wfile to an asyncio StreamWriter."""
+    __slots__ = ("_loop", "_writer", "_timeout")
+
+    def __init__(self, loop, writer, timeout):
+        self._loop = loop
+        self._writer = writer
+        self._timeout = timeout
+
+    def write(self, data):
+        if not data:
+            return 0
+        if isinstance(data, memoryview):
+            data = data.tobytes()
+        fut = asyncio.run_coroutine_threadsafe(_async_write_and_drain(self._writer, data), self._loop)
+        try:
+            fut.result(timeout=self._timeout)
+        except (ConnectionError, RuntimeError, OSError, FutureCancelledError) as error:
+            raise BrokenPipeError("client disconnected") from error
+        except (TimeoutError, FutureTimeoutError) as error:
+            raise BrokenPipeError("client write timed out") from error
+        return len(data)
+
+    def flush(self):
+        pass
+
+
+class BoundedHTTPServer:
+    """Asyncio-backed keep-alive HTTP server with an event-loop fast path and isolated worker pools.
+
+    Auth checks and pre-serialized `CachedResponse`/`CachedPayload` hits (`/health`, `/api/status`,
+    `/codex/models`, `/api/events`, `/api/routing`, `/t3/*`, static web assets) are served directly
+    on the asyncio event loop with zero thread-pool hops. Cold cache misses, queries, and mutations
+    run on `_pool`, while heavy `/api/traces*` streaming runs on an isolated `_stream_pool` so slow
+    trace downloads can never starve interactive or control endpoints."""
+
+    def __init__(self, server_address, RequestHandlerClass, *,
+                 max_workers=HTTP_MAX_WORKERS, stream_workers=None, max_connections=None,
+                 idle_timeout=HTTP_IDLE_TIMEOUT, request_timeout=HTTP_REQUEST_TIMEOUT):
+        self.RequestHandlerClass = RequestHandlerClass
+        self.max_workers = max(1, int(max_workers))
+        self.stream_workers = (
+            max(1, int(stream_workers)) if stream_workers is not None
+            else max(1, min(self.max_workers, HTTP_MAX_STREAM_WORKERS))
+        )
+        self.max_connections = (
+            max(1, int(max_connections)) if max_connections is not None
+            else _default_max_connections()
+        )
+        self.idle_timeout = float(idle_timeout)
+        self.request_timeout = float(request_timeout)
+
+        host, port = server_address
+        family = socket.AF_INET6 if ":" in str(host) else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+            sock.listen(min(1024, self.max_connections))
+            sock.setblocking(False)
+        except Exception:
+            sock.close()
+            raise
+        self._sock = sock
+        self.server_address = sock.getsockname()[:2]
+        self.server_name = str(self.server_address[0])
+        self.server_port = int(self.server_address[1])
+
+        self._pool = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="hub-http")
+        self._stream_pool = ThreadPoolExecutor(max_workers=self.stream_workers, thread_name_prefix="hub-stream")
+        self._state_lock = Lock()
+        self._loop = None
+        self._stop_event = None
+        self._shutdown_requested = False
+        self._stopped = Event()
+        self._active_connections = 0
+        self._client_tasks = set()
+        self._closed = False
+        self._fast_hits = 0
+        self._pool_dispatches = 0
+        self._stream_dispatches = 0
+        self._date_cache = (-1, b"")
+        self._can_fast_path = (
+            isinstance(RequestHandlerClass, type)
+            and issubclass(RequestHandlerClass, Handler)
+            and RequestHandlerClass.do_GET is Handler.do_GET
+            and RequestHandlerClass.do_POST is Handler.do_POST
+            and RequestHandlerClass.handle_one_request is Handler.handle_one_request
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.server_close()
+
+    def _date_header_bytes(self):
+        sec = int(time.time())
+        cached_sec, cached_val = self._date_cache
+        if sec != cached_sec:
+            cached_val = f"Date: {formatdate(sec, usegmt=True)}\r\n".encode("ascii")
+            self._date_cache = (sec, cached_val)
+        return cached_val
+
+    @staticmethod
+    def _parse_fast_request(request_line, header_lines):
+        parts = request_line.rstrip(b"\r\n").split()
+        if len(parts) != 3:
+            return None
+        method_b, target_b, version_b = parts
+        if version_b not in (b"HTTP/1.1", b"HTTP/1.0"):
+            return None
+        try:
+            method = method_b.decode("ascii")
+            target = target_b.decode("iso-8859-1")
+        except UnicodeDecodeError:
+            return None
+        headers = {}
+        for raw_line in header_lines:
+            if not raw_line or raw_line[0] in (32, 9):  # obsolete folded header -> sync parser
+                return None
+            colon = raw_line.find(b":")
+            if colon <= 0:
+                return None
+            name = raw_line[:colon].strip().decode("iso-8859-1").lower()
+            value = raw_line[colon + 1:].strip().decode("iso-8859-1")
+            if name in headers:
+                headers[name] = headers[name] + ", " + value
+            else:
+                headers[name] = value
+        if "transfer-encoding" in headers:
+            return None
+        conn_tokens = {tok.strip().lower() for tok in headers.get("connection", "").split(",") if tok.strip()}
+        if version_b == b"HTTP/1.1":
+            close_conn = "close" in conn_tokens
+        else:
+            close_conn = "keep-alive" not in conn_tokens
+        return method, target, headers, close_conn
+
+    @staticmethod
+    def _fast_allowed(app, client_ip, headers):
+        cfg = getattr(app, "config", None)
+        if not isinstance(cfg, dict):
+            return None
+        public_url = cfg.get("public_url")
+        identities = cfg.get("allowed_tailscale_users")
+        if public_url is None or identities is None:
+            return None
+        login = headers.get("tailscale-user-login", "").casefold()
+        host = headers.get("host", "").casefold()
+        return (
+            client_ip == "127.0.0.1"
+            and host == urlsplit(public_url).netloc.casefold()
+            and login in {identity.casefold() for identity in identities}
+        )
+
+    @staticmethod
+    def _fast_events_key_ok(app, client_ip, headers):
+        cfg = getattr(app, "config", None)
+        if not isinstance(cfg, dict):
+            return False
+        key_file = cfg.get("events_key_file")
+        if not key_file or client_ip != "127.0.0.1":
+            return False
+        expected = usage_source._cached_bearer(key_file)
+        supplied = headers.get("authorization", "")
+        return bool(expected) and hmac.compare_digest(supplied.encode(), expected)
+
+    def _try_fast_path(self, method, target, headers, body_bytes, client_ip):
+        app = getattr(self.RequestHandlerClass, "app", None)
+        if app is None:
+            return None
+        url = urlsplit(target)
+        path = url.path
+        if path.startswith("/api/alerts"):
+            return None
+        if path.startswith("/t3/"):
+            if method not in ("GET", "POST"):
+                return None
+            cfg = getattr(app, "config", None)
+            if not isinstance(cfg, dict):
+                return None
+            if not usage_source.key_ok(cfg, client_ip, headers.get("authorization", "")):
+                return 401, _T3_UNAUTH_RESPONSE, _JSON_CONTENT_TYPE
+            if method == "GET":
+                try:
+                    status, payload = usage_source.handle_cached(app, "GET", path, lambda: {}, url.query)
+                    return status, payload, _JSON_CONTENT_TYPE
+                except Exception:
+                    return None
+            try:
+                body = json.loads(body_bytes or b"{}")
+            except (ValueError, UnicodeDecodeError):
+                return None
+            if not isinstance(body, dict):
+                return None
+            if path == usage_source.PREFIX + "reset-quota":
+                return 200, usage_source._RESET_OK_PAYLOAD, _JSON_CONTENT_TYPE
+            if path == usage_source.PREFIX + "api-call":
+                if str(body.get("method") or "GET").upper() == "GET":
+                    try:
+                        status, payload = usage_source.handle_cached(app, "POST", path, lambda: body, url.query)
+                        return status, payload, _JSON_CONTENT_TYPE
+                    except Exception:
+                        return None
+            return None
+        if method != "GET":
+            return None
+        if path == "/health" and client_ip == "127.0.0.1":
+            return 200, _HEALTH_OK_RESPONSE, _JSON_CONTENT_TYPE
+        if path == "/codex/models":
+            proxy = getattr(app, "proxy", None)
+            client_key = getattr(proxy, "client_key", None)
+            if client_key is None:
+                return None
+            auth = headers.get("authorization", "")
+            expected = f"Bearer {client_key}"
+            if not hmac.compare_digest(auth.encode(), expected.encode()):
+                return 401, _INVALID_CLIENT_KEY_RESPONSE, _JSON_CONTENT_TYPE
+            version = parse_qs(url.query).get("client_version", [CODEX_CLIENT_VERSION])[0]
+            if not re.fullmatch(r"\d{1,3}\.\d{1,4}\.\d{1,4}", version):
+                return 400, _INVALID_VERSION_RESPONSE, _JSON_CONTENT_TYPE
+            peek = getattr(app, "peek_codex_catalog_cached", None)
+            if peek is None:
+                return None
+            try:
+                entry = peek(version)
+            except Exception:
+                return None
+            if entry is not None:
+                return 200, entry, _JSON_CONTENT_TYPE
+            return None
+        if path == "/api/events":
+            allowed = self._fast_allowed(app, client_ip, headers)
+            if allowed is None:
+                return None
+            if not (allowed or self._fast_events_key_ok(app, client_ip, headers)):
+                return 403, _FORBIDDEN_RESPONSE, _JSON_CONTENT_TYPE
+            try:
+                query = parse_qs(url.query)
+                since = float(query.get("since", ["0"])[0])
+                limit = int(query.get("limit", ["100"])[0])
+            except ValueError:
+                return 400, _INVALID_EVENTS_RESPONSE, _JSON_CONTENT_TYPE
+            peek = getattr(app, "peek_events_cached", None)
+            if peek is None:
+                return None
+            try:
+                entry = peek(since, limit)
+            except ValueError:
+                return 400, _INVALID_EVENTS_RESPONSE, _JSON_CONTENT_TYPE
+            except Exception:
+                return None
+            if entry is not None:
+                return 200, entry, _JSON_CONTENT_TYPE
+            return None
+        allowed = self._fast_allowed(app, client_ip, headers)
+        if allowed is None:
+            return None
+        if not allowed:
+            return 403, _FORBIDDEN_RESPONSE, _JSON_CONTENT_TYPE
+        if path in _STATIC_ASSETS:
+            name, content_type = _STATIC_ASSETS[path]
+            entry = _peek_static_asset(name)
+            if entry is not None:
+                return 200, entry, content_type + "; charset=utf-8"
+            return None
+        if path == "/api/status":
+            peek = getattr(app, "peek_status_cached", None)
+            if peek is not None:
+                try:
+                    entry = peek()
+                except Exception:
+                    return None
+                if entry is not None:
+                    return 200, entry, _JSON_CONTENT_TYPE
+            return None
+        if path == "/api/routing":
+            peek = getattr(app, "peek_routing_cached", None)
+            if peek is not None:
+                try:
+                    entry = peek(parse_qs(url.query).get("window", ["1h"])[0])
+                except Exception:
+                    return None
+                if entry is not None:
+                    return 200, entry, _JSON_CONTENT_TYPE
+            return None
+        return None
+
+    async def _write_fast_response(self, writer, status, payload, content_type, accept_encoding, close_conn):
+        is_json = content_type.startswith("application/json")
+        want_gzip = is_json and _accepts_gzip_header(accept_encoding)
+        gzipped = False
+        if hasattr(payload, "bytes_for"):
+            data, gzipped = payload.bytes_for(want_gzip)
+        else:
+            data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            if want_gzip:
+                data = gzip.compress(data, compresslevel=5)
+                gzipped = True
+        head = [
+            _status_line(status),
+            b"Server: PoolPilot\r\n",
+            self._date_header_bytes(),
+            f"Content-Type: {content_type}\r\n".encode("ascii"),
+        ]
+        if is_json:
+            head.append(b"Vary: Accept-Encoding\r\n")
+        if gzipped:
+            head.append(b"Content-Encoding: gzip\r\n")
+        head.append(f"Content-Length: {len(data)}\r\n".encode("ascii"))
+        head.append(_SECURITY_HEADERS_BYTES)
+        if close_conn:
+            head.append(b"Connection: close\r\n")
+        head.append(b"\r\n")
+        writer.write(b"".join(head))
+        if data:
+            writer.write(data)
+        await asyncio.wait_for(writer.drain(), timeout=self.request_timeout)
+
+    @staticmethod
+    def _is_stream_route(request_line):
+        parts = request_line.split(None, 2)
+        if len(parts) < 2 or parts[0] not in (b"GET", b"HEAD"):
+            return False
+        raw_path = parts[1].split(b"?", 1)[0]
+        return raw_path == b"/api/traces" or raw_path.startswith(b"/api/traces/")
+
+    def _dispatch_sync(self, raw_request, client_address, loop, writer):
+        handler = object.__new__(self.RequestHandlerClass)
+        handler.request = None
+        handler.connection = None
+        handler.client_address = client_address
+        handler.server = self
+        handler.rfile = io.BytesIO(raw_request)
+        handler.wfile = _AsyncWFile(loop, writer, self.request_timeout)
+        handler.close_connection = True
+        handler.handle_one_request()
+        return bool(handler.close_connection)
+
+    async def _handle_client(self, reader, writer):
+        if self._active_connections >= self.max_connections:
+            try:
+                # Drain any already-sent request bytes so close() emits a clean FIN instead of TCP RST.
+                try:
+                    await asyncio.wait_for(reader.read(8192), timeout=0.05)
+                except (asyncio.TimeoutError, ConnectionError, OSError):
+                    pass
+                writer.write(_OVERLOADED_RESPONSE)
+                await asyncio.wait_for(writer.drain(), timeout=1.0)
+                if writer.can_write_eof():
+                    writer.write_eof()
+            except Exception:
+                pass
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return
+        self._active_connections += 1
+        task = asyncio.current_task()
+        if task is not None:
+            self._client_tasks.add(task)
+        peer = writer.get_extra_info("peername") or ("127.0.0.1", 0)
+        client_address = (peer[0], peer[1]) if isinstance(peer, tuple) and len(peer) >= 2 else ("127.0.0.1", 0)
+        loop = asyncio.get_running_loop()
+        try:
+            while True:
+                try:
+                    request_line = await asyncio.wait_for(reader.readline(), timeout=self.idle_timeout)
+                except ValueError:
+                    writer.write(b"HTTP/1.1 414 Request-URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                    break
+                except (asyncio.TimeoutError, ConnectionError, OSError):
+                    break
+                if not request_line:
+                    break
+                if len(request_line) > 8192:
+                    writer.write(b"HTTP/1.1 414 Request-URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                    break
+                header_buf = bytearray(request_line)
+                header_lines = []
+                header_count = 0
+                content_length = 0
+                bad_length = False
+                expect_continue = False
+                headers_ok = True
+                while True:
+                    try:
+                        line = await asyncio.wait_for(reader.readline(), timeout=self.request_timeout)
+                    except ValueError:
+                        writer.write(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        await writer.drain()
+                        headers_ok = False
+                        break
+                    except (asyncio.TimeoutError, ConnectionError, OSError):
+                        headers_ok = False
+                        break
+                    if not line:
+                        headers_ok = False
+                        break
+                    header_buf.extend(line)
+                    if line in (b"\r\n", b"\n"):
+                        break
+                    header_lines.append(line.rstrip(b"\r\n"))
+                    header_count += 1
+                    if header_count > HTTP_MAX_HEADERS or len(header_buf) > HTTP_MAX_HEADER_BYTES:
+                        writer.write(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        await writer.drain()
+                        headers_ok = False
+                        break
+                    low = line.lower()
+                    if low.startswith(b"content-length:"):
+                        try:
+                            content_length = int(line.split(b":", 1)[1].strip())
+                        except ValueError:
+                            bad_length = True
+                    elif low.startswith(b"expect:") and b"100-continue" in low:
+                        expect_continue = True
+                if not headers_ok:
+                    break
+                force_close = False
+                body = b""
+                if not bad_length and 0 < content_length <= 16384:
+                    if expect_continue:
+                        writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                        await writer.drain()
+                    try:
+                        body = await asyncio.wait_for(reader.readexactly(content_length), timeout=self.request_timeout)
+                    except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, OSError):
+                        break
+                    header_buf.extend(body)
+                elif bad_length or content_length < 0 or content_length > 16384:
+                    force_close = True
+
+                # True asyncio event-loop fast path: serve auth checks + warm cached payloads with 0 thread hops.
+                if self._can_fast_path and not force_close:
+                    parsed = self._parse_fast_request(request_line, header_lines)
+                    if parsed is not None:
+                        method, target, hdrs, close_conn = parsed
+                        fast = self._try_fast_path(method, target, hdrs, body, client_address[0])
+                        if fast is not None:
+                            status, payload, content_type = fast
+                            self._fast_hits += 1
+                            try:
+                                await self._write_fast_response(
+                                    writer, status, payload, content_type,
+                                    hdrs.get("accept-encoding", ""), close_conn,
+                                )
+                            except (asyncio.TimeoutError, ConnectionError, OSError):
+                                break
+                            if close_conn:
+                                break
+                            continue
+
+                if self._is_stream_route(request_line):
+                    executor = self._stream_pool
+                    self._stream_dispatches += 1
+                else:
+                    executor = self._pool
+                    self._pool_dispatches += 1
+                try:
+                    close_conn = await loop.run_in_executor(
+                        executor, self._dispatch_sync, bytes(header_buf), client_address, loop, writer)
+                except (asyncio.CancelledError, ConnectionError, OSError):
+                    break
+                if close_conn or force_close:
+                    break
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._active_connections -= 1
+            if task is not None:
+                self._client_tasks.discard(task)
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    def serve_forever(self):
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+        async def _run():
+            stop_event = asyncio.Event()
+            with self._state_lock:
+                self._loop = loop
+                self._stop_event = stop_event
+                if self._shutdown_requested:
+                    return
+            server = await asyncio.start_server(self._handle_client, sock=self._sock, limit=65536)
+            try:
+                await stop_event.wait()
+            finally:
+                server.close()
+                tasks = list(self._client_tasks)
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                await server.wait_closed()
+
+        try:
+            loop.run_until_complete(_run())
+        finally:
+            with self._state_lock:
+                self._loop = None
+                self._stop_event = None
+            try:
+                loop.close()
+            finally:
+                self._stopped.set()
+
+    def shutdown(self):
+        with self._state_lock:
+            self._shutdown_requested = True
+            loop = self._loop
+            stop_event = self._stop_event
+        if loop is not None and stop_event is not None:
+            try:
+                loop.call_soon_threadsafe(stop_event.set)
+            except RuntimeError:
+                pass
+            self._stopped.wait(timeout=5)
+
+    def server_close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._pool.shutdown(wait=True)
+        self._stream_pool.shutdown(wait=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("config", type=Path)
@@ -2371,7 +4611,7 @@ def main():
         return
     app = Dashboard(config)
     Handler.app = app
-    with ThreadingHTTPServer(("127.0.0.1", int(config.get("port", 8319))), Handler) as server:
+    with BoundedHTTPServer(("127.0.0.1", int(config.get("port", 8319))), Handler) as server:
         app.start()
         server.serve_forever()
 

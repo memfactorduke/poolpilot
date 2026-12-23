@@ -21,9 +21,11 @@ Every check is appended verbatim to checks.jsonl beside the state, so a later in
 import argparse
 from datetime import datetime, timezone
 import fcntl
+import gzip
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 try:
@@ -35,6 +37,9 @@ except ImportError:  # Python < 3.9: fall back to the box's own zone
 UNREACHABLE_BEFORE_NOTICE = 3600  # seconds of failed checks before Mem is told
 UNCONFIRMED_AFTER = 1800  # a send still pending this long is looked up, never resent blind
 ATTEMPTS_PER_DAY = 3
+ROTATE_LOG_BYTES = 4 * 1024 * 1024  # lossless stream-rotation threshold (4 MiB)
+ROTATE_CHUNK_BYTES = 65536
+_YEAR_MONTH = re.compile(r"^\d{4}-\d{2}")
 
 
 def state_dir():
@@ -56,10 +61,11 @@ def clock(moment_text):
 class Book:
     """The state file, locked for the whole command so overlapping runs can't interleave."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, rotate_bytes=ROTATE_LOG_BYTES):
         directory.mkdir(parents=True, exist_ok=True)
         self.path = directory / "notice-state.json"
         self.log_path = directory / "checks.jsonl"
+        self.rotate_bytes = rotate_bytes
         self.lock = open(directory / "notice-state.lock", "w")
         fcntl.flock(self.lock, fcntl.LOCK_EX)
         self.state = json.loads(self.path.read_text()) if self.path.exists() else {}
@@ -72,9 +78,47 @@ class Book:
         temporary.write_text(json.dumps(self.state, indent=2) + "\n")
         os.replace(temporary, self.path)
 
+    def _archive_month(self, record):
+        at = record.get("at") if isinstance(record, dict) else None
+        if isinstance(at, str):
+            match = _YEAR_MONTH.match(at)
+            if match:
+                return match.group(0)
+        return datetime.now(timezone.utc).strftime("%Y-%m")
+
+    def _rotate_log(self, record):
+        """Losslessly stream-rotate checks.jsonl into checks.YYYY-MM.jsonl.gz in 64 KiB blocks."""
+        archive_path = self.log_path.with_name(f"checks.{self._archive_month(record)}.jsonl.gz")
+        prev_size = archive_path.stat().st_size if archive_path.exists() else None
+        try:
+            with open(self.log_path, "rb") as source, gzip.open(archive_path, "ab") as archive:
+                while True:
+                    chunk = source.read(ROTATE_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    archive.write(chunk)
+        except BaseException:
+            if prev_size is None:
+                try:
+                    archive_path.unlink()
+                except OSError:
+                    pass
+            else:
+                try:
+                    os.truncate(archive_path, prev_size)
+                except OSError:
+                    pass
+            raise
+        with open(self.log_path, "wb"):
+            pass
+
     def log(self, record):
-        with open(self.log_path, "a") as output:
-            output.write(json.dumps(record, ensure_ascii=False) + "\n")
+        line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+        with open(self.log_path, "ab") as output:
+            output.write(line)
+            size = output.tell()
+        if self.rotate_bytes and size > self.rotate_bytes:
+            self._rotate_log(record)
 
     def today(self, now):
         notice = self.state["notice"]

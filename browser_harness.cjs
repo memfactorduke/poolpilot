@@ -18,7 +18,7 @@ const match = (n, s) => {
 };
 
 function loadApp({autoCreate = true} = {}) {
-  const elements = new Map(), timers = new Map();
+  const elements = new Map(), timers = new Map(), frames = new Map();
   let tid = 0, allowAuto = true;
   class Element {
     constructor(tag = 'div') {
@@ -58,12 +58,13 @@ function loadApp({autoCreate = true} = {}) {
     location: {hash: '', origin: 'https://hub.invalid'}, history: {replaceState() {}},
     getComputedStyle: () => ({display: 'none'}), ResizeObserver: class { observe() {} },
     setTimeout: cb => (timers.set(++tid, cb), tid), clearTimeout: id => timers.delete(id),
+    requestAnimationFrame: cb => (frames.set(++tid, cb), tid), cancelAnimationFrame: id => frames.delete(id),
     setInterval: cb => (ctx.tick = cb, ++tid), clearInterval() {},
   });
   vm.runInContext(code, ctx);
   allowAuto = autoCreate;
   const queue = () => { const r = []; ctx.request = (route, body) => new Promise((resolve, reject) => r.push({route, body, resolve, reject})); return r; };
-  return Object.assign(ctx, {run: c => vm.runInContext(c, ctx), el, timers, Element, queue});
+  return Object.assign(ctx, {run: c => vm.runInContext(c, ctx), el, timers, frames, Element, queue});
 }
 
 function runTest(fn) {

@@ -109,4 +109,73 @@ runTest(async () => {
   const cur = zApp.loadTraces(false); zReqs.shift().resolve([{trace_id: 'new', path: '/new'}]); await cur;
   staleReq.resolve([{trace_id: 'stale', path: '/stale'}]); await stale;
   assert.equal(rows.children.at(-1).dataset.trace, 'new');
+
+  // Lossless memory bounds: >2 MiB detail copy & expand without truncation, closeDetail frees detailRaw & DOM,
+  // notices cap at 10 preserving errors over non-errors, activityCache LRU capped at 20,
+  // windowed trace pagination keeps full traceItems while bounding rendered <tr>s <= 120 and clears on tab leave
+  const dApp = dash(), dReqs = dApp.queue();
+  let copied = '';
+  dApp.navigator = {clipboard: {writeText: async text => { copied = text; }}};
+  dApp.el('detail-code').append(new dApp.Element('span'));
+  dApp.el('detail-code').lastElementChild = dApp.el('detail-code').children[0];
+  const bigBody = 'A'.repeat(2400000) + 'TAIL-END';
+  const opening = dApp.showDetail({trace_id: 'big', status: 200, model: 'm', path: '/v1', started_at: 1000});
+  dReqs.shift().resolve({trace: `=== REQUEST BODY ===\n${bigBody}`});
+  await opening;
+  assert.equal(dApp.run('detailSections.size'), 1);
+  assert.equal(dApp.run('detailRaw.length'), `=== REQUEST BODY ===\n${bigBody}`.length);
+  const pre = dApp.el('trace-body').querySelector('pre');
+  assert.ok(pre.textContent.length < 210000 && pre.textContent.endsWith('\n…'));
+  const copyBtn = dApp.el('trace-body').querySelector('.copy-sec');
+  await copyBtn.handlers.click({preventDefault() {}});
+  assert.equal(copied.length, bigBody.length);
+  assert.ok(copied.endsWith('TAIL-END'));
+  const expandBtn = dApp.el('trace-body').querySelectorAll('button').find(b => b.textContent === 'Show all');
+  expandBtn.handlers.click({preventDefault() {}});
+  assert.equal(pre.textContent.length, bigBody.length);
+  assert.ok(pre.textContent.endsWith('TAIL-END'));
+  dApp.closeDetail();
+  assert.equal(dApp.run('detailRaw'), '');
+  assert.equal(dApp.run('detailSections.size'), 0);
+  assert.equal(dApp.el('trace-body').children.length, 0);
+
+  dApp.notice('Sticky error', 'error');
+  for (let i = 0; i < 12; i++) dApp.notice(`Info ${i}`, 'info');
+  assert.equal(dApp.run('notices.size'), 10);
+  assert.equal(dApp.run('notices.has("Sticky error")'), true);
+  assert.equal(dApp.el('notice').children.length, 10);
+  for (let i = 0; i < 15; i++) dApp.notice(`Err ${i}`, 'error');
+  assert.equal(dApp.run('notices.size'), 10);
+
+  for (let i = 0; i < 25; i++) dApp.run(`setActivityCache("a${i}", {at: 1, events: []})`);
+  assert.equal(dApp.run('activityCache.size'), 20);
+  assert.equal(dApp.run('activityCache.has("a0")'), false);
+  assert.equal(dApp.run('activityCache.has("a24")'), true);
+
+  const cApp = loadApp(), cReqs = cApp.queue(), cRows = cApp.el('trace-rows');
+  let tableTop = 0;
+  cRows.getBoundingClientRect = () => ({top: tableTop, bottom: tableTop + 6000, height: 6000});
+  cApp.window.innerHeight = 800;
+  cApp.run('snapshot = {trace_storage_ok: true}; page = "traces";');
+  for (let p = 0; p < 3; p++) {
+    const reqP = cApp.loadTraces(p > 0);
+    cReqs.shift().resolve(Array.from({length: 50}, (_, i) => ({trace_id: `t-${p}-${i}`, path: '/v1'})));
+    await reqP;
+  }
+  assert.equal(cApp.run('traceItems.length'), 150);
+  assert.ok(cRows.children.length <= 120);
+  assert.equal(cRows.children[0].dataset.trace, 't-0-0');
+  assert.equal(cRows.children.at(-1).dataset.spacer, 'true');
+  tableTop = -5200;
+  cApp.run('renderVirtualTable(traceVirtual, traceItems, traceRow, false)');
+  assert.ok(cRows.children.length <= 120);
+  assert.equal(cRows.children[0].dataset.spacer, 'true');
+  assert.equal(cRows.children.at(-1).dataset.trace, 't-2-49');
+  tableTop = 0;
+  cApp.run('renderVirtualTable(traceVirtual, traceItems, traceRow, false)');
+  assert.equal(cRows.children[0].dataset.trace, 't-0-0');
+  cApp.renderPage = cApp.renderHeader = () => {};
+  cApp.selectPage('pool');
+  assert.equal(cApp.run('traceItems.length'), 0);
+  assert.equal(cRows.children.length, 0);
 });

@@ -22,6 +22,8 @@ patch -p1 -d "$source_dir" < "$project/proxy/deny-claude-subscription-inference.
 patch -p1 -d "$source_dir" < "$project/proxy/deny-codex-oauth-inference.patch"
 patch -p1 -d "$source_dir" < "$project/proxy/allow-claude-cli-inference.patch"
 patch -p1 -d "$source_dir" < "$project/proxy/fix-claude-helper-and-policy-cooldown.patch"
+patch -p1 -d "$source_dir" < "$project/proxy/native-tier-scheduler.patch"
+patch -p1 -d "$source_dir" < "$project/proxy/memory-efficiency.patch"
 cd "$source_dir"
 go build -trimpath -ldflags '-s -w -X main.Version=8.0.67-poolpilot -X github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth.poolPilotClaudeOAuthPolicy=cli-only -X github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth.poolPilotCodexOAuthPolicy=deny' -o "$destination/cliproxyapi" ./cmd/server
 printf 'Built %s\n' "$destination/cliproxyapi"

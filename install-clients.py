@@ -24,10 +24,31 @@ def atomic_private(path, value):
     os.replace(temp.name, path)
 
 
-def backup(path):
+def backup(path, keep=2):
     if path.exists():
+        prefix = path.name + ".before-poolpilot-"
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        atomic_private(path.with_name(path.name + ".before-poolpilot-" + timestamp), path.read_bytes())
+        dest = path.with_name(prefix + timestamp)
+        suffix = 1
+        while dest.exists():
+            dest = path.with_name(f"{prefix}{timestamp}-{suffix}")
+            suffix += 1
+        atomic_private(dest, path.read_bytes())
+        if keep >= 0:
+            backups = sorted(
+                entry for entry in path.parent.iterdir()
+                if entry.name.startswith(prefix) and not entry.is_dir()
+            )
+            if backups:
+                # Always preserve backups[0] (the original pre-PoolPilot config) plus the latest `keep` backups.
+                kept = {backups[0], *backups[-keep:]} if keep else {backups[0]}
+                for stale in backups:
+                    if stale in kept:
+                        continue
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
 
 
 DISCOVERY_FEATURE = "api_key_model_discovery"
