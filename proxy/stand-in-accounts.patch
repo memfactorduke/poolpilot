@@ -1,0 +1,533 @@
+diff --git a/internal/api/handlers/management/auth_files.go b/internal/api/handlers/management/auth_files.go
+index b8d8d75..ed2de78 100644
+--- a/internal/api/handlers/management/auth_files.go
++++ b/internal/api/handlers/management/auth_files.go
+@@ -820,6 +820,14 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
+ 		if !auth.LastInferenceVerifiedAt.IsZero() {
+ 			entry["last_inference_verified_at"] = auth.LastInferenceVerifiedAt.UTC().Format(time.RFC3339)
+ 		}
++		if state, ok := h.authManager.StandIn(auth.ID); ok {
++			entry["stand_in"] = gin.H{
++				"since":     state.Since.UTC().Format(time.RFC3339),
++				"last_seen": state.LastSeen.UTC().Format(time.RFC3339),
++				"until":     state.Until.UTC().Format(time.RFC3339),
++				"model":     state.Model,
++			}
++		}
+ 		entry["renewal_verified"] = auth.RenewalVerified
+ 		if !auth.LastRenewalVerifiedAt.IsZero() {
+ 			entry["last_renewal_verified_at"] = auth.LastRenewalVerifiedAt.UTC().Format(time.RFC3339)
+diff --git a/sdk/cliproxy/auth/conductor.go b/sdk/cliproxy/auth/conductor.go
+index 3f485fc..e0c8c71 100644
+--- a/sdk/cliproxy/auth/conductor.go
++++ b/sdk/cliproxy/auth/conductor.go
+@@ -194,6 +194,8 @@ type Manager struct {
+ 	scheduler          *authScheduler
+ 	// pluginScheduler runs outside m.mu before falling back to native selection.
+ 	pluginScheduler PluginScheduler
++	// standIns remembers which accounts OpenAI answers with a weaker model.
++	standIns standInTracker
+ 	// homeRuntimeAuths retains legacy session auth lookups for non-execution callers.
+ 	homeRuntimeAuths map[string]map[string]*Auth
+ 	// homeRuntimeAuthOwners prevents a stale selection from clearing a replacement auth.
+diff --git a/sdk/cliproxy/auth/conductor_execution.go b/sdk/cliproxy/auth/conductor_execution.go
+index d6441a3..5f6fd44 100644
+--- a/sdk/cliproxy/auth/conductor_execution.go
++++ b/sdk/cliproxy/auth/conductor_execution.go
+@@ -635,6 +635,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req
+ 	attempted := make(map[string]struct{})
+ 	var lastErr error
+ 	var upstreamErr error
++	standIns := m.newStandInGuard(providers, routeModel, tried, attempted)
+ 	for {
+ 		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
+ 			if lastErr != nil {
+@@ -650,6 +651,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req
+ 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
+ 		}
+ 		auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
++		if errPick != nil && standIns.reopen() {
++			continue
++		}
+ 		if errPick != nil {
+ 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
+ 				return cliproxyexecutor.Response{}, roundPickFailureError(lastErr, upstreamErr, errPick)
+@@ -806,6 +810,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req
+ 				}
+ 				continue
+ 			}
++			if standIns.check(execCtx, auth, execOpts, resp.Headers) != nil {
++				break
++			}
+ 			m.MarkResult(execCtx, result)
+ 			attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, upstreamModel, aliasResult)
+ 			rewriteForceMappedResponse(&resp, attemptAliasResult)
+@@ -1082,6 +1089,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
+ 	var lastErr error
+ 	var upstreamErr error
+ 	var roundTiming homeRetryRoundTiming
++	standIns := m.newStandInGuard(providers, routeModel, tried, attempted)
+ 	for {
+ 		allowSameAuthRetry := homeMode && homeSameAuthRetryPending && lastHomeAuthID != "" && homeSameAuthRetries[lastHomeAuthID] == 0
+ 		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials && !allowSameAuthRetry {
+@@ -1117,6 +1125,9 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
+ 		} else {
+ 			auth, executor, provider, errPick = m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+ 		}
++		if errPick != nil && standIns.reopen() {
++			continue
++		}
+ 		if errPick != nil {
+ 			preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
+ 			var homeCooldown *homeDispatchRetryAfterError
+@@ -1336,7 +1347,11 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
+ 			models = models[:1]
+ 			pooled = false
+ 		}
++		execCtx = standIns.bind(execCtx, execOpts)
+ 		streamResult, errStream := m.executeStreamWithModelPool(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil)
++		if isStandInError(errStream) {
++			continue
++		}
+ 		if errStream != nil {
+ 			if hasUpstreamExecutionAttempt(errStream) {
+ 				upstreamErr = errStream
+diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
+index 26401be..44c5f0d 100644
+--- a/sdk/cliproxy/auth/conductor_selection.go
++++ b/sdk/cliproxy/auth/conductor_selection.go
+@@ -2625,10 +2625,14 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
+ 		return false
+ 	}
+ 	excludedAuthID = strings.TrimSpace(excludedAuthID)
+-	opts = ensureRequestedModelMetadata(opts, model)
+ 	if m.HomeEnabled() {
+-		return m.hasAlternativeHomeTargetForModel(ctx, model, opts, excludedAuthID)
++		return m.hasAlternativeHomeTargetForModel(ctx, model, ensureRequestedModelMetadata(opts, model), excludedAuthID)
+ 	}
++	return m.hasAlternativeTargetForModel(ctx, providers, model, opts, map[string]struct{}{excludedAuthID: {}})
++}
++
++func (m *Manager) hasAlternativeTargetForModel(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, excluded map[string]struct{}) bool {
++	opts = ensureRequestedModelMetadata(opts, model)
+ 	normalized := m.normalizeProviders(providers)
+ 	providerSet := make(map[string]struct{}, len(normalized))
+ 	for _, provider := range normalized {
+@@ -2656,7 +2660,7 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
+ 			continue
+ 		}
+ 		candidateID := strings.TrimSpace(candidate.ID)
+-		if candidateID == "" || candidateID == excludedAuthID {
++		if _, skip := excluded[candidateID]; skip || candidateID == "" {
+ 			continue
+ 		}
+ 		if !eligibility.allows(candidate) {
+@@ -2869,7 +2873,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
+ 	return authCopy, executor, providerKey, nil
+ }
+ 
+-func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
++func (m *Manager) pickNextMixedAny(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+ 	opts.EnsureMetadata()
+ 	clearSchedulerSelectionID(opts.Metadata)
+ 	if m.HomeEnabled() {
+diff --git a/sdk/cliproxy/auth/conductor_stream.go b/sdk/cliproxy/auth/conductor_stream.go
+index 3c37ace..8470e5f 100644
+--- a/sdk/cliproxy/auth/conductor_stream.go
++++ b/sdk/cliproxy/auth/conductor_stream.go
+@@ -411,6 +411,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
+ 	var lastErr error
+ 	var upstreamErr error
+ 	didRefreshOnUnauthorized := false
++	ctx, rejectStandIn := standInAttempt(ctx)
+ 	for idx, execModel := range execModels {
+ 		ctx = m.newUpstreamAttemptContext(ctx)
+ 		resultModel := m.stateModelForExecution(auth, routeModel, execModel, pooled)
+@@ -519,6 +520,10 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
+ 			continue
+ 		}
+ 
++		if errStandIn := rejectStandIn(auth, streamResult); errStandIn != nil {
++			return nil, errStandIn
++		}
++
+ 		buffered, closed, bootstrapErr := readStreamBootstrap(ctx, streamResult.Chunks)
+ 		bootstrapErr = markUpstreamExecutionAttemptFromContext(ctx, bootstrapErr)
+ 		if hasUpstreamExecutionAttempt(bootstrapErr) {
+diff --git a/sdk/cliproxy/auth/poolpilot_stand_in.go b/sdk/cliproxy/auth/poolpilot_stand_in.go
+new file mode 100644
+index 0000000..9cc7d74
+--- /dev/null
++++ b/sdk/cliproxy/auth/poolpilot_stand_in.go
+@@ -0,0 +1,211 @@
++package auth
++
++import (
++	"context"
++	"net/http"
++	"strings"
++	"sync"
++	"time"
++
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++	log "github.com/sirupsen/logrus"
++)
++
++// OpenAI answers some ChatGPT accounts' Astra and Sol requests with a weaker model, for hours or weeks at a
++// time, while the reply still names the model that was asked for. The response headers give it away: a genuine
++// Astra or Sol reply carries X-Codex-Safety-Buffering-Enabled and a stand-in's does not. The headers arrive
++// before any output, so a stand-in can be dropped and the request sent to another account unseen.
++//
++// An account caught this way is passed over for Astra and Sol until the hold ends. The next ordinary request
++// then tries it again, so no probe traffic is needed. It keeps serving every other model. When no other account
++// can take a request, the stand-in's reply is used: a weaker answer beats a failed turn.
++
++const (
++	standInMarkerHeader = "X-Codex-Safety-Buffering-Enabled"
++	standInPlanHeader   = "X-Codex-Plan-Type"
++	standInHold         = 3 * time.Hour
++)
++
++// StandInState says when an account was caught answering with a stand-in.
++type StandInState struct {
++	Since    time.Time // first stand-in reply of this spell
++	LastSeen time.Time
++	Until    time.Time // passed over until then, and tried again by the first request after it
++	Model    string    // the model that was asked for
++}
++
++type standInTracker struct {
++	mu     sync.RWMutex
++	states map[string]StandInState
++	now    func() time.Time
++}
++
++func (t *standInTracker) clock() time.Time {
++	if t.now != nil {
++		return t.now()
++	}
++	return time.Now()
++}
++
++// standInModel reports whether genuine replies for model carry the marker. Luna and Terra never do.
++func standInModel(model string) bool {
++	key := canonicalModelKey(model)
++	return strings.HasPrefix(key, "gpt-") && (strings.HasSuffix(key, "-astra") || strings.HasSuffix(key, "-sol"))
++}
++
++// observe records what a reply's headers say and reports whether it came from a stand-in. A reply without the
++// plan header isn't an ordinary ChatGPT account reply and decides nothing.
++func (t *standInTracker) observe(auth *Auth, model string, headers http.Header) bool {
++	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") || !standInModel(model) ||
++		headers.Get(standInPlanHeader) == "" {
++		return false
++	}
++	genuine := strings.EqualFold(strings.TrimSpace(headers.Get(standInMarkerHeader)), "true")
++	now := t.clock()
++	t.mu.Lock()
++	state, known := t.states[auth.ID]
++	if genuine {
++		delete(t.states, auth.ID)
++	} else {
++		if !known {
++			state.Since = now
++		}
++		state.LastSeen, state.Until, state.Model = now, now.Add(standInHold), canonicalModelKey(model)
++		if t.states == nil {
++			t.states = make(map[string]StandInState)
++		}
++		t.states[auth.ID] = state
++	}
++	t.mu.Unlock()
++	if genuine && known {
++		log.Infof("stand-in: auth=%s serves %s itself again", auth.ID, model)
++	} else if !genuine && !known {
++		log.Warnf("stand-in: auth=%s answered %s without OpenAI's marker, passing it over for Astra and Sol", auth.ID, model)
++	}
++	return !genuine
++}
++
++// exclusions returns tried plus every account on hold for model, or nil when nothing is on hold.
++func (t *standInTracker) exclusions(model string, tried map[string]struct{}) map[string]struct{} {
++	if !standInModel(model) {
++		return nil
++	}
++	now := t.clock()
++	t.mu.RLock()
++	defer t.mu.RUnlock()
++	var out map[string]struct{}
++	for id, state := range t.states {
++		if !now.Before(state.Until) {
++			continue
++		}
++		if out == nil {
++			out = make(map[string]struct{}, len(tried)+len(t.states))
++			for triedID := range tried {
++				out[triedID] = struct{}{}
++			}
++		}
++		out[id] = struct{}{}
++	}
++	return out
++}
++
++// StandIn reports whether the account's last Astra or Sol reply came from a stand-in.
++func (m *Manager) StandIn(authID string) (StandInState, bool) {
++	if m == nil {
++		return StandInState{}, false
++	}
++	m.standIns.mu.RLock()
++	defer m.standIns.mu.RUnlock()
++	state, ok := m.standIns.states[authID]
++	return state, ok
++}
++
++// pickNextMixed prefers accounts that aren't on hold and falls back to all of them.
++func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
++	if !m.HomeEnabled() && pinnedAuthIDFromMetadata(opts.Metadata) == "" {
++		if excluded := m.standIns.exclusions(model, tried); excluded != nil &&
++			m.hasAlternativeTargetForModel(ctx, providers, model, opts, excluded) {
++			if auth, executor, provider, err := m.pickNextMixedAny(ctx, providers, model, opts, excluded); err == nil {
++				return auth, executor, provider, nil
++			}
++		}
++	}
++	return m.pickNextMixedAny(ctx, providers, model, opts, tried)
++}
++
++type standInError struct{}
++
++func (standInError) Error() string { return "the account answered with a stand-in model" }
++
++func isStandInError(err error) bool {
++	_, ok := err.(standInError)
++	return ok
++}
++
++// standInGuard decides, for one client request, whether a reply is used or another account is asked.
++type standInGuard struct {
++	manager   *Manager
++	providers []string
++	model     string
++	tried     map[string]struct{}
++	attempted map[string]struct{}
++	rejected  []string
++	accept    bool
++}
++
++func (m *Manager) newStandInGuard(providers []string, model string, tried, attempted map[string]struct{}) *standInGuard {
++	return &standInGuard{manager: m, providers: providers, model: model, tried: tried, attempted: attempted}
++}
++
++func (g *standInGuard) check(ctx context.Context, auth *Auth, opts cliproxyexecutor.Options, headers http.Header) error {
++	m := g.manager
++	if m.HomeEnabled() || !m.standIns.observe(auth, g.model, headers) || g.accept || pinnedAuthIDFromMetadata(opts.Metadata) != "" {
++		return nil
++	}
++	if !m.hasAlternativeTargetForModel(ctx, g.providers, g.model, opts, m.standIns.exclusions(g.model, g.tried)) {
++		return nil
++	}
++	g.rejected = append(g.rejected, auth.ID)
++	return standInError{}
++}
++
++// reopen makes the dropped accounts selectable once more, after every other account failed.
++func (g *standInGuard) reopen() bool {
++	if g.accept || len(g.rejected) == 0 {
++		return false
++	}
++	g.accept = true
++	for _, id := range g.rejected {
++		delete(g.tried, id)
++		delete(g.attempted, id)
++	}
++	return true
++}
++
++type standInCheckKey struct{}
++
++func (g *standInGuard) bind(ctx context.Context, opts cliproxyexecutor.Options) context.Context {
++	if !standInModel(g.model) {
++		return ctx
++	}
++	return context.WithValue(ctx, standInCheckKey{}, func(auth *Auth, headers http.Header) error {
++		return g.check(ctx, auth, opts, headers)
++	})
++}
++
++// standInAttempt gives a stream that may be dropped its own cancellation, so a stand-in stops generating.
++func standInAttempt(ctx context.Context) (context.Context, func(*Auth, *cliproxyexecutor.StreamResult) error) {
++	check, ok := ctx.Value(standInCheckKey{}).(func(*Auth, http.Header) error)
++	if !ok {
++		return ctx, func(*Auth, *cliproxyexecutor.StreamResult) error { return nil }
++	}
++	attempt, cancel := context.WithCancel(ctx)
++	return attempt, func(auth *Auth, result *cliproxyexecutor.StreamResult) error {
++		if err := check(auth, result.Headers); err != nil {
++			cancel()
++			discardStreamChunks(result.Chunks)
++			return err
++		}
++		return nil
++	}
++}
+diff --git a/sdk/cliproxy/auth/poolpilot_stand_in_test.go b/sdk/cliproxy/auth/poolpilot_stand_in_test.go
+new file mode 100644
+index 0000000..2a4b80d
+--- /dev/null
++++ b/sdk/cliproxy/auth/poolpilot_stand_in_test.go
+@@ -0,0 +1,154 @@
++package auth
++
++import (
++	"context"
++	"net/http"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++// standInPool is three accounts tried in the order a, b, c. fake lists the accounts OpenAI answers with a stand-in,
++// broken the ones that refuse every request.
++type standInPool struct {
++	*customStreamMockExecutor
++	m            *Manager
++	fake, broken map[string]bool
++	calls        []string
++	cancelled    chan string
++	now          time.Time
++}
++
++func newStandInPool(t *testing.T) *standInPool {
++	t.Helper()
++	p := &standInPool{m: NewManager(nil, nil, nil), fake: map[string]bool{}, broken: map[string]bool{}, cancelled: make(chan string, 8), now: time.Now()}
++	p.m.standIns.now = func() time.Time { return p.now }
++	reg := registry.GetGlobalRegistry()
++	for id, priority := range map[string]string{"a": "3", "b": "2", "c": "1"} {
++		reg.RegisterClient(id, "codex", []*registry.ModelInfo{{ID: "gpt-6.3-astra"}, {ID: "gpt-6.2-sol"}, {ID: "gpt-6-luna"}})
++		if _, err := p.m.Register(context.Background(), &Auth{ID: id, Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": priority}}); err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { reg.UnregisterClient(id) })
++	}
++	p.customStreamMockExecutor = &customStreamMockExecutor{identifier: "codex", streamFn: p.stream}
++	p.m.RegisterExecutor(p)
++	return p
++}
++
++func (p *standInPool) headers(id, model string) http.Header {
++	h := http.Header{"X-Codex-Plan-Type": {"pro"}}
++	if !p.fake[id] && !strings.Contains(model, "luna") {
++		h.Set("X-Codex-Safety-Buffering-Enabled", "true")
++	}
++	return h
++}
++
++func (p *standInPool) refusal(id string) error {
++	p.calls = append(p.calls, id)
++	if p.broken[id] {
++		return overloadStatusError()
++	}
++	return nil
++}
++
++func (p *standInPool) stream(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
++	if err := p.refusal(auth.ID); err != nil {
++		return nil, err
++	}
++	ch := make(chan cliproxyexecutor.StreamChunk)
++	go func() {
++		defer close(ch)
++		for _, text := range []string{"text from " + auth.ID, `data: {"type":"response.completed"}`} {
++			select {
++			case ch <- cliproxyexecutor.StreamChunk{Payload: []byte(text)}:
++			case <-ctx.Done():
++			}
++		}
++		if ctx.Err() != nil {
++			p.cancelled <- auth.ID
++		}
++	}()
++	return &cliproxyexecutor.StreamResult{Headers: p.headers(auth.ID, req.Model), Chunks: ch}, nil
++}
++
++func (p *standInPool) Execute(_ context.Context, auth *Auth, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
++	if err := p.refusal(auth.ID); err != nil {
++		return cliproxyexecutor.Response{}, err
++	}
++	return cliproxyexecutor.Response{Payload: []byte("text from " + auth.ID), Headers: p.headers(auth.ID, req.Model)}, nil
++}
++
++// ask streams one request and checks which accounts were called and that only the last one's text got through.
++func (p *standInPool) ask(t *testing.T, model string, want ...string) {
++	t.Helper()
++	p.calls = nil
++	result, err := p.m.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
++	if err != nil {
++		t.Fatalf("%s: %v (called %v)", model, err, p.calls)
++	}
++	var text string
++	for chunk := range result.Chunks {
++		if chunk.Err != nil {
++			t.Fatal(chunk.Err)
++		}
++		text += string(chunk.Payload)
++	}
++	if !slices.Equal(p.calls, want) {
++		t.Fatalf("%s: called %v, want %v", model, p.calls, want)
++	}
++	if last := want[len(want)-1]; strings.Count(text, "text from ") != 1 || !strings.Contains(text, "text from "+last) {
++		t.Fatalf("%s: client received %q, want only %s's reply", model, text, last)
++	}
++}
++
++func TestStandInIsDroppedSkippedAndTriedAgain(t *testing.T) {
++	p := newStandInPool(t)
++	p.fake["a"] = true
++	p.ask(t, "gpt-6.3-astra", "a", "b")
++	select {
++	case id := <-p.cancelled:
++		if id != "a" {
++			t.Fatalf("cancelled %s", id)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("the stand-in kept generating")
++	}
++	p.ask(t, "gpt-6.2-sol", "b")
++	p.ask(t, "gpt-6-luna", "a")
++	if state, ok := p.m.StandIn("a"); !ok || !state.Since.Equal(p.now) {
++		t.Fatalf("state %+v %v", state, ok)
++	}
++	p.now = p.now.Add(standInHold)
++	p.ask(t, "gpt-6.3-astra", "a", "b")
++	p.now = p.now.Add(standInHold)
++	p.fake["a"] = false
++	p.ask(t, "gpt-6.3-astra", "a")
++	if _, ok := p.m.StandIn("a"); ok {
++		t.Fatal("a genuine reply must clear the hold")
++	}
++}
++
++func TestStandInStillAnswersWhenNothingElseCan(t *testing.T) {
++	p := newStandInPool(t)
++	p.fake["a"], p.broken["b"], p.broken["c"] = true, true, true
++	p.ask(t, "gpt-6.3-astra", "a", "b", "c", "a")
++
++	p = newStandInPool(t)
++	p.fake["a"], p.fake["b"], p.fake["c"] = true, true, true
++	p.ask(t, "gpt-6.3-astra", "a", "b", "c")
++	p.ask(t, "gpt-6.3-astra", "a")
++}
++
++func TestStandInWithoutStreaming(t *testing.T) {
++	p := newStandInPool(t)
++	p.fake["a"] = true
++	resp, err := p.m.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-6.3-astra"}, cliproxyexecutor.Options{})
++	if err != nil || string(resp.Payload) != "text from b" {
++		t.Fatalf("%q %v", resp.Payload, err)
++	}
++}

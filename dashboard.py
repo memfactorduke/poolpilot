@@ -1634,6 +1634,8 @@ class Dashboard:
                                  "cooldown_until": file.get("next_retry_after") if cooling else None,
                                  "ultrafast": bool(ultra_models), "ultrafast_models": ultra_models,
                                  "ultrafast_source": ultra_source,
+                                 # OpenAI answers this account's Astra and Sol requests with a weaker model.
+                                 "stand_in": file.get("stand_in"),
                                  "ultrafast_check": self.speed_checks.view(file["name"]) if ultra_models else None,
                                  "ultrafast_tiers": {slug: tier for slug, tiers in native_cache.get(identifier, (0, {}))[1].items()
                                                      for tier in tiers if tier.get('id') == 'ultrafast'},
@@ -3275,6 +3277,17 @@ class Dashboard:
                            "message": f"{account['label']} isn't getting Ultrafast from OpenAI: its last check ran at "
                                       f"{check.get('tok_s', 0):.0f} tokens a second on {check.get('model')}. "
                                       f"Ultrafast requests {outcome} until a check passes."})
+        codex = [account for account in accounts if account["provider"] == "codex"]
+        genuine = [account["label"] for account in codex if account.get("available") and not account.get("stand_in")]
+        for account in codex:
+            if not account.get("stand_in"):
+                continue
+            who = account["label"]
+            outcome = (f"The hub sends them to {' and '.join(genuine)} and tries {who} again every few hours." if genuine
+                       else "No other account can take them right now, so the weaker answers are being used.")
+            issues.append({"kind": "stand_in", "severity": "warning", "provider": "codex", "account": who,
+                           "account_id": account["id"], "since": account["stand_in"].get("since"),
+                           "message": f"OpenAI is answering {who}'s Astra and Sol requests with a weaker model. {outcome}"})
         rank = {"error": 0, "warning": 1}
         return sorted(issues, key=lambda issue: rank[issue["severity"]])
 
