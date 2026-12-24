@@ -1,7 +1,9 @@
 <clickhouse>
   <!-- Mount into /etc/clickhouse-server/config.d/server-limits.xml (and mount user-limits.xml into users.d/).
-       Bounded to 768 MiB so idle + a single ZSTD(9) merge + interactive queries stay comfortably inside cap. -->
-  <max_server_memory_usage>805306368</max_server_memory_usage>
+       Bounded to 1.5 GiB so native ClickHouse 26.12 (~450-620 MiB jemalloc.resident) + a ZSTD(9) merge
+       + concurrent trace_chunk_data inserts/reads never hit Code: 241 MEMORY_LIMIT_EXCEEDED. -->
+  <max_server_memory_usage>1610612736</max_server_memory_usage>
+  <merges_mutations_memory_usage_soft_limit>536870912</merges_mutations_memory_usage_soft_limit>
   <mark_cache_size>16777216</mark_cache_size>
   <index_mark_cache_size>4194304</index_mark_cache_size>
   <!-- Disable uncompressed and mmap caches on RAM-constrained hosts; the OS page cache handles hot pages. -->

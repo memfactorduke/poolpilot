@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import select
 import shutil
 import socket
 import sqlite3
@@ -556,7 +557,7 @@ def http(url, headers=None, method="GET", data=None, timeout=12):
 
 class ClickHouse:
     _POOL_MAX = 8
-    _POOL_IDLE_TTL = 55.0
+    _POOL_IDLE_TTL = 20.0
 
     def __init__(self, config):
         self.url = config["url"].rstrip("/") + "/"
@@ -582,12 +583,36 @@ class ClickHouse:
             return http_client.HTTPSConnection(self._host, self._port, timeout=timeout)
         return http_client.HTTPConnection(self._host, self._port, timeout=timeout)
 
+    @staticmethod
+    def _is_idle_socket_usable(sock):
+        if sock is None:
+            return False
+        try:
+            fd = sock.fileno()
+            if fd < 0:
+                return False
+            pending = getattr(sock, "pending", None)
+            if callable(pending) and pending() > 0:
+                return False
+            if hasattr(select, "poll"):
+                poller = select.poll()
+                poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR | select.POLLNVAL)
+                if poller.poll(0):
+                    return False
+            else:
+                readable, _, errored = select.select([fd], [], [fd], 0)
+                if readable or errored:
+                    return False
+            return True
+        except (OSError, ValueError):
+            return False
+
     def _acquire(self, timeout=35):
         now = time.monotonic()
         with self._pool_lock:
             while self._pool:
                 conn, returned_at = self._pool.pop()
-                if now - returned_at < self._POOL_IDLE_TTL and conn.sock is not None:
+                if now - returned_at < self._POOL_IDLE_TTL and self._is_idle_socket_usable(conn.sock):
                     conn.timeout = timeout
                     try:
                         conn.sock.settimeout(timeout)
@@ -650,8 +675,23 @@ class ClickHouse:
             return conn, resp
         raise OSError("ClickHouse connection failed")
 
+    def _open_with_memory_retry(self, sql, params=None, data=None, timeout=35):
+        # ClickHouse can briefly cancel a query or insert at its server-wide cap while a
+        # background merge releases memory. Retry only MEMORY_LIMIT_EXCEEDED before reading.
+        for delay in (0.2, 0.5, 1, 2, None):
+            try:
+                return self._open_response(sql, params, data, timeout=timeout)
+            except HTTPError as error:
+                if delay is None or error.code != 500:
+                    raise
+                with error:
+                    if b"MEMORY_LIMIT_EXCEEDED" not in error.read(8192):
+                        raise
+                time.sleep(delay)
+        raise OSError("ClickHouse request failed")
+
     def query(self, sql, params=None, data=None):
-        conn, resp = self._open_response(sql, params, data, timeout=35)
+        conn, resp = self._open_with_memory_retry(sql, params, data, timeout=35)
         reusable = False
         try:
             payload = resp.read()
@@ -662,19 +702,7 @@ class ClickHouse:
 
     def iter_lines(self, sql, params=None, data=None):
         """Stream response lines from ClickHouse over a pooled keep-alive connection."""
-        # ClickHouse can briefly cancel a read at its server-wide cap while another
-        # task releases memory. Retry only that error before yielding any rows.
-        for delay in (0.2, 0.5, 1, 2, None):
-            try:
-                conn, resp = self._open_response(sql, params, data, timeout=35)
-                break
-            except HTTPError as error:
-                if delay is None or error.code != 500:
-                    raise
-                with error:
-                    if b"MEMORY_LIMIT_EXCEEDED" not in error.read(8192):
-                        raise
-                time.sleep(delay)
+        conn, resp = self._open_with_memory_retry(sql, params, data, timeout=35)
         reusable = False
         try:
             for line in _stream_response_lines(resp):
