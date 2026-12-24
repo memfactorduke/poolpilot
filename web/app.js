@@ -518,6 +518,16 @@ function issues() {
       text: `${unavailable.map((account) => `${account.label} ${failureCause(account)}`).join("; ")}. The hub routes around ${unavailable.length === 1 ? "it" : "them"}.`,
       action: inspectAction(unavailable[0])});
   }
+  const standIns = accounts("codex").filter((account) => account.stand_in && account.enabled !== false);
+  if (standIns.length) {
+    const genuine = accounts("codex").filter((account) => !account.stand_in && ["ready", "reserve"].includes(accountState(account))).map((account) => account.label);
+    const one = standIns.length === 1;
+    list.push({tone: "warn", icon: "alert",
+      title: `OpenAI is answering ${standIns.map((account) => account.label).join(" and ")} with a weaker model.`,
+      text: genuine.length ? `Astra and Sol requests go to ${genuine.join(" and ")} instead. The hub tries ${one ? "it" : "them"} again every few hours, and ${one ? "it still serves" : "they still serve"} Luna and Terra.`
+        : "No other account can take Astra and Sol requests right now, so the weaker answers are being used.",
+      action: inspectAction(standIns[0])});
+  }
   const seats = accounts("codex").filter((account) => account.ultrafast && account.enabled !== false);
   const seatNames = seats.map((account) => account.label).join(" and ");
   const slow = seats.filter((account) => !ultrafastDelivered(account));
@@ -1372,6 +1382,8 @@ function renderInspector() {
           canSignIn ? [h("dt", {text: "Sign-ins · 30 days"}), h("dd", {class: "num", text: String(account.auth?.reauth_count_30d ?? 0)})] : null,
           ["codex", "claude"].includes(account.provider) ? [h("dt", {text: "Banked resets"}), h("dd", {}, resetLine(account))] : null,
           account.provider === "claude" ? [h("dt", {text: "Fable resets"}), h("dd", {}, fableLine(account))] : null,
+          account.stand_in ? [h("dt", {text: "Astra and Sol"}), h("dd", {}, h("span", {class: "bad-text", text: "Answered by a weaker model"}),
+            sub(`Since ${when(new Date(account.stand_in.since))}, last seen ${when(new Date(account.stand_in.last_seen))}`))] : null,
           account.ultrafast_check?.checked_at ? [h("dt", {text: "Ultrafast check"}), h("dd", {},
             `${Math.round(account.ultrafast_check.tok_s ?? 0)} tokens a second`, sub(`Checked ${when(new Date(account.ultrafast_check.checked_at * 1000))}`))] : null,
           h("dt", {text: "Models"}), h("dd", {}, offered.length ? h("details", {class: "models-fold", open: inspectorModelsOpen, ontoggle: (event) => { inspectorModelsOpen = event.currentTarget.open; }},

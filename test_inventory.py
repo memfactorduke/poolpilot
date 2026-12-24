@@ -157,6 +157,19 @@ class InventoryTest(unittest.TestCase):
         self.assertRaises(ValueError, app.pause, aid, 'yes')
         self.assertRaises(KeyError, app.pause, '0' * 24, True)
 
+    def test_account_answered_by_a_stand_in_is_reported_until_it_serves_the_model_again(self):
+        fd = acct('fd.json', 'f', 'codex', stand_in={'since': '2026-12-24T01:00:00Z', 'last_seen': '2026-12-24T04:00:00Z'})
+        main = acct('main.json', 'm', 'codex')
+        app, _ = collect_once([fd, main], labels={'fd.json': {'label': 'FD'}, 'main.json': {'label': 'Main'}})
+        told = lambda: [i['message'] for i in app.open_issues(app.snapshot) if i['kind'] == 'stand_in']
+        self.assertIn('sends them to Main', told()[0])
+        main['disabled'] = True
+        run_pass(app)
+        self.assertIn('weaker answers are being used', told()[0])
+        del fd['stand_in']
+        run_pass(app)
+        self.assertEqual(told(), [])
+
     def test_account_not_served_at_ultrafast_stays_listed_but_gets_no_ultrafast_requests(self):
         fd, main, ib = (acct('fd.json', 'f', 'codex', id_token={'chatgpt_plan_type': 'promax'}),
                         acct('main.json', 'm', 'codex', priority=-100, id_token={'chatgpt_plan_type': 'pro'}), acct('ib.json', 'i', 'codex'))

@@ -222,6 +222,18 @@ The Traces page has a "Token burn" section (folded under the overview): average 
 
 The figures come from `turn_speeds` (see [Speed by model](#speed-by-model)), which records every completed turn on both providers with its input, cached input, output and reasoning tokens. The headline is input plus output; each window also shows input a day with its cached share, and output a day. Cached input is part of input (Anthropic cache reads and writes are added to its `input_tokens`), and reasoning is part of output. Failed requests, turns with no output, Codex prewarm turns and traces too large to import aren't counted. On an upgraded hub, `--speed-backfill` adds every stored trace (bodies are kept forever), so recording starts with the oldest one. HTTP traces stored before `turn_speeds` existed have no finish time, so they're saved with token counts only and stay out of the speed figures. It also rewrites turns recorded before input counts were added. `GET /api/stats` and the event feed return the figures as `token_burn`: `first_at` (Unix seconds, `null` with nothing recorded) and, per window, `per_day`, `tokens`, `turns`, `covered_seconds`, `since_setup`, a relayable `message`, and `input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_tokens` with a `_per_day` rate for each. They're cached for two minutes. When ClickHouse is unreachable, `token_burn` is `null` and the card says so.
 
+## Stand-in replies
+
+OpenAI answers some ChatGPT accounts' Astra and Sol requests with a weaker model, for hours or weeks at a time, while the reply still names the model that was asked for. The pool's own traces show it on every account at some point since 2026-11-17, and [other Codex users report the same](https://github.com/openai/codex/issues/69123). It follows the account, not the request: at the same moment, one account gets the real model and another doesn't. OpenAI hasn't explained it.
+
+The reply's headers give it away. A genuine Astra or Sol reply carries `X-Codex-Safety-Buffering-Enabled: true`, and a stand-in's reply doesn't. (`top_p` in the reply agrees: 1.0 for the real models, 0.98 for the stand-in.) Luna and Terra never carry the header, so they aren't checked.
+
+The headers arrive before any output, so the proxy cancels a stand-in's reply before the client sees it and sends the request to another account. It then passes that account over for Astra and Sol for three hours. The first ordinary request after that tries it again, so the hub sends no probe traffic. The account keeps serving Luna, Terra and images. When no other account can take the request, the stand-in's reply is used, because a weaker answer beats a failed turn.
+
+`GET /v8/management/credentials` lists `stand_in` (`since`, `last_seen`, `until`, `model`) on an affected account, and the dashboard and event feed report it as a `stand_in` issue. The proxy keeps this in memory, so after a restart it is learned again from the next request. The code is in `proxy/stand-in-accounts.patch`.
+
+If OpenAI drops the header, every account would look like a stand-in. Requests would still be answered, at the cost of one extra try per account every three hours. Remove the patch then.
+
 ## Event feed
 
 `GET /api/events?since=<unix seconds>&limit=<1-500>` returns:
