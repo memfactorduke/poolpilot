@@ -383,3 +383,73 @@ class DashboardHTTPTest(unittest.TestCase):
                          (200, 1700000123.5, total, total))
         log = json.loads(stderr.getvalue().splitlines()[-1])
         self.assertEqual((log["status"], len(log["handed_off"])), (200, total))
+
+    def test_clickhouse_query_retries_memory_limit_and_discards_closed_idle_socket(self):
+        import socket
+        from http.server import ThreadingHTTPServer
+
+        attempts = {"count": 0}
+        server_sockets = []
+
+        class FakeCH(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *args): pass
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    body = b"ok\n"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    self.wfile.flush()
+                    server_sockets.append(self.connection)
+                    return
+                if attempts["count"] == 2:
+                    body = b"Code: 241. DB::Exception: (MEMORY_LIMIT_EXCEEDED)"
+                    self.send_response(500)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = b"inserted\n"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeCH)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                pw = Path(tmp) / "pw"
+                pw.write_text("secret\n")
+                ch = ClickHouse({
+                    "url": f"http://127.0.0.1:{srv.server_address[1]}",
+                    "user": "poolpilot_traces",
+                    "password_file": str(pw),
+                })
+                try:
+                    self.assertEqual(ch.query("SELECT 1"), b"ok\n")
+                    self.assertEqual(len(ch._pool), 1)
+                    # Close the server side of the idle keep-alive socket; _acquire must discard it.
+                    for s in server_sockets:
+                        try:
+                            s.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        s.close()
+                    threading.Event().wait(0.05)
+                    # Next query gets transient HTTP 500 MEMORY_LIMIT_EXCEEDED then succeeds on retry.
+                    self.assertEqual(ch.query("INSERT INTO trace_chunk_data FORMAT TabSeparated", data=b"1\ta\n"), b"inserted\n")
+                    self.assertEqual(attempts["count"], 3)
+                finally:
+                    ch.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
