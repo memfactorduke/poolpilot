@@ -1808,7 +1808,8 @@ class Dashboard:
             if use_snapshot:
                 self.snapshot = {**self.snapshot, "accounts": prepared}
             accounts = [dict(row) for row in prepared]
-        order = drain.plan(accounts)
+        labels = drain.draw_first(self.state)
+        order = drain.plan(accounts, first={row["id"] for row in accounts if row["label"] in labels})
         for row in accounts:
             if row["provider"] != "claude":
                 continue

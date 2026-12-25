@@ -287,6 +287,18 @@ An account whose five-hour session is 90% used steps back until that session res
 
 The reserve setting is saved in `reserve-accounts.json` in the dashboard state directory, because Claude priorities change on every pass. On first start, an account with a negative priority becomes a reserve account. Codex accounts keep priority 0, or −100 in reserve, and share requests round-robin. The web inspector shows each Claude account's place in line under **Drain order**.
 
+#### Draw chosen accounts down first
+
+A banked reset that is about to expire is worth most when its account is nearly empty. To spend an account's quota before you use its reset, write `draw-first.json` in the dashboard state directory:
+
+```json
+{"accounts": ["FourBoxes", "FD-Channel"], "until": "2026-12-25T07:59:00+00:00"}
+```
+
+`accounts` holds the labels the dashboard shows, Claude accounts only. The hub reads the file on every inventory pass, so a change applies within about 15 seconds and needs no restart. While at least one chosen account can serve, the chosen accounts share priority 100 and every other Claude account gets a negative priority. The proxy releases a conversation bound to a negative-priority account as soon as a chosen one is ready, so running conversations move as well, at the cost of one prompt-cache rebuild each. If the chosen accounts reach their 5-hour or weekly limits, the normal drain order applies until one of them is back. The normal order also returns at `until`, or when you delete the file.
+
+This only steers traffic. It never uses the reset; do that yourself before it expires (see [Use a banked reset](#use-a-banked-reset)).
+
 ### When Claude runs dry
 
 An account past its 5-hour or weekly limit doesn't always stop. If extra usage is on for its plan, Anthropic keeps answering and bills each request. The proxy can't see that, and it keeps a running conversation on the account it started on. In November 2026 that quietly spent ai's whole $500 extra-usage limit and data's $100 while other accounts still had room.
