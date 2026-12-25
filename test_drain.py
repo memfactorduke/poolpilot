@@ -84,6 +84,33 @@ class DrainTest(unittest.TestCase):
         self.assertEqual(positions(order), ['data'])
         self.assertTrue(0 < order['ai']['priority'] < order['data']['priority'])
 
+    def test_chosen_accounts_draw_down_first_and_the_rest_stay_as_fallback(self):
+        pool = [claude('data', (4, 6)), claude('main', (22, 16)), claude('ctr', (100, 20)),
+                claude('main2', (5, 90), reserve=True), claude('fourboxes', (60, 97)), claude('fd', (54, 144))]
+        first = {'fourboxes', 'fd'}
+        order = drain.plan(pool, NOW, first)
+        self.assertEqual(positions(order), ['fourboxes', 'fd', 'data', 'main'])
+        # Equal at the top, so both sessions fill. The proxy only moves running conversations off negative priorities.
+        self.assertEqual({order[i]['priority'] for i in first}, {drain.QUEUE_PRIORITY})
+        self.assertTrue(all(order[i]['watch'] and not order[i]['pause'] for i in first))
+        self.assertTrue(all(step['priority'] < 0 and not step['pause'] for i, step in order.items() if i not in first))
+        # One near its session limit keeps its conversations; with both out, the usual order is back.
+        pool[4] = claude('fourboxes', (70, 97), (92, 2))
+        order = drain.plan(pool, NOW, first)
+        self.assertEqual((order['fd']['priority'], order['fourboxes']['priority'] >= 0, order['data']['priority'] < 0), (100, True, True))
+        pool[5] = claude('fd', (70, 144), (100, 3), available=False, cooldown_until=at(3))
+        self.assertEqual(drain.plan(pool, NOW, first), drain.plan(pool, NOW))
+
+    def test_draw_first_file_ends_at_its_time_and_ignores_bad_contents(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'draw-first.json'
+            self.assertEqual(drain.draw_first(td, NOW), set())
+            path.write_text('{"accounts": ["FourBoxes"], "until": "%s"}' % at(1))
+            self.assertEqual((drain.draw_first(td, NOW), drain.draw_first(td, NOW + timedelta(hours=1))), ({'FourBoxes'}, set()))
+            for bad in ('{', '[]', '{"accounts": ["FourBoxes"]}', '{"accounts": "FourBoxes", "until": "%s"}' % at(1)):
+                path.write_text(bad)
+                self.assertEqual(drain.draw_first(td, NOW), set())
+
     def test_single_pass_reply_headers_collector_signals_and_prune(self):
         big_padding = b"".join(f"X-Pad-{i:04d}: {'v' * 120}\n".encode() for i in range(300))  # > 38 KiB
         raw = (

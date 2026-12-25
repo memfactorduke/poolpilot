@@ -18,6 +18,12 @@ bills each request. Such an account is the very last resort. It takes traffic on
 only until its extra usage this month reaches the cap set for it in `claude_paid_caps` (none means $0). The rest of
 the time the hub holds it out of rotation (`pause`), because a priority alone would still let the proxy keep a
 running conversation on it.
+
+The operator can name accounts to draw down first until a set time (`draw-first.json`, see draw_first), for example
+because a banked reset that refills them is about to expire. While one of them can serve, they share the top priority
+and every other account drops below zero. The proxy moves a running conversation off a negative-priority account as
+soon as a non-negative one is ready, so running conversations move to them too, and it still falls back to the others
+at once when they can't answer.
 """
 from datetime import datetime, timedelta, timezone
 import json
@@ -243,7 +249,7 @@ def hours(delta):
     return f"{days}d {rest}h" if days else f"{rest}h"
 
 
-def plan(accounts, now=None):
+def plan(accounts, now=None, first=()):
     """Return {account id: {"priority", "position", "note", "pause", "out_until", "watch"}} for signed-in, enabled
     Claude accounts.
 
@@ -256,6 +262,8 @@ def plan(accounts, now=None):
     it past its limits, dollars of extra usage this month, the hub's cap, and whether a response was just billed.
     `weekly_seen`, when present, is the weekly percent used that its latest reply reported; a reserve goes by
     whichever of that and its usage read is higher.
+
+    `first` holds the ids of accounts to draw down before all others. It changes nothing while none of them can serve.
     """
     now = now or datetime.now(timezone.utc)
     far = now + timedelta(days=3650)
@@ -313,10 +321,16 @@ def plan(accounts, now=None):
             queue.append((due, account, f"weekly resets in {hours(due - now)}" if weekly_reset
                           else "weekly reset unknown"))
     result = {}
-    queue.sort(key=lambda item: (item[0], item[1]["id"]))
+    ahead = {account["id"] for _, account, _ in queue if account["id"] in first and not cooling(account, now)}
+    watch |= ahead
+    queue.sort(key=lambda item: (item[1]["id"] not in ahead, item[0], item[1]["id"]))
     for position, (_, account, note) in enumerate(queue, 1):
-        result[account["id"]] = {"priority": QUEUE_PRIORITY - position + 1, "position": position,
-                                 "note": f"{ordinal(position)} in line · {note}"}
+        if account["id"] in ahead:  # equal priorities, so the proxy spreads conversations over them
+            result[account["id"]] = {"priority": QUEUE_PRIORITY, "position": position,
+                                     "note": f"Drawn down first · {note}"}
+        else:
+            result[account["id"]] = {"priority": QUEUE_PRIORITY - position + 1, "position": position,
+                                     "note": f"{ordinal(position)} in line · {note}"}
     held.sort(key=lambda item: (item[0], item[1]["id"]))
     for rank, (_, account, note) in enumerate(held):
         result[account["id"]] = {"priority": max(1, HELD_PRIORITY - rank), "position": None, "note": note}
@@ -339,6 +353,12 @@ def plan(accounts, now=None):
         else:
             result[account["id"]] = {"priority": PAID_PRIORITY, "position": None, "pause": False,
                                      "note": f"Paid last resort · ${used:.2f} of ${cap:.0f} this month"}
+    if ahead:
+        # A chosen account that stepped back near its session limit keeps its priority: its conversations finish the
+        # session there. Reserves and paid accounts are already below zero.
+        for identifier, step in result.items():
+            if identifier not in first and step["priority"] >= 0:
+                step["priority"] -= QUEUE_PRIORITY + 1
     for identifier, step in result.items():
         step.setdefault("pause", False)
         serving = step["priority"] == PAID_PRIORITY and not step["pause"]
@@ -346,6 +366,19 @@ def plan(accounts, now=None):
         step["out_until"] = back.isoformat() if back else None
         step["watch"] = step["position"] == 1 or identifier in watch
     return result
+
+
+def draw_first(state_dir, now=None):
+    """Labels of the Claude accounts to draw down before all others, from `draw-first.json` in the state directory:
+    {"accounts": [label, ...], "until": ISO time}. Empty without the file, past its time, or when it can't be read."""
+    try:
+        order = json.loads((Path(state_dir) / "draw-first.json").read_text())
+        until, labels = parse_time(order["until"]), order["accounts"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+    if until is None or until <= (now or datetime.now(timezone.utc)) or not isinstance(labels, list):
+        return set()
+    return {label for label in labels if isinstance(label, str)}
 
 
 def ordinal(number):
