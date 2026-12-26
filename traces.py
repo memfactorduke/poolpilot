@@ -116,7 +116,7 @@ _JSON_CAPTURE_D1 = {
     b"reasoning", b"output_config", b"usage", b"error",
 }
 _JSON_CAPTURE_D2 = {b"id", b"model", b"service_tier", b"serviceTier", b"speed", b"usage", b"error"}
-_JSON_CAPTURE_D2_ERROR = {b"message"}
+_JSON_CAPTURE_D2_ERROR = {b"message", b"code"}
 _SHORT_JSON_KEYS = (b'"model"', b'"service_tier"', b'"serviceTier"', b'"speed"', b'"reasoning"', b'"output_config"')
 _TRUNC_U_ESC = re.compile(r"(\\+)u[0-9a-fA-F]{0,3}$")
 _TRUNC_HIGH_SURROGATE = re.compile(r"(\\+)u[dD][89aAbB][0-9a-fA-F]{2}$")
@@ -1526,7 +1526,8 @@ class _TraceStreamParser:
         # Mark that we've seen a non-empty body line so later malformed lines never lock SSE into mode 2/3.
         if (sec.startswith(b"API REQUEST") and self._api_in_body) or (
             sec == b"RESPONSE" and self._resp_in_body
-        ) or (sec.startswith(b"API RESPONSE") and (self._api_in_body or not self._api_saw_headers)):
+        ) or (sec.startswith(b"API RESPONSE") and (self._api_in_body or not self._api_saw_headers)
+              ) or sec == b"API ERROR RESPONSE":
             if prefix.strip():
                 self._sec_saw_body = True
 
@@ -1549,7 +1550,7 @@ class _TraceStreamParser:
             sec == b"API WEBSOCKET TIMELINE" and self._ws_in_req
         ) or (sec == b"RESPONSE" and self._resp_in_body) or (
             sec.startswith(b"API RESPONSE") and (self._api_in_body or not self._api_saw_headers)
-        ):
+        ) or sec == b"API ERROR RESPONSE":
             ext = _StreamingJsonFields()
             ext.feed(lstrip)
             self._long_json = ext

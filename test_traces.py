@@ -205,12 +205,17 @@ class TracesTest(unittest.TestCase):
              400, "input must be a list", 1),
             ("another account answered", session(fine, ("", done, [("", 429), ("", 200)])), 101, "", 2),
             ("asked to resend", session(("", 'response\n{"type":"error","status":409}', []), fine, errors=[(409, stale)]), 101, "", 1),
+            ("asked to resend, in an error too long to hold", session(("", 'response\n{"type":"error","status":409}', []), fine,
+             errors=[(409, stale[:-2] + ',"param":"' + "x" * 200_000 + '"}}')]), 101, "", 1),
+            ("told of a 429 at length", session(fine, ("", 'response\n{"type":"error","status":429}', [("", 429)]),
+             errors=[(429, limit[:-2] + ',"param":"' + "x" * 200_000 + '"}}')]), 429, "Limit reached", 1),
             ("moved to another account", session(fine, ("", moved, [("", 429)]), errors=[(429, limit)]), 101, "", 1),
             ("the client hung up", session(fine, ("", "disconnect\nx", [("", 200)]), errors=[(499, "context canceled")]), 101, "", 1),
         ):
             with self.subTest(name):
                 parser = traces._TraceStreamParser("s.log", 0)
-                parser.feed(log)
+                for at in range(0, len(log), 65536):     # in pieces, as a log is read
+                    parser.feed(log[at:at + 65536])
                 row, derived = parser.finish()
                 self.assertEqual((row["status"], error_reason(derived), len(speeds.turn_rows(row, derived, 0))), (status, reason, turns))
 
