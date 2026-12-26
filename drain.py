@@ -32,6 +32,8 @@ import re
 from pathlib import Path
 from threading import Lock
 
+from auth_history import iso_datetime
+
 SESSION_CEILING = 90.0  # percent of the five-hour session at which an account steps back
 RESERVE_FLOOR = 75.0  # percent of a reserve account's week that is never used
 RESERVE_MARGIN = 3.0  # a reserve stops this many points short of its floor (Main climbed ~3% in its busiest 2 minutes)
@@ -49,7 +51,7 @@ def parse_time(value):
         return datetime.fromtimestamp(value, timezone.utc)
     if isinstance(value, str) and value:
         try:
-            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            moment = iso_datetime(value)
         except ValueError:
             return None
         return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
@@ -261,7 +263,8 @@ def plan(accounts, now=None, first=()):
     An account's `paid` entry, when present, is {"enabled", "used", "cap", "billing"}: whether Anthropic would bill
     it past its limits, dollars of extra usage this month, the hub's cap, and whether a response was just billed.
     `weekly_seen`, when present, is the weekly percent used that its latest reply reported; a reserve goes by
-    whichever of that and its usage read is higher.
+    whichever of that and its usage read is higher. `unread`, when true, marks an account the hub held out before it
+    restarted and whose usage it hasn't been able to read since: it stays out until a read says otherwise.
 
     `first` holds the ids of accounts to draw down before all others. It changes nothing while none of them can serve.
     """
@@ -273,6 +276,9 @@ def plan(accounts, now=None, first=()):
     out = {}  # account id -> when the limit that stops it clears, for accounts past a limit
     for account in accounts:
         if account.get("provider") != "claude" or not account.get("enabled") or account.get("requires_sign_in"):
+            continue
+        if account.get("unread"):
+            gated.append((account, "Held out · its usage hasn't been read since the hub started"))
             continue
         quota = account.get("quota")
         weekly_used, weekly_reset = window(quota, "Weekly", now)
@@ -450,7 +456,9 @@ class ReserveFlags:
 class HeldOut:
     """Credentials the hub switched off in the proxy so they can't bill extra usage, kept across restarts.
 
-    Only these are switched back on by the hub; a credential someone else switched off stays off.
+    Only these are switched back on by the hub; a credential someone else switched off stays off. A name is recorded
+    before its credential is switched off and dropped only after it's back on, so a lost answer or a restart in
+    between never leaves an account off that looks as if someone had paused it.
     """
 
     def __init__(self, state_dir):

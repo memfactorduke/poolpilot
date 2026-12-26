@@ -256,7 +256,8 @@ class Alerts:
         now = time.time() if now is None else now
         with self.connect() as db:
             if everything:
-                changed = db.execute("UPDATE alerts SET acked_at = ? WHERE closed = 0 AND acked_at IS NULL", (now,)).rowcount
+                changed = db.execute("UPDATE alerts SET acked_at = ? WHERE closed = 0 AND acked_at IS NULL "
+                                     "AND notified_at IS NOT NULL", (now,)).rowcount
             else:
                 ids = [str(item) for item in (ids or []) if isinstance(item, str)][:200]
                 changed = 0

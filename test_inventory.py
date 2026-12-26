@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 from threading import Event
+import time
 from types import SimpleNamespace
 import unittest
 
@@ -39,8 +40,8 @@ class FakeProxy:
     def quota(self, _, idx, __): return self.quotas.get(idx, {'Session': {'used': 100.0, 'reset': '2026-11-04T22:20:00+00:00'}}), self.bodies.get(idx, {})
 
 
-def collect_once(files, profiles=None, labels=None, quotas=None, bodies=None, config=None, models=()):
-    tmp = Path(tempfile.mkdtemp())
+def collect_once(files, profiles=None, labels=None, quotas=None, bodies=None, config=None, models=(), state=None):
+    tmp = Path(state or tempfile.mkdtemp())
     key = tmp / 'k'
     key.write_text('k')
     app = Dashboard({'proxy': {'client_key_file': key, 'management_key_file': key},
@@ -80,6 +81,7 @@ class InventoryTest(unittest.TestCase):
             ('session spent', {}, ready, {**week, 'Session': {'used': 100}}),
             ('no weekly evidence', {'quota': {}}, ready, week),
             ('short hold', {'next_retry_after': '2098-12-31T19:00:00Z'}, ready, week),
+            ('short fraction', {'next_retry_after': '2099-01-01T00:00:00.12345Z'}, ready, week),   # as Go writes it
         ]:
             with self.subTest(case=case):
                 prefix = 'X-Codex-Secondary-' if 'Session' in quota else 'X-Codex-Primary-'
@@ -91,7 +93,7 @@ class InventoryTest(unittest.TestCase):
                 app, _ = collect_once([file], labels={'c.json': {'label': 'C'}},
                                       quotas={'idx': quota}, bodies={'idx': usage})
                 row = run_pass(app)['C']
-                recovered = case in ('weekly', 'team')
+                recovered = case in ('weekly', 'team', 'short fraction')
                 self.assertEqual(app.proxy.patches, [{'auth_index': 'idx'}] if recovered else [])
                 self.assertEqual(row['available'], recovered)
                 if recovered:
@@ -218,16 +220,52 @@ class InventoryTest(unittest.TestCase):
                                  labels={'team.json': {'label': 'Team'}, 'main.json': {'label': 'Main'}}, quotas=quotas)
         self.assertEqual((app.proxy.statuses, rows['Main']['available']), ([], True))
         # A reply says Main has reached 22% before its next usage read does: the pass that follows holds it out.
-        app.weekly_seen['main.json'] = (22.0, datetime(2099, 1, 3, tzinfo=timezone.utc))
+        app.weekly_seen['main.json'] = (22.0, datetime(2099, 1, 3, tzinfo=timezone.utc), time.time())
         main = run_pass(app)['Main']
         self.assertEqual((app.proxy.statuses, main['status'], main['available'], main['drain']['out_until']),
                          ([{'name': 'main.json', 'disabled': True}], 'Held out', False, later))
         self.assertNotIn(main['id'], app.drain_head)
         # A reading from a week that has since reset no longer counts.
-        app.weekly_seen['main.json'] = (23.0, datetime(2000, 1, 1, tzinfo=timezone.utc))
+        app.weekly_seen['main.json'] = (23.0, datetime(2000, 1, 1, tzinfo=timezone.utc), time.time())
         run_pass(app)
         self.assertEqual(app.proxy.statuses[-1], {'name': 'main.json', 'disabled': False})
         self.assertNotIn('main.json', app.held_out)
+        # Nor does a reply from well before the latest usage read: a reset may have given the week back since.
+        app.weekly_seen['main.json'] = (24.0, datetime(2099, 1, 3, tzinfo=timezone.utc), time.time() - 600)
+        run_pass(app)
+        self.assertNotIn('main.json', app.held_out)
+
+    def test_a_hold_survives_a_restart_and_an_unanswered_switch(self):
+        soon, later = '2099-01-01T00:00:00+00:00', '2099-01-03T00:00:00+00:00'
+        fresh = {'Session': {'used': 10.0, 'reset': soon}, 'Weekly': {'used': 50.0, 'reset': later}}
+        quotas = {'f': fresh, 'a': {**fresh, 'Session': {'used': 100.0, 'reset': soon}}}
+        bodies = {'a': {'extra_usage': {'is_enabled': True, 'monthly_limit': None, 'used_credits': 0}}}
+        files, labels = [acct('fb.json', 'f'), acct('ai.json', 'a')], {'fb.json': {'label': 'FB'}, 'ai.json': {'label': 'ai'}}
+        app, _ = collect_once(files, labels=labels, quotas=quotas, bodies=bodies)
+        self.assertTrue(files[1]['disabled'])
+        # The hub starts again and can't read ai's usage: it must not go back to work and bill.
+        again, _ = collect_once(files, labels=labels, quotas={**quotas, 'a': {}}, state=app.state)
+        self.assertEqual((again.proxy.statuses, again.snapshot['accounts'][1]['status']), ([], 'Held out'))
+        again.proxy.quotas['a'] = fresh
+        again.quota_stale = {row['id'] for row in again.snapshot['accounts']}
+        run_pass(again)
+        self.assertFalse(files[1]['disabled'])
+        # The proxy switches it off but its answer is lost: that's still a hold, not somebody's Pause.
+        again.proxy.quotas['a'], again.proxy.bodies, answer = quotas['a'], bodies, again.proxy.manage
+
+        def lost(path, *rest, **more):
+            reply = answer(path, *rest, **more)
+            if path == '/credentials/status':
+                raise TimeoutError
+            return reply
+        again.proxy.manage = lost
+        again.quota_stale = {row['id'] for row in again.snapshot['accounts']}
+        run_pass(again)
+        again.proxy.manage = answer
+        self.assertEqual((files[1]['disabled'], run_pass(again)['ai']['paused']), (True, False))
+        again.proxy.quotas['a'], again.quota_stale = fresh, {row['id'] for row in again.snapshot['accounts']}
+        run_pass(again)
+        self.assertFalse(files[1]['disabled'])
 
     def test_a_billed_reply_wakes_the_next_pass(self):
         app, _ = collect_once([])
@@ -245,7 +283,7 @@ class InventoryTest(unittest.TestCase):
     def test_use_reset_passes_the_chosen_kind_through(self):
         app, rows = collect_once([acct('team.json', 'a')], {'a': {'organization_type': 'claude_team'}}, {'team.json': {'label': 'Team'}})
         spent = []
-        app.resets.redeem = lambda *args: spent.append(args[-1]) or {'reset': True}
+        app.resets.redeem = lambda *args: spent.append(args[5]) or {'reset': True}
         app.recollect = lambda: 0
         for kind in (('fable',), (), ('standard',)):
             app.use_reset(rows['Team']['id'], *kind)
@@ -296,7 +334,7 @@ class InventoryTest(unittest.TestCase):
         app.paid_reads[keep_id] = (1.0, {'enabled': True, 'used': 0.0, 'limit': 100.0})
         app.paid_reads[gone_id] = (1.0, {'enabled': True, 'used': 0.0, 'limit': 100.0})
         app.billing_seen['gone.json'] = (1.0, 0.5)
-        app.weekly_seen['gone.json'] = (10.0, datetime(2099, 1, 1, tzinfo=timezone.utc))
+        app.weekly_seen['gone.json'] = (10.0, datetime(2099, 1, 1, tzinfo=timezone.utc), time.time())
         app.reserve_flags.set('gone.json', True)
         app.held_out.set('gone.json', True)
         app.speed_checks.store('gone.json', speed_check.NOT_DELIVERING,

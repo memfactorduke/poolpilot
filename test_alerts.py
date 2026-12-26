@@ -33,6 +33,10 @@ class AlertsTest(unittest.TestCase):
             self.assertEqual((reasons(500), reasons(200 + 86400), reasons(300 + 86400)), ([], [("request_error", "reminder")], []))
             alerts.acknowledge([first[0]["id"]], now=400 + 86400)
             self.assertEqual((reasons(200 + 3 * 86400), alerts.pending()), ([], []))
+            # "Acknowledge everything" covers what was told, not a problem nobody has heard of yet.
+            alerts.record({"events": [{**ev(9 * 86400), "message": "HTTP 500", "status": 500}], "cursor": 9 * 86400}, now=9 * 86400)
+            alerts.acknowledge(everything=True, now=9 * 86400 + 1)
+            self.assertEqual(reasons(9 * 86400 + 3600), [("request_error", "new")])
 
     def test_partial_indexes_lossless_retention_and_streaming(self):
         with tempfile.TemporaryDirectory() as d:

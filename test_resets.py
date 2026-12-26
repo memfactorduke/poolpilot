@@ -65,6 +65,25 @@ class ResetTest(unittest.TestCase):
         BankedResets(proxy, self.state).redeem('acct', 'Work', 'idx', None)
         self.assertEqual((len(proxy.posts), proxy.posts[0]['redeem_request_id']), (2, proxy.posts[1]['redeem_request_id']))
 
+    def test_a_reset_whose_answer_was_lost_counts_as_used(self):
+        """The retry carries the same request ID, so ChatGPT says it was already redeemed: by the first try."""
+        one = {'id': 'one', 'status': 'available', 'expires_at': '2026-11-10T00:00:00Z'}
+        proxy = FakeProxy([one], [TimeoutError(), (200, {'code': 'already_redeemed'})])
+        self.assertTrue(BankedResets(proxy, self.state).redeem('acct', 'Work', 'idx', None)['reset'])
+        self.assertEqual(proxy.cooldowns, ['idx'])
+        proxy = FakeProxy([one], [(200, {'code': 'already_redeemed'})])      # a first try told so: someone else used it
+        self.assertRaises(ReauthError, BankedResets(proxy, self.state).redeem, 'acct', 'Work', 'idx', None)
+
+    def test_a_second_click_on_the_same_reset_spends_nothing(self):
+        items = [{'id': i, 'status': 'available', 'expires_at': f'2026-11-{d}T00:00:00Z'} for i, d in (('one', 10), ('two', 20))]
+        proxy, shown = FakeProxy(items, [(200, {'code': 'reset'})]), summary(items)
+        resets = BankedResets(proxy, self.state)
+        resets.redeem('acct', 'Work', 'idx', None, shown=shown)
+        proxy.items = items[1:]
+        with self.assertRaises(ReauthError) as raised:
+            resets.redeem('acct', 'Work', 'idx', None, shown=shown)
+        self.assertEqual((raised.exception.status, len(proxy.posts)), (409, 1))
+
     def test_no_credits_never_calls_consume(self):
         proxy = FakeProxy([])
         with self.assertRaises(ReauthError) as raised:

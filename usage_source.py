@@ -20,6 +20,7 @@ from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qs
 
+from auth_history import iso_datetime
 from reauth import ReauthError
 
 PREFIX = "/t3/v0/management/"
@@ -125,7 +126,7 @@ def epoch_seconds(value):
         return int(value)
     if isinstance(value, str) and value:
         try:
-            return int(dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+            return int(iso_datetime(value).timestamp())
         except ValueError:
             return None
     return None
@@ -209,7 +210,7 @@ def consume(row, body, use_reset):
         # T3 showed a credit the hub no longer has first: most likely this click already used it.
         return 200, {"code": "already_redeemed"}
     try:
-        use_reset(row["id"])
+        use_reset(row["id"], shown=row.get("resets") or {})
     except ReauthError as error:
         message = str(error)
         for phrase, code in (("doesn't need a reset", "nothing_to_reset"), ("no banked resets", "no_credit"),
