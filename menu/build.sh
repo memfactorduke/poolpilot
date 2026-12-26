@@ -12,8 +12,10 @@ source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 python=${POOLPILOT_PYTHON:-$(command -v python3)}
 "$python" -c 'import sys; assert sys.version_info >= (3, 11), "Python 3.11 or newer is required"'
 runtime="$source_dir/.build-runtime"
-if [ ! -x "$runtime/bin/python" ]; then
-    "$python" -m venv "$runtime"
+# PyObjC is compiled for one Python version, so packages kept from an older python3 can't load in the new app.
+version='import sys; print("%d.%d" % sys.version_info[:2])'
+if [ "$("$runtime/bin/python" -c "$version" 2>/dev/null)" != "$("$python" -c "$version")" ]; then
+    "$python" -m venv --clear "$runtime"
 fi
 "$runtime/bin/python" -m pip install --quiet 'pyobjc-framework-Cocoa==13.0'
 python_home=$("$python" -c 'import sys; print(sys.base_prefix)')
