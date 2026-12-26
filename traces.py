@@ -8,6 +8,7 @@ an older format hold hash-keyed chunks in `chunks`, or the whole body in `trace`
 """
 
 from array import array
+from bisect import bisect_right
 import collections
 from datetime import datetime, timezone
 from hashlib import blake2b, sha256
@@ -98,6 +99,9 @@ _WS_EVENT = re.compile(rb"^Event: ", re.M)
 _AUTH = re.compile(rb"^Auth: (.*)$", re.M)
 _STATUS = re.compile(rb"^Status: ([1-5][0-9]{2})\r?$", re.M)
 _TYPE = re.compile(rb'^\{"type":"([A-Za-z_.]+)"')
+_ERROR_STATUS = re.compile(rb"^HTTP Status: ([45][0-9]{2})$")
+# Replies that ask a Codex client to send its turn again in full, which it does by itself.
+_RESEND_CODES = {"previous_response_not_found", "upstream_http_replay_required"}
 _SECRET_WORDS = (b"authorization", b"apikey", b"token", b"secret", b"credential", b"password", b"cookie", b"signature")
 
 # C-accelerated regexes for bounded-memory streaming JSON field extraction on >64 KiB JSON lines.
@@ -112,7 +116,7 @@ _JSON_CAPTURE_D1 = {
     b"reasoning", b"output_config", b"usage", b"error",
 }
 _JSON_CAPTURE_D2 = {b"id", b"model", b"service_tier", b"serviceTier", b"speed", b"usage", b"error"}
-_JSON_CAPTURE_D2_ERROR = {b"message"}
+_JSON_CAPTURE_D2_ERROR = {b"message", b"code"}
 _SHORT_JSON_KEYS = (b'"model"', b'"service_tier"', b'"serviceTier"', b'"speed"', b'"reasoning"', b'"output_config"')
 _TRUNC_U_ESC = re.compile(r"(\\+)u[0-9a-fA-F]{0,3}$")
 _TRUNC_HIGH_SURROGATE = re.compile(r"(\\+)u[dD][89aAbB][0-9a-fA-F]{2}$")
@@ -958,6 +962,17 @@ def fidelity(asked, sent):
     return counts
 
 
+def _by_turn(asked, asked_at, sent, sent_at):
+    """Split a session into (the turn asked, the upstream attempts made for it) pairs for `fidelity`. An attempt
+    belongs to the last turn asked before it left. A log without those times stays one group."""
+    if len(asked) < 2 or None in asked_at or None in sent_at:
+        return [(asked, sent)]
+    groups = [([turn], []) for turn in asked]
+    for attempt, at in zip(sent, sent_at):
+        groups[max(0, bisect_right(asked_at, at) - 1)][1].append(attempt)
+    return groups
+
+
 def _ws_requests(section):
     for match in _WS_REQUEST.finditer(section):
         end = _WS_EVENT.search(section, match.end())
@@ -1037,13 +1052,16 @@ class _TraceStreamParser:
         self.client_ip = ""
         self.user_agent = ""
         self.status = 0
-        self.asked = []
-        self.sent = []
+        self.asked, self.asked_at = [], []
+        self.sent, self.sent_at = [], []
+        self._api_ws_stamp = b""
 
         self.speeds = speeds.SpeedsCollector()
         self.drain_headers = drain.ReplyHeadersCollector()
         self.last_resp_status = 0
         self.last_resp_error = ""
+        self.turn_errors = []  # [status, message] per API ERROR RESPONSE: the failures the proxy passed to its client
+        self.ws_moved = False
         self._resp_in_body = False
         self._api_in_body = False
         self._api_saw_headers = False
@@ -1082,9 +1100,11 @@ class _TraceStreamParser:
         if sec == b"REQUEST BODY":
             self.model, self.requested_tier = _model_tier(ev)
             self.asked.append(_fidelity_tuple(ev))
+            self.asked_at.append(None)
             self.speeds.feed_request_body_fields(ev)
         elif sec.startswith(b"API REQUEST"):
             self.sent.append(_fidelity_tuple(ev))
+            self.sent_at.append(self.speeds._req_stamp)
             upstream_model, tier = _model_tier(ev)
             self.model = self.model or upstream_model
             self.effective_tier = tier or self.effective_tier
@@ -1092,6 +1112,7 @@ class _TraceStreamParser:
             if ev.get("generate") is False:
                 return
             self.sent.append(_fidelity_tuple(ev))
+            self.sent_at.append(speeds._parse_time(self._api_ws_stamp))
             upstream_model, tier = _model_tier(ev)
             self.model = self.model or upstream_model
             self.effective_tier = tier or self.effective_tier
@@ -1099,6 +1120,7 @@ class _TraceStreamParser:
             if self._ws_in_req:
                 if ev.get("generate") is not False:
                     self.asked.append(_fidelity_tuple(ev))
+                    self.asked_at.append(self.speeds._ws_stamp)
                     ws_model, ws_tier = _model_tier(ev)
                     self.model = ws_model or self.model
                     self.requested_tier = ws_tier or self.requested_tier
@@ -1119,6 +1141,11 @@ class _TraceStreamParser:
                 msg = _extract_error_message(ev)
                 if msg:
                     self.last_resp_error = msg
+        elif sec == b"API ERROR RESPONSE":
+            error = ev.get("error")
+            if isinstance(error, dict) and str(error.get("code")) in _RESEND_CODES:
+                self.turn_errors[-1][0] = 0
+            self.turn_errors[-1][1] = _extract_error_message(ev) or self.turn_errors[-1][1]
 
     def _abort_sec_json(self):
         """Exit whole-section JSON mode (modes 2/3) and replay any buffered lines line-by-line."""
@@ -1302,6 +1329,8 @@ class _TraceStreamParser:
             if label == b"RESPONSE":
                 self.last_resp_status = 0
                 self.last_resp_error = ""
+            elif label == b"API ERROR RESPONSE":
+                self.turn_errors.append([0, ""])
             elif label == b"REQUEST BODY":
                 self._sec_json_mode = 1
                 self._sec_json_buf.clear()
@@ -1372,6 +1401,8 @@ class _TraceStreamParser:
                 self._ws_in_req = True
             elif normalized.startswith(b"Event: "):
                 self._ws_in_req = False
+            elif normalized.startswith(b"Timestamp: "):
+                self._api_ws_stamp = normalized[11:].strip()
             else:
                 stripped = normalized.strip()
                 if stripped:
@@ -1384,6 +1415,8 @@ class _TraceStreamParser:
                 self._ws_in_req = bool(_WS_REQUEST.fullmatch(normalized))
             else:
                 stripped = normalized.strip()
+                if stripped.startswith(b'{"error"') and b'"upstream_http_replay_required"' in stripped:
+                    self.ws_moved = True
                 if stripped:
                     self._handle_json_line(stripped)
         elif sec == b"RESPONSE":
@@ -1396,6 +1429,14 @@ class _TraceStreamParser:
                 self._process_body_short_line(line, normalized, whole_mode=3)
         elif sec.startswith(b"API RESPONSE"):
             if (self._api_in_body or not self._api_saw_headers) and normalized != b"Body:":
+                self._process_body_short_line(line, normalized, whole_mode=3)
+        elif sec == b"API ERROR RESPONSE":
+            code = _ERROR_STATUS.fullmatch(normalized)
+            if code and not self._sec_saw_body:
+                self.turn_errors[-1][0] = int(code.group(1))
+            else:
+                if not self._sec_saw_body and not normalized.startswith(b"{"):  # the proxy's own words, not JSON
+                    self.turn_errors[-1][1] = " ".join(_text(normalized).split())[:300]
                 self._process_body_short_line(line, normalized, whole_mode=3)
 
         # Redact line & forward to ChunkWriter
@@ -1485,7 +1526,8 @@ class _TraceStreamParser:
         # Mark that we've seen a non-empty body line so later malformed lines never lock SSE into mode 2/3.
         if (sec.startswith(b"API REQUEST") and self._api_in_body) or (
             sec == b"RESPONSE" and self._resp_in_body
-        ) or (sec.startswith(b"API RESPONSE") and (self._api_in_body or not self._api_saw_headers)):
+        ) or (sec.startswith(b"API RESPONSE") and (self._api_in_body or not self._api_saw_headers)
+              ) or sec == b"API ERROR RESPONSE":
             if prefix.strip():
                 self._sec_saw_body = True
 
@@ -1508,7 +1550,7 @@ class _TraceStreamParser:
             sec == b"API WEBSOCKET TIMELINE" and self._ws_in_req
         ) or (sec == b"RESPONSE" and self._resp_in_body) or (
             sec.startswith(b"API RESPONSE") and (self._api_in_body or not self._api_saw_headers)
-        ):
+        ) or sec == b"API ERROR RESPONSE":
             ext = _StreamingJsonFields()
             ext.feed(lstrip)
             self._long_json = ext
@@ -1662,6 +1704,19 @@ class _TraceStreamParser:
                     self._feed_long_line_part(chunk[pos:], ends_line=False)
                     pos = total
 
+    def _session_outcome(self):
+        """(status, message) of a WebSocket session: its last turn that failed for the client, or 101 when none did.
+
+        The proxy logs an API ERROR RESPONSE only once it has given up on a turn, whichever way it reached the
+        provider. A failure it recovered from on another account shows only as that attempt's own API RESPONSE."""
+        errors = self.turn_errors
+        if self.ws_moved:  # the last error only made the proxy move the client to another account
+            errors = errors[:-1]
+        for status, message in reversed(errors):
+            if status and status != 499:  # 499: the client hung up
+                return status, message
+        return 101, ""
+
     def finish(self):
         if self._long_mode:
             self._feed_long_line_part(b"", ends_line=True)
@@ -1685,7 +1740,20 @@ class _TraceStreamParser:
         request_id = _text(self.headers.get(b"x-request-id", b"")) or self.request_id
         client_ip = _client_ip(self.headers.get(b"x-forwarded-for", b""))
         user_agent = _text(self.headers.get(b"user-agent", b""))[:256]
-        status = self.status if self.status else (101 if downstream == "websocket" else 0)
+        status = self.status
+        reason = self.last_resp_error if self.last_resp_status >= 400 else ""
+        if not status and downstream == "websocket":
+            status, reason = self._session_outcome()
+        turns = _by_turn(self.asked, self.asked_at, self.sent, self.sent_at)
+        counts = [fidelity(*turn) for turn in turns]
+        if len(turns) > 1:
+            # One row shows one turn's speeds: the last one that fell back, so a later turn can't hide it.
+            ran = [(asked[0][1], sent[-1][1]) for asked, sent in turns if sent]
+            fell = [pair for pair in ran if pair[0] == "ultrafast" and pair[1] != "ultrafast"]
+            if fell:
+                self.requested_tier, self.effective_tier = fell[-1]
+            elif ran and self.requested_tier == "ultrafast" and self.effective_tier != "ultrafast":
+                self.requested_tier, self.effective_tier = ran[-1]  # the Ultrafast turn never reached a provider
 
         row = {
             "trace_id": self.hasher.hexdigest(),
@@ -1706,12 +1774,12 @@ class _TraceStreamParser:
             "size_bytes": self.size_bytes,
             "client_ip": client_ip,
             "user_agent": user_agent,
-            **fidelity(self.asked, self.sent),
+            **{key: sum(count[key] for count in counts) for key in FIDELITY_COLUMNS},
             "trace": b"".join(self.redacted_parts) if self.redacted_parts is not None else b"",
         }
         derived = StreamedTrace(
             self.speeds,
-            self.last_resp_error if self.last_resp_status >= 400 else "",
+            reason,
             self.drain_headers.result,
         )
         return row, derived

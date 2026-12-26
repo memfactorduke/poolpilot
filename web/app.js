@@ -2592,7 +2592,7 @@ function traceRow(row) {
     h("td", {}, h("span", {class: `code ${statusClass(row.status)}`.trim()}, h("i", {}), String(row.status || "—"))),
     // Defaults stay blank: a tier shows only when one was asked for, and transport only when it isn't plain HTTP.
     h("td", {class: "tier-cell"}, row.fallback
-      ? h("span", {class: "tier fell", title: `Requested Ultrafast; ran as ${tierName(row.fallback)} on ${row.account_label || "another account"}`}, icon("bolt", "i xs"), h("span", {class: "nw", text: `Ultrafast → ${tierName(row.fallback)}`}))
+      ? h("span", {class: "tier fell", title: `Requested Ultrafast; ran as ${tierName(row.fallback)}`}, icon("bolt", "i xs"), h("span", {class: "nw", text: `Ultrafast → ${tierName(row.fallback)}`}))
       : requested ? h("span", {class: `tier nw ${downgraded ? "down" : ""}`.trim(), title: `Requested ${tierName(requested)}${upstream ? `, upstream reported ${tierName(upstream)}` : ""}`},
         upstream && upstream !== requested ? `${tierName(requested)} → ${tierName(upstream)}` : tierName(requested)) : null),
     h("td", {}, websocket ? h("span", {class: "tport", title: `${websocket ? "WebSocket" : "HTTP"} → ${row.upstream_transport === "websocket" ? "WebSocket" : "HTTP"}`}, icon("ws", "i sm"), "WebSocket") : null),
@@ -2816,9 +2816,12 @@ async function showDetail(row, trigger = document.activeElement) {
     fact("Transport", `${row.downstream_transport === "websocket" ? "WebSocket" : "HTTP"} → ${row.upstream_transport === "websocket" ? "WebSocket" : "HTTP"}`),
     fact("Client", row.client?.app || "Unknown", row.client?.app ? (row.client.self ? "This hub" : row.client.device) : "")].filter(Boolean));
   const body = element("trace-body");
-  const seatNames = accounts("codex").filter((account) => account.ultrafast).map((account) => account.label).join(" and ") || "The Ultrafast account";
+  const seatLabels = accounts("codex").filter((account) => account.ultrafast).map((account) => account.label);
+  const seatNames = seatLabels.join(" and ") || "The Ultrafast account";
+  // A WebSocket session can end on the Ultrafast account after an earlier turn fell back on another.
+  const served = seatLabels.includes(row.account_label) ? "it ran" : `${row.account_label || "another account"} served it`;
   const note = row.fallback
-    ? callout("warn flush", "bolt", `Fell back from Ultrafast to ${tierName(row.fallback)}.`, `${seatNames} couldn't take it, so ${row.account_label || "another account"} served it at ${tierName(row.fallback)} speed${row.status >= 400 ? " and it still failed" : ". The request succeeded"}.`)
+    ? callout("warn flush", "bolt", `Fell back from Ultrafast to ${tierName(row.fallback)}.`, `${seatNames} couldn't take it, so ${served} at ${tierName(row.fallback)} speed${row.status >= 400 ? " and it still failed" : ". The request succeeded"}.`)
     : row.requested_tier === "ultrafast" && upstream !== "ultrafast" && upstream !== "—"
       ? callout("warn flush", "info", `Requested Ultrafast, upstream reported ${tierName(upstream)}.`, "The scheduler still routed it to the Ultrafast account.") : null;
   body.replaceChildren(...[note, h("p", {class: "loading", text: "Loading trace…"})].filter(Boolean));

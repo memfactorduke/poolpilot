@@ -1268,7 +1268,8 @@ def _iter_pending_convert(db, limit=None):
         params = None
         where = ""
         if cursor is not None:
-            where = (" WHERE (started_at, trace_id) > "
+            # Qualified, because the query names min(started_at) `started_at` too.
+            where = (" WHERE (traces.started_at, traces.trace_id) > "
                      "(parseDateTime64BestEffort({after_at:String}, 3, 'UTC'), {after_id:String})")
             params = {"after_at": cursor[0], "after_id": cursor[1]}
         sql = (
