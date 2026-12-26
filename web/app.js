@@ -941,13 +941,13 @@ function renderHub() {
   const rate = totals?.requests ? (totals.errors / totals.requests) * 100 : 0;
   element("stat-requests").replaceChildren(totals ? formatCount(totals.requests) : "—");
   element("stat-errors").className = `v num ${errorTone(rate) === "bad" ? "bad-text" : ""}`.trim();
-  element("stat-errors").replaceChildren(totals ? formatCount(totals.errors) : "—", totals?.requests ? h("small", {text: `${rate.toFixed(1)}%`}) : null);
+  element("stat-errors").replaceChildren(totals ? formatCount(totals.errors) : "—", totals?.requests ? h("small", {text: `${rate.toFixed(1)}%`}) : "");
   const tracesOk = snapshot.trace_storage_ok && !routingFailed;
   element("hub-footer").replaceChildren(
     h("span", {class: snapshot.proxy_ok ? "" : "bad-text"}, h("span", {class: `sdot ${snapshot.proxy_ok ? "ok" : "bad"}`}), snapshot.proxy_ok ? "Proxy" : "Proxy down"),
     h("span", {class: tracesOk ? "" : "warn-text"}, h("span", {class: `sdot ${tracesOk ? "ok" : "limit"}`}), tracesOk ? "Traces" : "Traces not answering"),
     snapshot.deferred_oversize_traces ? h("span", {class: "push", title: "Traces over 32 MiB wait in the spool until there's room to store them",
-      text: `${formatCount(snapshot.deferred_oversize_traces)} large ${snapshot.deferred_oversize_traces === 1 ? "trace" : "traces"} queued`}) : null);
+      text: `${formatCount(snapshot.deferred_oversize_traces)} large ${snapshot.deferred_oversize_traces === 1 ? "trace" : "traces"} queued`}) : "");
 }
 
 // Apps are listed in the order of the hub rows they draw from (Codex first), so the hub-to-app wires don't cross.
@@ -1347,7 +1347,7 @@ function renderInspector() {
     banner = callout("warn", "clock", `${windowTitle(back.name)} used up.`, `Back ${back.reset ? `${relative(back.reset)}, at ${when(back.reset)}` : "when the window resets"}. Other ${name} accounts take its requests meanwhile.${bankedResets(account) ? " A banked reset brings it back now." : ""}`);
   } else if (state === "reserve") {
     banner = callout("plain", "archive", "Reserve account.", account.provider === "claude"
-      ? "Joins the drain queue in the last 2 days before its weekly reset and keeps its last 30% for when every regular Claude account is out."
+      ? "Joins the drain queue in the last 2 days before its weekly reset, and before that waits until every regular Claude account is out. The hub always keeps 75% of its week."
       : `Takes work only when every regular ${name} account is out of quota or signed out.`);
   } else if (state === "paused") {
     banner = callout("plain", "pause", "Paused.", `Never takes requests, even when every other ${name} account is out. Resume puts it back${account.reserve ? " in reserve" : " in the pool"}.${account.requires_sign_in ? " It also needs sign-in." : ""}`);

@@ -62,7 +62,7 @@ function stateCallout(account: Account, showFable: boolean, poolDown: boolean) {
   if (state === 'reserve') {
     return <Callout tone="plain" symbol="archivebox.fill" title="Reserve account"
       text={account.provider === 'claude'
-        ? 'Joins the drain queue in the last 2 days before its weekly reset and keeps its last 30% for when every regular Claude account is out.'
+        ? 'Joins the drain queue in the last 2 days before its weekly reset, and before that waits until every regular Claude account is out. The hub always keeps 75% of its week.'
         : `Takes work only when every regular ${name} account is out of quota or signed out.`} />;
   }
   if (state === 'paused') {
