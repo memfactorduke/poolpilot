@@ -742,7 +742,7 @@ def build_model(raw: dict | None, problem: str, history: list[Sample], now: dt.d
         rows = [x for x in rows if as_str(as_dict(x).get('provider'), 'codex') == 'codex']
     seats = [s for s in (parse_seat(x, pool_name, now) for x in rows) if s]
     seats.sort(key=lambda s: -(s.priority if s.priority is not None else -1e9))  # fill order; stable
-    regular = [s for s in seats if not s.reserve]
+    regular = [s for s in seats if not s.reserve and s.state != 'disabled']
     reserve = [s for s in seats if s.reserve]
 
     active_label = as_str(raw.get('active'))
@@ -771,7 +771,8 @@ def build_model(raw: dict | None, problem: str, history: list[Sample], now: dt.d
     nb_at = parse_time(nb.get('at'))
     next_back = (as_str(nb.get('label'), '?'), nb_at) if nb_at and nb_at > now else None
     if next_back is None:  # derive it from the seats when the guard did not say
-        waiting = [(s.until, s.label) for s in seats if s.until and s.until > now and not s.available]
+        waiting = [(s.until, s.label) for s in seats if s.until and s.until > now and not s.available
+                   and s.state not in ('disabled', 'blocked')]   # these wait for someone, not for a reset
         if waiting:
             at, label = min(waiting)
             next_back = (label, at)
