@@ -32,6 +32,17 @@ runTest(async () => {
   assert.equal(sApp.run('connectionLost'), false);
   assert.equal(sApp.run('accountState(findAccount("a"))'), 'paused');
 
+  // A restarted hub's empty status keeps the last accounts; the proxy is only down once a pass has failed
+  const rsApp = dash();
+  for (const [reply, proxyDown] of [
+    [{accounts: [{id: 'a', provider: 'codex', enabled: true, available: true}], models: {}, proxy_ok: true, updated_at: 5, passes_done: 9}, false],
+    [{accounts: [], models: {}, proxy_ok: false, updated_at: null, passes_done: 0}, false],
+    [{accounts: [], models: {}, proxy_ok: false, updated_at: null, passes_done: 1}, true],
+  ]) {
+    rsApp.request = async () => reply; await rsApp.refresh(true);
+    assert.deepEqual([rsApp.run('accounts().length'), rsApp.run('issues().some(i => /reach the proxy/.test(i.title))')], [1, proxyDown]);
+  }
+
   // refresh(): status renders before slow secondary reads and shares them
   const fApp = dash(), fPend = [];
   fApp.request = r => r === '/api/status' ? Promise.resolve({accounts: [], trace_storage_ok: true}) : new Promise(res => fPend.push(res));

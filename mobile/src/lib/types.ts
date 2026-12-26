@@ -80,7 +80,8 @@ export interface Snapshot {
   accounts: Account[];
   models: Record<string, CatalogModel[]>;
   proxy_ok: boolean;
-  updated_at: number;
+  /** Null until the hub's first pass over the accounts after a restart succeeds. */
+  updated_at: number | null;
   passes_started?: number;
   passes_done?: number;
   auth_tracking_started_at?: number;

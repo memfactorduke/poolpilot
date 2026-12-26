@@ -467,6 +467,10 @@ const appIcon = (app) => (app === "Codex desktop" ? "app" : app === "Earlier req
 // main pool, or the hub itself is gone) also get a banner on the Pool page and a count in the tab title.
 // ---------------------------------------------------------------------------
 
+// A hub that just restarted answers before its first pass over the accounts is done: no accounts, and no word from the
+// proxy yet. Once a pass has failed, the proxy really is out of reach.
+const starting = (status) => status.updated_at === null && !status.passes_done;
+
 function issues() {
   const list = [];
   const signInAction = (account) => (SIGN_IN_PROVIDERS.includes(account.provider)
@@ -476,7 +480,7 @@ function issues() {
     list.push({tone: "bad", critical: true, icon: "alert", title: "Can't reach the hub.", text: `${lastUpdated ? `Showing what it reported at ${clockTime(new Date(lastUpdated))}.` : "Check your connection and Tailscale."} This page retries every 15 seconds.`});
   }
   if (!snapshot) return list;
-  if (!snapshot.proxy_ok) {
+  if (!snapshot.proxy_ok && !starting(snapshot)) {
     list.push({tone: "bad", critical: true, icon: "alert", title: "The hub can't reach the proxy.", text: "Requests from your devices fail until it's back. Account details may be stale."});
   }
   const down = new Set();
@@ -581,7 +585,7 @@ function renderHeader() {
   const label = list.length ? plural(list.length, "issue") : checking ? "Checking" : "All good";
   const name = snapshot ? hubName() : "";
   const needsOwner = list.some((item) => item.tone === "bad");
-  health.replaceChildren(name ? h("span", {class: "health-hub", text: name}) : null,
+  health.replaceChildren(...(name ? [h("span", {class: "health-hub", text: name})] : []),
     h("span", {class: "health-label"}, h("span", {class: `sdot ${list.length ? (needsOwner ? "bad" : "limit") : checking ? "" : "ok"}`}), label),
     icon("chev", "i xs health-chev"));
   health.setAttribute("aria-label", `${name ? `${name}: ` : ""}${label}. Show hub health`);
@@ -3025,9 +3029,20 @@ async function performRefresh(statusOnly, generation) {
       const model = (data.models?.[provider] ?? []).find((item) => (item.slug ?? item.id) === id);
       if (model) model.enabled = enabled;
     }
+    connectionLost = false;
+    if (!snapshot && starting(data)) {
+      renderHeader();
+      element("status-line").textContent = "The hub is starting. Its accounts will appear here shortly.";
+      return false;
+    }
+    if (snapshot && data.updated_at === null) {
+      // The lists stay empty until a pass succeeds, so keep the last ones.
+      data.accounts = snapshot.accounts;
+      data.models = snapshot.models;
+      if (starting(data)) data.proxy_ok = snapshot.proxy_ok;
+    }
     const first = !snapshot;
     snapshot = data;
-    connectionLost = false;
     lastUpdated = Date.now();
     if (first) playIntro();
     renderPage();

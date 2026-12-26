@@ -272,6 +272,18 @@ export function fableEffect(account: Account) {
 // Issues: one ranked list. Critical ones (nothing can serve a main pool, or the hub is gone) lead the Pool screen.
 // ---------------------------------------------------------------------------
 
+/** A hub that just restarted answers before its first pass over the accounts is done: no accounts, and no word from the
+ * proxy yet. Once a pass has failed, the proxy really is out of reach. */
+const starting = (status: Snapshot) => status.updated_at === null && !status.passes_done;
+
+/** The status to show and save. A restarted hub's lists stay empty until a pass succeeds, so the last ones stand until
+ * then. Null when the hub is still starting and there is nothing to show yet. */
+export function keepLists(next: Snapshot, last: Snapshot | null): Snapshot | null {
+  if (next.updated_at !== null) return next;
+  if (!last) return starting(next) ? null : next;
+  return { ...next, accounts: last.accounts, models: last.models, proxy_ok: starting(next) ? last.proxy_ok : next.proxy_ok };
+}
+
 export type IssueAction = { kind: 'signin'; account: Account } | { kind: 'inspect'; account: Account } | { kind: 'models' };
 export interface Issue {
   key: string;
@@ -291,7 +303,7 @@ export function issues(snapshot: Snapshot | null, stats: Stats | null = null, sh
   const signInAction = (account: Account): IssueAction | null =>
     SIGN_IN_PROVIDERS.includes(account.provider) ? { kind: 'signin', account } : null;
   const inspect = (account: Account): IssueAction => ({ kind: 'inspect', account });
-  if (!snapshot.proxy_ok) {
+  if (!snapshot.proxy_ok && !starting(snapshot)) {
     list.push({ key: 'proxy', tone: 'bad', critical: true, icon: 'alert', title: 'The hub can’t reach the proxy.',
       text: 'Requests from your devices fail until it’s back. Account details may be stale.' });
   }
