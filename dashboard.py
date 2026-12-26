@@ -3305,8 +3305,9 @@ class Dashboard:
         with self.lock:
             snapshot = {"proxy_ok": self.snapshot.get("proxy_ok"),
                         "accounts": [dict(account) for account in self.snapshot.get("accounts", ())]}
-        seats = ", ".join(account["label"] for account in snapshot["accounts"]
-                          if account["provider"] == "codex" and account.get("ultrafast")) or "the Ultrafast account"
+        seat_labels = [account["label"] for account in snapshot["accounts"]
+                       if account["provider"] == "codex" and account.get("ultrafast")]
+        seats = ", ".join(seat_labels) or "the Ultrafast account"
         public = self.config.get("public_url", "").rstrip("/")
         items, cursor, traces_ok = [], since, True
         try:
@@ -3359,6 +3360,8 @@ class Dashboard:
                 items.append({**base, "kind": "request_error", "severity": "error", "reason": reason,
                               "message": f"{subject} failed with HTTP {status}{after}{where}{source}.{said}"})
             else:
+                if label in seat_labels:  # where the session ended, which needn't be where this turn ran
+                    where = ""
                 items.append({**base, "kind": "speed_fallback", "severity": "warning",
                               "requested_speed": "Ultrafast", "served_speed": served,
                               "message": f"Ultrafast request for {subject} ran as {served}{where} because {seats} "

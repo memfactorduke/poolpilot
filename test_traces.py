@@ -214,6 +214,22 @@ class TracesTest(unittest.TestCase):
                 row, derived = parser.finish()
                 self.assertEqual((row["status"], error_reason(derived), len(speeds.turn_rows(row, derived, 0))), (status, reason, turns))
 
+    def test_each_websocket_turn_is_compared_with_the_request_sent_for_it(self):
+        done = 'response\n{"type":"response.completed","response":{}}'
+        fast, ultra, fell = ("priority", done, [("priority", 200)]), ("ultrafast", done, [("ultrafast", 200)]), ("ultrafast", done, [("priority", 200)])
+        refused = ("ultrafast", 'response\n{"type":"error","status":409}', [])
+        for name, turns, counts, shown in (
+            ("switched from Fast, then fell back", (fast, fell), (2, 1, 1), ("ultrafast", "priority")),
+            ("fell back, then got Ultrafast", (fell, ultra), (2, 2, 1), ("ultrafast", "priority")),
+            ("retried", (("ultrafast", done, [("ultrafast", 503), ("priority", 503), ("priority", 200)]), ultra), (2, 2, 1), ("ultrafast", "priority")),
+            ("refused before it was sent", (fast, refused), (1, 0, 0), ("priority", "priority")),
+            ("switched and got it", (ultra, fast), (2, 1, 0), ("priority", "priority")),
+        ):
+            with self.subTest(name):
+                row = _row("s.log", session(*turns), 0)
+                self.assertEqual((row["turns"], row["ultrafast_turns"], row["ultrafast_fallbacks"]), counts)
+                self.assertEqual((row["requested_tier"], row["effective_tier"]), shown)
+
     def test_streaming_ingest_large_json_lines_and_derived_callbacks(self):
         # Exceed 64 KiB on single JSON lines to exercise _StreamingJsonFields + long_line_mode.
         filler = "x" * 90000

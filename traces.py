@@ -8,6 +8,7 @@ an older format hold hash-keyed chunks in `chunks`, or the whole body in `trace`
 """
 
 from array import array
+from bisect import bisect_right
 import collections
 from datetime import datetime, timezone
 from hashlib import blake2b, sha256
@@ -961,6 +962,17 @@ def fidelity(asked, sent):
     return counts
 
 
+def _by_turn(asked, asked_at, sent, sent_at):
+    """Split a session into (the turn asked, the upstream attempts made for it) pairs for `fidelity`. An attempt
+    belongs to the last turn asked before it left. A log without those times stays one group."""
+    if len(asked) < 2 or None in asked_at or None in sent_at:
+        return [(asked, sent)]
+    groups = [([turn], []) for turn in asked]
+    for attempt, at in zip(sent, sent_at):
+        groups[max(0, bisect_right(asked_at, at) - 1)][1].append(attempt)
+    return groups
+
+
 def _ws_requests(section):
     for match in _WS_REQUEST.finditer(section):
         end = _WS_EVENT.search(section, match.end())
@@ -1040,8 +1052,9 @@ class _TraceStreamParser:
         self.client_ip = ""
         self.user_agent = ""
         self.status = 0
-        self.asked = []
-        self.sent = []
+        self.asked, self.asked_at = [], []
+        self.sent, self.sent_at = [], []
+        self._api_ws_stamp = b""
 
         self.speeds = speeds.SpeedsCollector()
         self.drain_headers = drain.ReplyHeadersCollector()
@@ -1087,9 +1100,11 @@ class _TraceStreamParser:
         if sec == b"REQUEST BODY":
             self.model, self.requested_tier = _model_tier(ev)
             self.asked.append(_fidelity_tuple(ev))
+            self.asked_at.append(None)
             self.speeds.feed_request_body_fields(ev)
         elif sec.startswith(b"API REQUEST"):
             self.sent.append(_fidelity_tuple(ev))
+            self.sent_at.append(self.speeds._req_stamp)
             upstream_model, tier = _model_tier(ev)
             self.model = self.model or upstream_model
             self.effective_tier = tier or self.effective_tier
@@ -1097,6 +1112,7 @@ class _TraceStreamParser:
             if ev.get("generate") is False:
                 return
             self.sent.append(_fidelity_tuple(ev))
+            self.sent_at.append(speeds._parse_time(self._api_ws_stamp))
             upstream_model, tier = _model_tier(ev)
             self.model = self.model or upstream_model
             self.effective_tier = tier or self.effective_tier
@@ -1104,6 +1120,7 @@ class _TraceStreamParser:
             if self._ws_in_req:
                 if ev.get("generate") is not False:
                     self.asked.append(_fidelity_tuple(ev))
+                    self.asked_at.append(self.speeds._ws_stamp)
                     ws_model, ws_tier = _model_tier(ev)
                     self.model = ws_model or self.model
                     self.requested_tier = ws_tier or self.requested_tier
@@ -1384,6 +1401,8 @@ class _TraceStreamParser:
                 self._ws_in_req = True
             elif normalized.startswith(b"Event: "):
                 self._ws_in_req = False
+            elif normalized.startswith(b"Timestamp: "):
+                self._api_ws_stamp = normalized[11:].strip()
             else:
                 stripped = normalized.strip()
                 if stripped:
@@ -1724,6 +1743,16 @@ class _TraceStreamParser:
         reason = self.last_resp_error if self.last_resp_status >= 400 else ""
         if not status and downstream == "websocket":
             status, reason = self._session_outcome()
+        turns = _by_turn(self.asked, self.asked_at, self.sent, self.sent_at)
+        counts = [fidelity(*turn) for turn in turns]
+        if len(turns) > 1:
+            # One row shows one turn's speeds: the last one that fell back, so a later turn can't hide it.
+            ran = [(asked[0][1], sent[-1][1]) for asked, sent in turns if sent]
+            fell = [pair for pair in ran if pair[0] == "ultrafast" and pair[1] != "ultrafast"]
+            if fell:
+                self.requested_tier, self.effective_tier = fell[-1]
+            elif ran and self.requested_tier == "ultrafast" and self.effective_tier != "ultrafast":
+                self.requested_tier, self.effective_tier = ran[-1]  # the Ultrafast turn never reached a provider
 
         row = {
             "trace_id": self.hasher.hexdigest(),
@@ -1744,7 +1773,7 @@ class _TraceStreamParser:
             "size_bytes": self.size_bytes,
             "client_ip": client_ip,
             "user_agent": user_agent,
-            **fidelity(self.asked, self.sent),
+            **{key: sum(count[key] for count in counts) for key in FIDELITY_COLUMNS},
             "trace": b"".join(self.redacted_parts) if self.redacted_parts is not None else b"",
         }
         derived = StreamedTrace(
