@@ -110,6 +110,10 @@ STORED_REASON_READS = 10
 VERSION_FLOOR = re.compile(r"Claude Code (\d+\.\d+\.\d+) does not support this model; "
                            r"version (\d+\.\d+\.\d+) or newer is required")
 HEADLINE_NOISE_SQL = "status = 404 AND model = '' AND provider = ''"
+# When a trace counts as traffic. A WebSocket session is traced only once it closes, hours after it opened if its
+# client kept working, so it counts then. The table is named because the traffic query calls this `started_at`.
+TRAFFIC_AT_SQL = ("if(trace_metadata.downstream_transport = 'websocket', trace_metadata.ingested_at, "
+                  "trace_metadata.started_at)")
 TIER_NAMES = {"priority": "Fast", "fast": "Fast", "ultrafast": "Ultrafast", "flex": "Flex"}
 EVENT_WINDOW = 7 * 86400
 # "Served as requested" windows, in days, and how long one ClickHouse read of them is reused.
@@ -2795,11 +2799,11 @@ class Dashboard:
     def _compute_routing(self, win):
         seconds, bucket = ROUTING_WINDOWS.get(win, ROUTING_WINDOWS["1h"])
         # Both values come from the fixed window table, so they are safe to place in the SQL text.
-        since = f"started_at >= now() - INTERVAL {int(seconds)} SECOND"
+        since = f"{TRAFFIC_AT_SQL} >= now() - INTERVAL {int(seconds)} SECOND"
         # Trace metadata is immutable for a given trace ID; deduplicate the narrow projection
         # without opening all trace parts together under FINAL.
-        metadata = f"""(SELECT DISTINCT trace_id, started_at, account, provider, client_ip, user_agent, status, model
-                         FROM trace_metadata WHERE {since})"""
+        metadata = f"""(SELECT trace_id, min({TRAFFIC_AT_SQL}) AS started_at, account, provider, client_ip, user_agent, status, model
+                         FROM trace_metadata WHERE {since} GROUP BY ALL)"""
         settings = "SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096, optimize_read_in_order = 0, read_in_order_use_buffering = 0, optimize_distinct_in_order = 0, optimize_aggregation_in_order = 0"
         headline_errors = f"countIf(status >= 400 AND NOT ({HEADLINE_NOISE_SQL})) AS errors"
         app_sql = (
@@ -2992,7 +2996,7 @@ class Dashboard:
                    sum(size_bytes) AS bytes
             FROM (
                 SELECT DISTINCT trace_id, started_at, status, requested_tier, effective_tier, account, size_bytes
-                FROM trace_metadata WHERE started_at >= now() - INTERVAL 24 HOUR
+                FROM trace_metadata WHERE """ + TRAFFIC_AT_SQL + """ >= now() - INTERVAL 24 HOUR
             )
             SETTINGS max_threads = 1, max_block_size = 512, max_read_buffer_size = 4096,
                      optimize_read_in_order = 0, optimize_distinct_in_order = 0""")[0]
