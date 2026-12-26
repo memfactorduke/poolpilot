@@ -6,7 +6,6 @@ resets on a slow cadence and redeems one when an operator asks. It only ever use
 it never buys one.
 """
 from collections.abc import Sequence
-import datetime as dt
 import json
 import math
 import os
@@ -18,6 +17,7 @@ import sys
 import time
 import uuid
 
+from auth_history import iso_datetime
 from reauth import ReauthError
 
 CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
@@ -48,7 +48,7 @@ def expiry_key(value):
         return float(value)
     if isinstance(value, str) and value:
         try:
-            return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            return iso_datetime(value).timestamp()
         except ValueError:
             pass
     return math.inf
@@ -419,10 +419,11 @@ class BankedResets:
         outcome = data.get("code") if isinstance(data, dict) else None
         return status, outcome, outcome == "reset" or (status == 200 and outcome is None)
 
-    def redeem(self, identifier, label, auth_index, account_id, provider="codex", fable=False):
+    def redeem(self, identifier, label, auth_index, account_id, provider="codex", fable=False, shown=None):
         """Redeem the account's next reset and clear the proxy's cooldown for the account.
 
-        fable=True spends one of a Claude account's Fable resets instead; the regular kind never picks one."""
+        fable=True spends one of a Claude account's Fable resets instead; the regular kind never picks one. `shown` is
+        the summary the click was made on: when the account's resets have changed since, nothing is spent."""
         upstream = "Claude" if provider == "claude" else "ChatGPT"
         if fable and provider != "claude":
             raise ReauthError(400, "Only Claude accounts have Fable resets.")
@@ -435,6 +436,8 @@ class BankedResets:
             self.remember_kind(identifier, credits, fable)
             if not credits:
                 raise ReauthError(409, f"{label} has no {noun}.")
+            if shown is not None and summary(credits) != {key: shown.get(key) for key in ("available", "next_expiry")}:
+                raise ReauthError(409, OUTCOMES["already_redeemed"])
             credit = credits[0]
             if bool(credit.get("fable")) != fable:  # never spend one kind when the other was asked for
                 raise ReauthError(409, "That reset isn't the kind you chose. Refresh and try again.")
@@ -457,6 +460,8 @@ class BankedResets:
             for attempt in (1, 2):
                 try:
                     status, outcome, used = self.consume(provider, auth_index, account_id, credit, request_id)
+                    if attempt == 2 and provider == "codex" and outcome == "already_redeemed":
+                        used = True  # the first try went through and only its answer was lost: this is its request ID
                     break
                 except (OSError, ValueError) as error:
                     if attempt == 2:

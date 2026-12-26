@@ -17,9 +17,10 @@ class ShapeTest(unittest.TestCase):
     def test_consume_redeems_only_the_displayed_credit(self):
         spent, cid = [], usage_source.credit_id(CODEX)
         call = lambda row: usage_source.api_call(
-            [row], {"auth_index": row["id"], "method": "POST", "url": usage_source.CODEX_CONSUME, "data": json.dumps({"credit_id": cid})}, spent.append)
+            [row], {"auth_index": row["id"], "method": "POST", "url": usage_source.CODEX_CONSUME, "data": json.dumps({"credit_id": cid})},
+            lambda identifier, shown: spent.append((identifier, shown["available"])))
         reply = call(CODEX)
-        self.assertEqual((reply["status_code"], json.loads(reply["body"]), spent), (200, {"code": "reset"}, ["a" * 24]))
+        self.assertEqual((reply["status_code"], json.loads(reply["body"]), spent), (200, {"code": "reset"}, [("a" * 24, CODEX["resets"]["available"])]))
         after = {**CODEX, "resets": {"available": 1, "next_expiry": "2026-11-30T00:00:00Z"}}
         self.assertEqual((json.loads(call(after)["body"]), len(spent)), ({"code": "already_redeemed"}, 1))
 

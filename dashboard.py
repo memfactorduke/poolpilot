@@ -54,6 +54,7 @@ RESERVE_PRIORITY = drain.RESERVE_PRIORITY
 # its session runs out, and every five minutes for the rest.
 DRAIN_HEAD_QUOTA_SECONDS = 120
 QUOTA_SECONDS = 300
+USAGE_READ_LAG = 120  # seconds a usage read may trail behind what a reply already reported
 QUOTA_RETRY_SECONDS = 60  # a failed usage read is tried again after this, doubling while it keeps failing
 # An Ultrafast request that an account served at another speed: the plugin's graceful fallback.
 FALLBACK_SQL = "requested_tier = 'ultrafast' AND effective_tier != 'ultrafast' AND account != ''"
@@ -1307,7 +1308,8 @@ class Dashboard:
         self.status_lock = Lock()  # one switch of a credential's disabled flag at a time: Pause or the drain
         self.paid_reads = {}  # Claude account id -> (time read, its extra-usage figures; see drain.paid_usage)
         self.billing_seen = {}  # credential name -> (time a reply was billed as extra usage, share of the limit used)
-        self.weekly_seen = {}  # credential name -> (weekly percent used its latest reply reported, when that week resets)
+        self.weekly_seen = {}  # credential name -> (weekly percent its latest reply reported, that week's reset, time seen)
+        self.usage_read_at = {}  # account id -> time its usage was last read
         self.paid_serving = set()  # credentials allowed to bill right now, as the very last resort
         self.quota_stale = set()  # accounts whose quota and resets are read again on the next pass
         self.inventory_changed = Event()
@@ -1424,7 +1426,7 @@ class Dashboard:
         while True:
             try:
                 self.alerts.record(self.events(self.alerts.cursor(), 500))
-            except (OSError, ValueError, KeyError) as error:
+            except Exception as error:  # The thread must survive any bad pass and retry.
                 print(f"Alert update failed: {type(error).__name__}", file=sys.stderr, flush=True)
             time.sleep(60)
 
@@ -1445,8 +1447,9 @@ class Dashboard:
         if not active_ids:
             return
         with self.lock:
-            for stale_id in [k for k in self.paid_reads if k not in active_ids]:
-                del self.paid_reads[stale_id]
+            for by_id in (self.paid_reads, self.usage_read_at):
+                for stale_id in [k for k in by_id if k not in active_ids]:
+                    del by_id[stale_id]
             for stale_name in [k for k in self.billing_seen if k not in active_names]:
                 del self.billing_seen[stale_name]
             for stale_name in [k for k in self.weekly_seen if k not in active_names]:
@@ -1460,7 +1463,8 @@ class Dashboard:
             if not file.get("name") or (file.get("provider") or file.get("type")) != "codex":
                 continue
             identifier = account_id(file)
-            if (not file.get("auth_index") or file.get("disabled") or needs_sign_in(file)
+            # A paused account's catalog is read too: the scheduler's list must keep it (see collect).
+            if (not file.get("auth_index") or needs_sign_in(file)
                     or now - cache.get(identifier, (float("-inf"), {}))[0] < NATIVE_CATALOG_SECONDS):
                 continue
             seat = self.labels.get(file["name"], {})
@@ -1689,6 +1693,7 @@ class Dashboard:
                             plan_cache[identifier] = (now, live)
                         if quota:
                             quota_cache[identifier] = (now, quota)
+                            self.usage_read_at[identifier] = time.time()
                             quota_retry.pop(identifier, None)
                             if provider == "codex":
                                 self.release_quota_hold(identifier, plan_sources[identifier][1], upstream_id, quota, body)
@@ -1738,7 +1743,7 @@ class Dashboard:
                         rows = updated_rows
                         self.snapshot = {**self.snapshot, "accounts": rows}
                         self._bump_snapshot()
-                self.apply_drain_order(rows, names)
+                self.apply_drain_order(rows, names, {file["name"] for file in files if file.get("name") and file.get("disabled")})
                 active_names = {file["name"] for file in files if file.get("name")}
                 active_ids = set(names)
                 if active_ids:
@@ -1786,9 +1791,9 @@ class Dashboard:
             used = max(used, share * figures["limit"])
         return {**figures, "used": round(used, 2), "cap": paid_cap(self.config, label, name), "billing": billing}
 
-    def apply_drain_order(self, rows, names):
+    def apply_drain_order(self, rows, names, disabled):
         """Publish the Claude drain order as credential priorities and switch out accounts that would bill extra
-        usage when they shouldn't; see drain.py."""
+        usage when they shouldn't; see drain.py. `disabled` names the credentials the proxy has switched off."""
         now_utc = datetime.now(timezone.utc)
         with self.lock:
             snap_accounts = self.snapshot.get("accounts") or ()
@@ -1797,11 +1802,16 @@ class Dashboard:
             prepared = []
             for row in source_rows:
                 if row["provider"] == "claude":
-                    percent, reset = self.weekly_seen.get(names[row["id"]], (None, None))
+                    name = names[row["id"]]
+                    percent, reset, seen_at = self.weekly_seen.get(name, (None, None, 0))
+                    # A usage read made well after the last reply knows more than that reply did, for example that
+                    # a reset has given the week back. Right after a reply it can still trail behind.
+                    current = reset and reset > now_utc and self.usage_read_at.get(row["id"], 0) < seen_at + USAGE_READ_LAG
                     prepared.append({
                         **row,
-                        "paid": self.paid_state(row["id"], names[row["id"]], row["label"]),
-                        "weekly_seen": percent if reset and reset > now_utc else None,
+                        "paid": self.paid_state(row["id"], name, row["label"]),
+                        "weekly_seen": percent if current else None,
+                        "unread": name in self.held_out and row["id"] not in self.usage_read_at,
                     })
                 else:
                     prepared.append(dict(row))
@@ -1819,14 +1829,19 @@ class Dashboard:
                 # This plan was read before any Pause still on its way to the next pass; that Pause wins.
                 with self.lock:
                     paused = "paused" in self.pending_fields.get(row["id"], (0, {}))[1]
-                if paused or hold == (name in self.held_out):
+                # The proxy's own switch counts too: an earlier change may have failed, or gone through unanswered.
+                recorded = name in self.held_out
+                if paused or (recorded and name in disabled if hold else not recorded):
                     continue
+                if hold:
+                    self.held_out.set(name, True)
                 try:
                     self.proxy.manage("/credentials/status", "PATCH", {"name": name, "disabled": hold})
                 except (OSError, ValueError) as error:
                     print(f"Hold-out update failed for {row['label']}: {type(error).__name__}", file=sys.stderr, flush=True)
                     continue
-                self.held_out.set(name, hold)
+                if not hold:
+                    self.held_out.set(name, False)
             print(f"{'Held out' if hold else 'Back in rotation'}: {row['label']}"
                   f"{' · ' + step['note'] if step else ''}", file=sys.stderr, flush=True)
         for row in accounts:
@@ -2001,7 +2016,7 @@ class Dashboard:
             seen = drain.weekly_seen(raw)
             if seen is None:
                 return
-            self.weekly_seen[name] = seen
+            self.weekly_seen[name] = (*seen, time.time())
             if seen[0] >= drain.RESERVE_LIMIT and self.reserve_flags.peek(name) and name not in self.held_out:
                 self.inventory_changed.set()
         except Exception as error:  # never hold up the trace
@@ -2428,13 +2443,13 @@ class Dashboard:
         files = self.proxy.manage("/credentials")["files"]
         for file in files:
             if file.get("name") and account_id(file) == identifier:
-                self.reserve_flags.set(file["name"], reserve)
                 fields = {"reserve": reserve}
                 if (file.get("provider") or file.get("type")) != "claude":
                     # Claude priorities follow the drain order, which the pass this wakes recomputes.
                     priority = RESERVE_PRIORITY if reserve else 0
                     self.proxy.manage("/credentials/fields", "PATCH", {"name": file["name"], "priority": priority})
                     fields["priority"] = priority
+                self.reserve_flags.set(file["name"], reserve)  # after the proxy took it, so a refusal changes nothing
                 # Show the move in /api/status now rather than after the next inventory pass.
                 with self.lock:
                     target = self.passes_started + 1
@@ -2475,10 +2490,11 @@ class Dashboard:
                 return {"id": identifier, "paused": paused, "settle": target}
         raise KeyError(identifier)
 
-    def use_reset(self, identifier, kind=None):
+    def use_reset(self, identifier, kind=None, shown=None):
         """Redeem one of a Codex or Claude account's banked usage resets, then read its quota again.
 
-        kind "fable" spends one of a Claude account's Fable resets; anything else must be absent or "standard"."""
+        kind "fable" spends one of a Claude account's Fable resets; anything else must be absent or "standard".
+        `shown`: the resets the click was made on, when the caller can say (see BankedResets.redeem)."""
         if kind not in (None, "standard", "fable"):
             raise ValueError("kind must be standard or fable")
         record = self.resolve_account(identifier)
@@ -2492,7 +2508,7 @@ class Dashboard:
             raise ReauthError(409, f"Sign in to {label} again before using a reset.")
         upstream_id = ((record.get("id_token") or {}).get("chatgpt_account_id")
                        or self.labels.get(record["name"], {}).get("account_id"))
-        result = self.resets.redeem(identifier, label, record["auth_index"], upstream_id, provider, kind == "fable")
+        result = self.resets.redeem(identifier, label, record["auth_index"], upstream_id, provider, kind == "fable", shown)
         with self.lock:
             self.quota_stale.add(identifier)
             resets_summary = self.resets.summary_for(identifier)

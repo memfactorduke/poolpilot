@@ -3,15 +3,23 @@ from contextlib import contextmanager
 from datetime import datetime
 import math
 import os
+import re
 import sqlite3
 from threading import Lock
 import time
 import json
 
 
+def iso_datetime(value):
+    """Read an ISO time from the proxy or a provider. Go drops the trailing zeros of a fraction and can write nine
+    digits, while Python 3.9 reads only three or six. Raises ValueError for anything else."""
+    return datetime.fromisoformat(re.sub(r'\.(\d+)', lambda digits: '.' + digits[1][:6].ljust(6, '0'),
+                                         value.replace('Z', '+00:00'), count=1))
+
+
 def timestamp(value):
     try:
-        result = float(value) if isinstance(value, (int, float)) else datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+        result = float(value) if isinstance(value, (int, float)) else iso_datetime(value).timestamp()
         return result if math.isfinite(result) and result > 0 else None
     except (TypeError, ValueError, AttributeError, OverflowError):
         return None
