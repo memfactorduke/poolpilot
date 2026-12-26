@@ -1,0 +1,33 @@
+--- a/internal/runtime/executor/helps/proxy_helpers.go
++++ b/internal/runtime/executor/helps/proxy_helpers.go
+@@ -124,6 +124,13 @@
+ 	// net/http's DefaultTransport dialer and only probes idle sockets, so it
+ 	// never truncates a long stream that is still flowing.
+ 	proxyPoolKeepAlivePeriod = 30 * time.Second
++
++	// proxyPoolKeepAliveIdle is how long a connection may be quiet before the first
++	// probe. The hub's internet provider forgets some new connections within seconds
++	// (carrier-grade NAT) and says so only when we send something, so a late first
++	// probe leaves the request waiting on a dead connection. Unanswered probes still
++	// repeat every proxyPoolKeepAlivePeriod, so a short outage doesn't end a stream.
++	proxyPoolKeepAliveIdle = 5 * time.Second
+ 
+ 	// proxyPoolCapacity bounds how many credential-scoped pools stay alive.
+ 	//
+@@ -500,10 +507,12 @@
+ 	if !ok {
+ 		return conn
+ 	}
+-	if err := tcp.SetKeepAlive(true); err != nil {
+-		return conn
+-	}
+-	if err := tcp.SetKeepAlivePeriod(proxyPoolKeepAlivePeriod); err != nil {
++	if err := tcp.SetKeepAliveConfig(net.KeepAliveConfig{
++		Enable:   true,
++		Idle:     proxyPoolKeepAliveIdle,
++		Interval: proxyPoolKeepAlivePeriod,
++		Count:    9,
++	}); err != nil {
+ 		return conn
+ 	}
+ 	return conn
