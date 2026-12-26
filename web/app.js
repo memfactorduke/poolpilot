@@ -1938,6 +1938,9 @@ function toggleModel(provider, id, model, toggle) {
     if (result) {
       notice(`${model.display_name || id} ${enabled ? "is on" : "is off"} for every device.`, "success");
     } else {
+      // The hub kept the old setting, so show it even if the read below fails too.
+      const current = catalogModel(provider, id);
+      if (current) current.enabled = !enabled;
       await refresh(true);
       notice(failure?.status === 409
         ? `${model.display_name || id} changed on another device. The current setting is shown; try again if needed.`
