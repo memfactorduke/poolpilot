@@ -1,0 +1,1134 @@
+diff --git a/internal/api/middleware/request_logging.go b/internal/api/middleware/request_logging.go
+index f121bc3..e210707 100644
+--- a/internal/api/middleware/request_logging.go
++++ b/internal/api/middleware/request_logging.go
+@@ -114,6 +114,11 @@ func RequestLoggingMiddleware(logger logging.RequestLogger) gin.HandlerFunc {
+ 			})
+ 		}
+ 
++		if loggerEnabled {
++			// A normal stop waits for this request's trace.
++			defer logging.TrackRequestLog()()
++		}
++
+ 		// Finalize logging after request processing, even if a downstream handler panics
+ 		// and unwinds to an outer recovery middleware.
+ 		defer func() {
+@@ -150,6 +155,10 @@ type fileBodySourceFactory interface {
+ 	NewFileBodySource(prefix string) (*logging.FileBodySource, error)
+ }
+ 
++type websocketSessionFactory interface {
++	NewWebsocketSession(url, method string, headers map[string][]string, requestID string, timestamp time.Time) (*logging.FileBodySource, error)
++}
++
+ // CaptureAuthenticatedRequestBody eagerly captures the request body when full request
+ // logging is enabled after the request has passed authentication.
+ func CaptureAuthenticatedRequestBody(c *gin.Context) {
+@@ -386,17 +395,30 @@ func attachRequestLogSources(c *gin.Context, logger logging.RequestLogger, logge
+ 	if !ok || factory == nil {
+ 		return
+ 	}
++	websocketUpgrade := isResponsesWebsocketUpgrade(c.Request)
++	if sessions, isSessions := logger.(websocketSessionFactory); isSessions && websocketUpgrade {
++		info, errInfo := captureRequestInfo(c, false)
++		if errInfo == nil {
++			// Without a session folder the parts go into separate ones below, which the next start can't match up.
++			if session, errSession := sessions.NewWebsocketSession(info.URL, info.Method, info.Headers, info.RequestID, info.Timestamp); errSession == nil {
++				c.Set(logging.WebsocketTimelineSourceContextKey, session)
++				factory = session
++			}
++		}
++	}
+ 	if source, errSource := factory.NewFileBodySource("api-request"); errSource == nil {
+ 		c.Set(logging.APIRequestSourceContextKey, source)
+ 	}
+ 	if source, errSource := factory.NewFileBodySource("api-response"); errSource == nil {
+ 		c.Set(logging.APIResponseSourceContextKey, source)
+ 	}
+-	if !isResponsesWebsocketUpgrade(c.Request) {
++	if !websocketUpgrade {
+ 		return
+ 	}
+-	if source, errSource := factory.NewFileBodySource("websocket-timeline"); errSource == nil {
+-		c.Set(logging.WebsocketTimelineSourceContextKey, source)
++	if _, hasSession := c.Get(logging.WebsocketTimelineSourceContextKey); !hasSession {
++		if source, errSource := factory.NewFileBodySource("websocket-timeline"); errSource == nil {
++			c.Set(logging.WebsocketTimelineSourceContextKey, source)
++		}
+ 	}
+ 	if source, errSource := factory.NewFileBodySource("api-websocket-timeline"); errSource == nil {
+ 		c.Set(logging.APIWebsocketTimelineSourceContextKey, source)
+@@ -729,117 +751,88 @@ func captureRequestInfoBody(c *gin.Context, info *RequestInfo) error {
+ 	}
+ 
+ 	// Large body (> 256 KiB, up to 150+ MiB): spool losslessly to a seekable temp file.
+-	rawSource, errSource := newRequestBodyFileSource(info)
+-	if errSource != nil {
+-		middlewareCopyBuf64KPool.Put(bufPtr)
++	defer middlewareCopyBuf64KPool.Put(bufPtr)
++	var rawFile *os.File
++	var saved int64 // bytes of the body in rawFile
++	// restoreBody puts the body back together for the handler: the saved part, what was read since, and the unread rest.
++	restoreBody := func(unsaved []byte) {
+ 		c.Request.Body = struct {
+ 			io.Reader
+ 			io.Closer
+ 		}{
+-			Reader: io.MultiReader(bytes.NewReader(head), origBody),
++			Reader: io.MultiReader(io.NewSectionReader(rawFile, 0, saved), bytes.NewReader(unsaved), origBody),
+ 			Closer: origBody,
+ 		}
+-		return errSource
++	}
++	// A body that can't be saved, for example because the disk is full, costs the trace and never the request.
++	goOnUnsaved := func(unsaved []byte, errSave error) error {
++		restoreBody(unsaved)
++		info.Body = []byte(fmt.Sprintf("[REQUEST BODY NOT SAVED: %v]", errSave))
++		log.WithError(errSave).Warn("request logger: could not save a request body, the request goes on without it in its trace")
++		return errSave
++	}
++	rawSource, errSource := newRequestBodyFileSource(info)
++	if errSource != nil {
++		return goOnUnsaved(head, errSource)
+ 	}
+ 	rawFile, errPart := rawSource.CreatePart("body")
+ 	if errPart != nil {
+-		middlewareCopyBuf64KPool.Put(bufPtr)
+ 		_ = rawSource.Cleanup()
+-		c.Request.Body = struct {
+-			io.Reader
+-			io.Closer
+-		}{
+-			Reader: io.MultiReader(bytes.NewReader(head), origBody),
+-			Closer: origBody,
+-		}
+-		return errPart
++		return goOnUnsaved(head, errPart)
+ 	}
++	info.bodyFile = rawFile
+ 	rawPath := rawFile.Name()
+ 
+-	bw := middlewareBufioWriter32KPool.Get().(*bufio.Writer)
+-	bw.Reset(rawFile)
+-
+ 	var streamScan streamTrueScanner
+-	var totalBytes int64
+-	if _, errW := bw.Write(head); errW != nil {
+-		bw.Reset(io.Discard)
+-		middlewareBufioWriter32KPool.Put(bw)
+-		middlewareCopyBuf64KPool.Put(bufPtr)
+-		_ = rawFile.Close()
+-		_ = rawSource.Cleanup()
+-		c.Request.Body = struct {
+-			io.Reader
+-			io.Closer
+-		}{
+-			Reader: io.MultiReader(bytes.NewReader(head), origBody),
+-			Closer: origBody,
++	store := func(chunk []byte) error {
++		written, errWrite := rawFile.Write(chunk)
++		saved += int64(written)
++		if errWrite != nil {
++			_ = rawSource.Cleanup() // the open file stays readable
++			return goOnUnsaved(bytes.Clone(chunk[written:]), errWrite)
+ 		}
+-		return errW
++		streamScan.Write(chunk)
++		return nil
++	}
++	if errStore := store(head); errStore != nil {
++		return errStore
+ 	}
+-	totalBytes = int64(len(head))
+-	streamScan.Write(head)
+-
+ 	for {
+-		n, errR := origBody.Read(readBuf)
+-		if n > 0 {
+-			totalBytes += int64(n)
+-			if configuredMax > 0 && totalBytes > configuredMax {
+-				bw.Reset(io.Discard)
+-				middlewareBufioWriter32KPool.Put(bw)
+-				middlewareCopyBuf64KPool.Put(bufPtr)
+-				_ = rawFile.Close()
+-				_ = rawSource.Cleanup()
+-				_ = origBody.Close()
+-				return &http.MaxBytesError{Limit: configuredMax}
+-			}
+-			if _, errW := bw.Write(readBuf[:n]); errW != nil {
+-				bw.Reset(io.Discard)
+-				middlewareBufioWriter32KPool.Put(bw)
+-				middlewareCopyBuf64KPool.Put(bufPtr)
+-				_ = rawFile.Close()
+-				_ = rawSource.Cleanup()
+-				return errW
+-			}
+-			streamScan.Write(readBuf[:n])
++		// Fill the buffer before each write, because a body often arrives in small pieces.
++		n := 0
++		var errR error
++		for n < len(readBuf) && errR == nil {
++			var more int
++			more, errR = origBody.Read(readBuf[n:])
++			n += more
++		}
++		if configuredMax > 0 && saved+int64(n) > configuredMax {
++			_ = rawSource.Cleanup()
++			_ = origBody.Close()
++			return &http.MaxBytesError{Limit: configuredMax}
++		}
++		if errStore := store(readBuf[:n]); errStore != nil {
++			return errStore
+ 		}
+ 		if errR == io.EOF {
+ 			break
+ 		}
+ 		if errR != nil {
+-			bw.Reset(io.Discard)
+-			middlewareBufioWriter32KPool.Put(bw)
+-			middlewareCopyBuf64KPool.Put(bufPtr)
+-			_ = rawFile.Close()
+ 			_ = rawSource.Cleanup()
++			restoreBody(nil)
+ 			return errR
+ 		}
+ 	}
+-
+-	errFlush := bw.Flush()
+-	bw.Reset(io.Discard)
+-	middlewareBufioWriter32KPool.Put(bw)
+-	middlewareCopyBuf64KPool.Put(bufPtr)
+-	errClose := rawFile.Close()
+ 	_ = origBody.Close()
+-	if errFlush != nil {
+-		_ = rawSource.Cleanup()
+-		return errFlush
+-	}
+-	if errClose != nil {
+-		_ = rawSource.Cleanup()
+-		return errClose
+-	}
+ 
+ 	// Serve c.Request.Body directly from the seekable spooled temp file (zero RAM copy).
+-	handlerFile, errReopen := os.Open(rawPath)
+-	if errReopen != nil {
+-		_ = rawSource.Cleanup()
+-		return errReopen
+-	}
+-	c.Request.Body = handlerFile
++	c.Request.Body = struct {
++		*io.SectionReader
++		io.Closer
++	}{io.NewSectionReader(rawFile, 0, saved), rawFile}
+ 
+ 	if hasZstdContentEncoding(encoding) {
+-		if decodedSource, decodedHasStream, ok := streamDecodeZstdFileToSource(rawPath, totalBytes, info, configuredMax); ok {
++		if decodedSource, decodedHasStream, ok := streamDecodeZstdFileToSource(rawPath, saved, info, configuredMax); ok {
+ 			info.requestBodySource = decodedSource
+ 			info.extraBodySource = rawSource
+ 			info.bodyHasStreamTrue = decodedHasStream
+diff --git a/internal/api/middleware/request_logging_test.go b/internal/api/middleware/request_logging_test.go
+index d1b23bf..9cf0af7 100644
+--- a/internal/api/middleware/request_logging_test.go
++++ b/internal/api/middleware/request_logging_test.go
+@@ -1867,3 +1867,41 @@ func (r repeatingByteReader) Read(p []byte) (int, error) {
+ 	}
+ 	return len(p), nil
+ }
++
++// A trace that can't be written, for example because the disk is full, must not cost the request.
++func TestRequestBodySurvivesFailedSpooling(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	body := make([]byte, 3<<20)
++	for i := range body {
++		body[i] = byte('a' + i*7919%26)
++	}
++	var before syscall.Rlimit
++	if errLimit := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &before); errLimit != nil {
++		t.Skipf("no file size limit here: %v", errLimit)
++	}
++	defer func() { _ = syscall.Setrlimit(syscall.RLIMIT_FSIZE, &before) }()
++	// Writes stop inside the first 256 KiB, inside a later chunk, and never.
++	for _, limit := range []uint64{100_001, 1_000_001, before.Cur} {
++		logsDir := t.TempDir()
++		router := gin.New()
++		router.Use(RequestLoggingMiddleware(logging.NewFileRequestLogger(true, logsDir, "", 0)))
++		var got []byte
++		var errGot error
++		router.POST("/v1/messages", func(c *gin.Context) {
++			CaptureAuthenticatedRequestBody(c)
++			got, errGot = handlers.ReadRequestBody(c)
++			c.Status(http.StatusOK)
++		})
++		if errLimit := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: limit, Max: before.Max}); errLimit != nil {
++			t.Fatal(errLimit)
++		}
++		router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body)))
++		if errGot != nil || !bytes.Equal(got, body) {
++			t.Fatalf("with a file size limit of %d the handler got %d of %d bytes, equal %v, error %v", limit, len(got), len(body), bytes.Equal(got, body), errGot)
++		}
++		entries, errRead := os.ReadDir(logsDir)
++		if errRead != nil || len(entries) != 1 {
++			t.Fatalf("with a file size limit of %d want only the trace in the log folder, got %v %v", limit, entries, errRead)
++		}
++	}
++}
+diff --git a/internal/api/middleware/response_writer.go b/internal/api/middleware/response_writer.go
+index b6d71f8..3296662 100644
+--- a/internal/api/middleware/response_writer.go
++++ b/internal/api/middleware/response_writer.go
+@@ -10,6 +10,7 @@ import (
+ 	"errors"
+ 	"net"
+ 	"net/http"
++	"os"
+ 	"strings"
+ 	"time"
+ 
+@@ -36,6 +37,7 @@ type RequestInfo struct {
+ 	bodyFactory         fileBodySourceFactory       // bodyFactory creates spooled temp files inside logsDir.
+ 	requestBodySource   *logging.FileBodySource     // requestBodySource holds file-backed >256 KiB request bodies without truncation.
+ 	extraBodySource     *logging.FileBodySource     // extraBodySource holds raw wire spool file when requestBodySource holds decoded zstd output.
++	bodyFile            *os.File                    // bodyFile is the spool file the handler reads a >256 KiB request body from.
+ 	bodyHasStreamTrue   bool                        // bodyHasStreamTrue records `"stream": true` detected during spooling.
+ 	deferredBodyCapture *deferredRequestBodyCapture // deferredBodyCapture spools large error-only request bodies.
+ }
+@@ -47,6 +49,11 @@ func (info *RequestInfo) cleanupBodySources() {
+ 	cleanupFileBodySources(info.requestBodySource, info.extraBodySource)
+ 	info.requestBodySource = nil
+ 	info.extraBodySource = nil
++	if info.bodyFile != nil {
++		// Its space is freed only once the file is closed.
++		_ = info.bodyFile.Close()
++		info.bodyFile = nil
++	}
+ }
+ 
+ // ResponseWriterWrapper wraps the standard gin.ResponseWriter to intercept and log response data.
+diff --git a/internal/api/server.go b/internal/api/server.go
+index 099b5dd..a56e737 100644
+--- a/internal/api/server.go
++++ b/internal/api/server.go
+@@ -36,6 +36,9 @@ import (
+ 	"gopkg.in/yaml.v3"
+ )
+ 
++// traceSaveTimeout keeps a restart quick. A WebSocket session that isn't saved in time is published by the next start.
++const traceSaveTimeout = 5 * time.Second
++
+ // Server represents the main API server.
+ // It encapsulates the Gin engine, HTTP server, handlers, and configuration.
+ type Server struct {
+@@ -99,6 +102,9 @@ type Server struct {
+ 
+ 	localPassword string
+ 
++	// cancelRequests ends every request, open WebSockets included, when the server stops.
++	cancelRequests context.CancelFunc
++
+ 	keepAliveEnabled   bool
+ 	keepAliveTimeout   time.Duration
+ 	keepAliveOnTimeout func()
+@@ -266,10 +272,13 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
+ 	}
+ 
+ 	// Create HTTP server
++	requestsCtx, cancelRequests := context.WithCancel(context.Background())
++	s.cancelRequests = cancelRequests
+ 	s.server = &http.Server{
+ 		Addr:              fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
+ 		Handler:           wrapUnconsumedRequestBodyHandler(engine),
+ 		ReadHeaderTimeout: muxSniffDeadline,
++		BaseContext:       func(net.Listener) context.Context { return requestsCtx },
+ 	}
+ 
+ 	return s
+@@ -411,10 +420,11 @@ func (s *Server) Start() error {
+ 	}
+ }
+ 
+-// Stop closes listeners and immediately shuts down the API server without waiting for active connections.
++// Stop closes listeners and immediately shuts down the API server without waiting for active connections to finish.
++// It then waits briefly for the traces of the requests it cut off.
+ //
+ // Parameters:
+-//   - ctx: Context passed for compatibility.
++//   - ctx: Limits the wait for traces, which never takes longer than traceSaveTimeout.
+ //
+ // Returns:
+ //   - error: An error if the server fails to stop
+@@ -455,6 +465,15 @@ func (s *Server) Stop(ctx context.Context) error {
+ 	if s.codexLiveHandler != nil {
+ 		s.codexLiveHandler.Close()
+ 	}
++	// Closing the server leaves WebSockets open, and a WebSocket session is saved as a trace only when it ends.
++	if s.cancelRequests != nil {
++		s.cancelRequests()
++	}
++	saveCtx, cancelSave := context.WithTimeout(ctx, traceSaveTimeout)
++	defer cancelSave()
++	if !logging.FlushPendingRequestLogs(saveCtx) {
++		log.Warn("not every trace was saved before the stop; the next start publishes the open WebSocket sessions that are left")
++	}
+ 	if errCloseServer != nil {
+ 		return fmt.Errorf("failed to shutdown HTTP server: %v", errCloseServer)
+ 	}
+diff --git a/internal/api/server_stop_test.go b/internal/api/server_stop_test.go
+index d540fed..bd92219 100644
+--- a/internal/api/server_stop_test.go
++++ b/internal/api/server_stop_test.go
+@@ -4,11 +4,17 @@ import (
+ 	"context"
+ 	"net"
+ 	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+ 	"github.com/gin-gonic/gin"
++	"github.com/gorilla/websocket"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+ )
+ 
+ func TestServerStop_ViolentShutdownImmediatelyClosesWithoutContextDeadlineError(t *testing.T) {
+@@ -87,3 +93,49 @@ func TestServerStop_ViolentShutdownImmediatelyClosesWithoutContextDeadlineError(
+ 		t.Fatal("timed out waiting for in-flight request to be interrupted by server.Stop")
+ 	}
+ }
++
++// A WebSocket session becomes a trace only when it ends, so a stop has to end it and wait for the trace.
++func TestServerStopSavesOpenWebsocketSession(t *testing.T) {
++	writable := t.TempDir()
++	t.Setenv("WRITABLE_PATH", writable)
++	cfg := &config.Config{}
++	cfg.RequestLog = true
++	server := newTestServerWithConfig(t, cfg)
++	server.handlers.AuthManager.RegisterExecutor(&serverResponsesWebsocketCaptureExecutor{})
++	account := &auth.Auth{ID: "stop-auth", Provider: "codex", Status: auth.StatusActive}
++	if _, errRegister := server.handlers.AuthManager.Register(context.Background(), account); errRegister != nil {
++		t.Fatal(errRegister)
++	}
++	registry.GetGlobalRegistry().RegisterClient(account.ID, account.Provider, []*registry.ModelInfo{{ID: "stop-model"}})
++	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(account.ID) })
++
++	ln, errListen := net.Listen("tcp", "127.0.0.1:0")
++	if errListen != nil {
++		t.Fatal(errListen)
++	}
++	go func() { _ = server.server.Serve(ln) }()
++	conn, _, errDial := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/v1/responses", nil)
++	if errDial != nil {
++		t.Fatal(errDial)
++	}
++	defer func() { _ = conn.Close() }()
++	turn := `{"type":"response.create","model":"stop-model","input":[{"type":"message","role":"user","content":"the only turn"}]}`
++	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(turn)); errWrite != nil {
++		t.Fatal(errWrite)
++	}
++	if _, reply, errReply := conn.ReadMessage(); errReply != nil || !strings.Contains(string(reply), "response.completed") {
++		t.Fatalf("turn failed: %s %v", reply, errReply)
++	}
++
++	if errStop := server.Stop(context.Background()); errStop != nil {
++		t.Fatal(errStop)
++	}
++	entries, errRead := os.ReadDir(filepath.Join(writable, "logs"))
++	if errRead != nil || len(entries) != 1 {
++		t.Fatalf("want only the session's trace, got %v %v", entries, errRead)
++	}
++	trace, errTrace := os.ReadFile(filepath.Join(writable, "logs", entries[0].Name()))
++	if errTrace != nil || !strings.Contains(string(trace), "the only turn") || !strings.Contains(string(trace), "response.completed") {
++		t.Fatalf("the turn is not in the trace: %s %v", trace, errTrace)
++	}
++}
+diff --git a/internal/logging/request_logger_body_source.go b/internal/logging/request_logger_body_source.go
+index bf098a7..71b9706 100644
+--- a/internal/logging/request_logger_body_source.go
++++ b/internal/logging/request_logger_body_source.go
+@@ -48,6 +48,7 @@ var (
+ 	// so startup orphan sweeps never remove live paths.
+ 	activeLogTempPaths sync.Map
+ 	sweptLogDirs       sync.Map
++	deadLogTempOwners  sync.Map // PIDs whose lock file showed that they died, even if another process has the PID now
+ 	liveLockOnce       sync.Once
+ 	liveLockFile       *os.File
+ )
+@@ -150,6 +151,9 @@ func isLogTempOwnerAlive(logsDir string, pid int) bool {
+ 	if pid == os.Getpid() {
+ 		return true
+ 	}
++	if _, dead := deadLogTempOwners.Load(pid); dead {
++		return false
++	}
+ 	for _, lockPath := range []string{
+ 		filepath.Join(logsDir, fmt.Sprintf("%s%d%s", liveLockFilePrefix, pid, liveLockFileSuffix)),
+ 		liveLockPathForPID(pid),
+@@ -166,6 +170,7 @@ func isLogTempOwnerAlive(logsDir string, pid int) bool {
+ 			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+ 			_ = f.Close()
+ 			_ = os.Remove(lockPath)
++			deadLogTempOwners.Store(pid, struct{}{})
+ 			// Lock file exists and is unlocked: original owner died (even if PID was recycled).
+ 			return false
+ 		}
+@@ -203,6 +208,7 @@ func shouldSweepOrphanEntry(logsDir string, entry os.DirEntry, now time.Time) bo
+ 
+ // SweepOrphanedLogTemps removes leftover temp files and request-log-parts-* directories
+ // abandoned by dead proxy processes while leaving live overlapping processes untouched.
++// WebSocket sessions left open in them are published as traces first.
+ func SweepOrphanedLogTemps(logsDir string) int {
+ 	logsDir = strings.TrimSpace(logsDir)
+ 	if logsDir == "" {
+@@ -222,6 +228,9 @@ func SweepOrphanedLogTemps(logsDir string) int {
+ 		}
+ 		full := filepath.Join(clean, entry.Name())
+ 		if entry.IsDir() {
++			if publishOrphanedSession(clean, entry.Name()) {
++				continue
++			}
+ 			if errRm := os.RemoveAll(full); errRm == nil {
+ 				removed++
+ 			}
+@@ -278,6 +287,9 @@ func sweepOrphanedLogTempsOnce(logsDir string) {
+ 				continue
+ 			}
+ 			if item.isDir {
++				if publishOrphanedSession(clean, item.name) {
++					continue
++				}
+ 				if errRm := os.RemoveAll(item.path); errRm == nil {
+ 					removed++
+ 				}
+@@ -306,6 +318,7 @@ type FileBodySource struct {
+ 	appendParts  int
+ 	appendIsPart bool
+ 	cleaned      bool
++	isSession    bool // dir belongs to a WebSocket session and holds its other sources too
+ }
+ 
+ // NewFileBodySourceInDir creates a lazy temp-backed source under baseDir without
+@@ -412,7 +425,7 @@ func (s *FileBodySource) ensureAppendFileLocked(forParts bool) error {
+ 	if errDir := s.ensureDirLocked(); errDir != nil {
+ 		return errDir
+ 	}
+-	file, errCreate := os.CreateTemp(s.dir, "part-*.tmp")
++	file, errCreate := os.CreateTemp(s.dir, fmt.Sprintf("part-%06d-*.tmp", len(s.paths)))
+ 	if errCreate != nil {
+ 		return errCreate
+ 	}
+@@ -446,7 +459,7 @@ func (s *FileBodySource) CreatePart(prefix string) (*os.File, error) {
+ 	if errDir := s.ensureDirLocked(); errDir != nil {
+ 		return nil, errDir
+ 	}
+-	file, errCreate := os.CreateTemp(s.dir, prefix+"-*.tmp")
++	file, errCreate := os.CreateTemp(s.dir, fmt.Sprintf("%s-%06d-*.tmp", prefix, len(s.paths)))
+ 	if errCreate != nil {
+ 		return nil, errCreate
+ 	}
+@@ -503,6 +516,19 @@ func (s *FileBodySource) AppendBytes(data []byte) error {
+ 	return nil
+ }
+ 
++// Flush writes buffered bytes to the source's file, so that they outlive a crash of the proxy.
++func (s *FileBodySource) Flush() error {
++	if s == nil {
++		return nil
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.appendBuf == nil {
++		return nil
++	}
++	return s.appendBuf.Flush()
++}
++
+ // HasPayload reports whether any detail parts were recorded.
+ func (s *FileBodySource) HasPayload() bool {
+ 	if s == nil {
+diff --git a/internal/logging/request_logger_sessions.go b/internal/logging/request_logger_sessions.go
+new file mode 100644
+index 0000000..2a36885
+--- /dev/null
++++ b/internal/logging/request_logger_sessions.go
+@@ -0,0 +1,158 @@
++package logging
++
++import (
++	"encoding/json"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"syscall"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
++	log "github.com/sirupsen/logrus"
++)
++
++const (
++	sessionPartsPrefix  = "request-log-parts-websocket-timeline-"
++	sessionInfoName     = "session.json"
++	finishedTracePrefix = "finished-"
++)
++
++// sessionInfo is what a trace needs besides the parts. It is saved next to them because a WebSocket session becomes a
++// trace only when it closes, often hours after its first turn, and the proxy can stop or crash before that.
++type sessionInfo struct {
++	URL       string
++	Method    string
++	Headers   map[string][]string
++	RequestID string
++	Timestamp time.Time
++}
++
++// NewWebsocketSession creates the timeline source of one WebSocket session. The next start publishes the session if
++// this process doesn't get to it. Its other sources must be created with the returned source's NewFileBodySource.
++func (l *FileRequestLogger) NewWebsocketSession(url, method string, headers map[string][]string, requestID string, timestamp time.Time) (*FileBodySource, error) {
++	masked := make(map[string][]string, len(headers))
++	for key, values := range headers {
++		for _, value := range values {
++			masked[key] = append(masked[key], util.MaskSensitiveHeaderValue(key, value))
++		}
++	}
++	info, errInfo := json.Marshal(sessionInfo{URL: url, Method: method, Headers: masked, RequestID: requestID, Timestamp: timestamp})
++	if errInfo != nil {
++		return nil, errInfo
++	}
++	session, errSource := l.NewFileBodySource("websocket-timeline")
++	if errSource != nil {
++		return nil, errSource
++	}
++	session.isSession = true
++	session.mu.Lock()
++	errSave := session.ensureDirLocked()
++	session.mu.Unlock()
++	if errSave == nil {
++		errSave = os.WriteFile(filepath.Join(session.dir, sessionInfoName), info, 0600)
++	}
++	if errSave != nil {
++		_ = session.Cleanup()
++		return nil, errSave
++	}
++	return session, nil
++}
++
++// NewFileBodySource creates a source that keeps its parts in this source's folder.
++func (s *FileBodySource) NewFileBodySource(prefix string) (*FileBodySource, error) {
++	return NewFileBodySourceInDir(s.dir, prefix)
++}
++
++// keepFinishedTrace moves the finished trace of a WebSocket session into the session's folder and returns its new path.
++// From then on the next start uses that trace and never builds a second one from the parts, wherever this process stops.
++func (s *FileBodySource) keepFinishedTrace(path, filename string) string {
++	if s == nil || !s.isSession {
++		return path
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	kept := filepath.Join(s.dir, finishedTracePrefix+filename)
++	if errRename := os.Rename(path, kept); errRename != nil {
++		return path
++	}
++	return kept
++}
++
++// publishOrphanedSession publishes the WebSocket session that a stopped proxy left in a folder as an ordinary trace and
++// removes the folder. It returns false for anything else, which the caller deletes.
++func publishOrphanedSession(logsDir, name string) bool {
++	if !strings.HasPrefix(name, sessionPartsPrefix) {
++		return false
++	}
++	// Take the folder over first: of two proxies starting at once, only one gets to rename it.
++	dir := filepath.Join(logsDir, sessionPartsPrefix+pidTempSegment()+name[strings.LastIndex(name, "-")+1:])
++	if errClaim := os.Rename(filepath.Join(logsDir, name), dir); errClaim != nil {
++		return false
++	}
++	registerActiveLogTemp(dir)
++	session := orphanedParts(dir)
++	session.isSession = true
++	defer cleanupFileBodySources(session)
++
++	var apiRequest, apiResponse, apiTimeline *FileBodySource
++	entries, _ := os.ReadDir(dir)
++	for _, entry := range entries {
++		path := filepath.Join(dir, entry.Name())
++		switch {
++		case strings.HasPrefix(entry.Name(), finishedTracePrefix):
++			// A second link means that the trace had been published already.
++			if file, errStat := entry.Info(); errStat == nil && linkCount(file) == 1 {
++				_, errLink := claimUniqueLogPath(logsDir, strings.TrimPrefix(entry.Name(), finishedTracePrefix), func(target string) error {
++					return os.Link(path, target)
++				})
++				logOrphanedSession(name, errLink)
++			}
++			return true
++		case strings.HasPrefix(entry.Name(), "request-log-parts-api-request-"):
++			apiRequest = orphanedParts(path)
++		case strings.HasPrefix(entry.Name(), "request-log-parts-api-response-"):
++			apiResponse = orphanedParts(path)
++		case strings.HasPrefix(entry.Name(), "request-log-parts-api-websocket-timeline-"):
++			apiTimeline = orphanedParts(path)
++		}
++	}
++	var info sessionInfo
++	data, errRead := os.ReadFile(filepath.Join(dir, sessionInfoName))
++	if errRead != nil || json.Unmarshal(data, &info) != nil || !session.HasPayload() {
++		return true
++	}
++	l := &FileRequestLogger{logsDir: logsDir}
++	logOrphanedSession(name, publishRequestLog(logsDir, l.generateFilename(info.URL, info.RequestID), func(w io.Writer) error {
++		return l.writeNonStreamingLog(w, info.URL, info.Method, info.Headers, nil, "", nil, nil, session, nil, apiRequest, nil, apiResponse, nil, apiTimeline, nil, 0, nil, nil, info.Timestamp, time.Time{})
++	}, nil, session))
++	return true
++}
++
++func logOrphanedSession(name string, errPublish error) {
++	if errPublish != nil {
++		log.WithError(errPublish).Warnf("request logger: could not publish the WebSocket session left in %s", name)
++		return
++	}
++	log.Infof("request logger: published the WebSocket session left in %s", name)
++}
++
++func linkCount(info os.FileInfo) uint64 {
++	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat != nil {
++		return uint64(stat.Nlink)
++	}
++	return 1
++}
++
++// orphanedParts opens the parts a stopped proxy left in dir. Their names are numbered in the order they were written.
++func orphanedParts(dir string) *FileBodySource {
++	source := &FileBodySource{dir: dir}
++	entries, _ := os.ReadDir(dir)
++	for _, entry := range entries {
++		if info, errInfo := entry.Info(); errInfo == nil && info.Mode().IsRegular() && info.Size() > 0 && strings.HasSuffix(entry.Name(), ".tmp") {
++			source.paths = append(source.paths, filepath.Join(dir, entry.Name()))
++		}
++	}
++	return source
++}
+diff --git a/internal/logging/request_logger_sessions_test.go b/internal/logging/request_logger_sessions_test.go
+new file mode 100644
+index 0000000..bcfa08e
+--- /dev/null
++++ b/internal/logging/request_logger_sessions_test.go
+@@ -0,0 +1,107 @@
++package logging
++
++import (
++	"fmt"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++// After a crash, the next start turns each session left open into one trace, and never into two.
++func TestOrphanedWebsocketSessionsAreEachPublishedOnce(t *testing.T) {
++	t.Setenv("TMPDIR", t.TempDir())
++	logsDir := t.TempDir()
++	logger := NewFileRequestLogger(true, logsDir, "", 0)
++	// PID 1 is always taken, so only the unlocked lock file tells that the proxy which had it is gone.
++	const deadPID = 1
++	if errLock := os.WriteFile(liveLockPathForPID(deadPID), nil, 0600); errLock != nil {
++		t.Fatal(errLock)
++	}
++	crashed := func(id string) *FileBodySource {
++		headers := map[string][]string{"Authorization": {"Bearer very-secret-client-key"}, "User-Agent": {"codex_cli_rs/1"}}
++		session, errSession := logger.NewWebsocketSession("/v1/responses", http.MethodGet, headers, id, time.Now())
++		if errSession != nil {
++			t.Fatal(errSession)
++		}
++		upstream, errUpstream := session.NewFileBodySource("api-request")
++		if errUpstream != nil {
++			t.Fatal(errUpstream)
++		}
++		if errAppend := upstream.AppendBytes([]byte("=== API REQUEST 1 ===\nAuth: provider=codex, auth_id=" + id + "\n")); errAppend != nil {
++			t.Fatal(errAppend)
++		}
++		if errFlush := upstream.Flush(); errFlush != nil {
++			t.Fatal(errFlush)
++		}
++		for turn := 1; turn <= 12; turn++ {
++			part, errPart := session.CreatePart("request")
++			if errPart != nil {
++				t.Fatal(errPart)
++			}
++			_, _ = fmt.Fprintf(part, "%s turn %d.\n", id, turn)
++			_ = part.Close()
++		}
++		left := filepath.Join(logsDir, fmt.Sprintf("%sp%d-%s", sessionPartsPrefix, deadPID, id))
++		if errRename := os.Rename(session.dir, left); errRename != nil {
++			t.Fatal(errRename)
++		}
++		session.dir = left
++		return session
++	}
++	crashed("open1")
++	crashed("open2")
++
++	// These two crashed after their trace was finished: one before it was published, one right after.
++	for _, id := range []string{"finished", "published"} {
++		session := crashed(id)
++		name := "v1-responses-" + id + ".log"
++		finished := filepath.Join(session.dir, finishedTracePrefix+name)
++		if errWrite := os.WriteFile(finished, []byte("the trace of "+id), 0600); errWrite != nil {
++			t.Fatal(errWrite)
++		}
++		if id == "published" {
++			if errLink := os.Link(finished, filepath.Join(logsDir, name)); errLink != nil {
++				t.Fatal(errLink)
++			}
++		}
++	}
++
++	SweepOrphanedLogTemps(logsDir)
++
++	entries, errRead := os.ReadDir(logsDir)
++	if errRead != nil {
++		t.Fatal(errRead)
++	}
++	traces := map[string]string{}
++	for _, entry := range entries {
++		content, errContent := os.ReadFile(filepath.Join(logsDir, entry.Name()))
++		if errContent != nil {
++			t.Fatalf("%s is left over: %v", entry.Name(), errContent)
++		}
++		id := strings.TrimSuffix(entry.Name()[strings.LastIndex(entry.Name(), "-")+1:], ".log")
++		traces[id] = string(content)
++	}
++	if len(entries) != 4 || traces["finished"] != "the trace of finished" || traces["published"] != "the trace of published" {
++		t.Fatalf("want one trace per session, got %v", entries)
++	}
++	for _, id := range []string{"open1", "open2"} {
++		trace := traces[id]
++		previous := 0
++		for _, want := range []string{
++			"=== REQUEST INFO ===\nPoolPilot Trace: atomic-v1\n", "Downstream Transport: websocket\nUpstream Transport: http\n", "User-Agent: codex_cli_rs/1\n",
++			"=== WEBSOCKET TIMELINE ===\n" + id + " turn 1.", id + " turn 2.", id + " turn 9.", id + " turn 10.", id + " turn 12.", "=== API REQUEST 1 ===\nAuth: provider=codex, auth_id=" + id,
++		} {
++			at := strings.Index(trace, want)
++			if at < previous || strings.Count(trace, want) != 1 {
++				t.Fatalf("%q is missing, repeated or out of order in\n%s", want, trace)
++			}
++			previous = at
++		}
++		if strings.Contains(trace, "very-secret-client-key") {
++			t.Fatalf("the client key is in the trace:\n%s", trace)
++		}
++	}
++}
+diff --git a/internal/logging/request_logger_writer.go b/internal/logging/request_logger_writer.go
+index 1423f0c..35c55f9 100644
+--- a/internal/logging/request_logger_writer.go
++++ b/internal/logging/request_logger_writer.go
+@@ -78,7 +78,13 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
+ }
+ 
+ func (l *FileRequestLogger) logRequestWithAllBodySources(url, method string, requestHeaders map[string][]string, body []byte, requestBodySource *FileBodySource, statusCode int, responseHeaders map[string][]string, response, websocketTimeline []byte, websocketTimelineSource *FileBodySource, apiRequest []byte, apiRequestSource *FileBodySource, apiResponse []byte, apiResponseSource *FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *FileBodySource, apiResponseErrors []*interfaces.ErrorMessage, force bool, requestID string, requestTimestamp, apiResponseTimestamp time.Time) error {
+-	defer cleanupFileBodySources(requestBodySource, websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
++	sources := []*FileBodySource{requestBodySource, websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource}
++	handedOver := false
++	defer func() {
++		if !handedOver {
++			cleanupFileBodySources(sources...)
++		}
++	}()
+ 
+ 	if !l.enabled && !force {
+ 		return nil
+@@ -159,9 +165,10 @@ func (l *FileRequestLogger) logRequestWithAllBodySources(url, method string, req
+ 			requestTimestamp,
+ 			apiResponseTimestamp,
+ 		)
+-	}, onPublished); errWrite != nil {
++	}, onPublished, sources...); errWrite != nil {
+ 		return fmt.Errorf("failed to publish request log: %w", errWrite)
+ 	}
++	handedOver = true
+ 
+ 	return nil
+ }
+@@ -371,6 +378,7 @@ type durablePublishJob struct {
+ 	tmp         *os.File
+ 	tmpPath     string
+ 	onPublished func()
++	sources     []*FileBodySource // parts the trace was written from, removed once it is published
+ }
+ 
+ const (
+@@ -381,7 +389,11 @@ const (
+ var (
+ 	durablePublishOnce  sync.Once
+ 	durablePublishQueue chan durablePublishJob
+-	durablePublishWg    sync.WaitGroup
++
++	sessionPublishMu sync.Mutex
++
++	// unsavedRequestLogs counts requests still being handled and traces waiting in the queue.
++	unsavedRequestLogs atomic.Int64
+ )
+ 
+ func startDurablePublishWorkers() {
+@@ -393,7 +405,7 @@ func startDurablePublishWorkers() {
+ 					if err := finishDurablePublishJob(job); err != nil {
+ 						log.WithError(err).Warnf("request logger: async durable publish failed for %s", job.filename)
+ 					}
+-					durablePublishWg.Done()
++					unsavedRequestLogs.Add(-1)
+ 				}
+ 			}()
+ 		}
+@@ -404,6 +416,7 @@ func finishDurablePublishJob(job durablePublishJob) error {
+ 	defer func() {
+ 		_ = os.Remove(job.tmpPath)
+ 		unregisterActiveLogTemp(job.tmpPath)
++		cleanupFileBodySources(job.sources...)
+ 	}()
+ 	errSync := job.tmp.Sync()
+ 	errClose := job.tmp.Close()
+@@ -413,8 +426,12 @@ func finishDurablePublishJob(job durablePublishJob) error {
+ 	if errClose != nil {
+ 		return errClose
+ 	}
++	finished := job.tmpPath
++	for _, source := range job.sources {
++		finished = source.keepFinishedTrace(finished, job.filename)
++	}
+ 	_, errLink := claimUniqueLogPath(job.dir, job.filename, func(target string) error {
+-		return os.Link(job.tmpPath, target)
++		return os.Link(finished, target)
+ 	})
+ 	if errLink != nil {
+ 		return errLink
+@@ -425,9 +442,22 @@ func finishDurablePublishJob(job durablePublishJob) error {
+ 	return nil
+ }
+ 
+-// FlushPendingRequestLogs blocks until all queued background durable trace publications finish.
+-func FlushPendingRequestLogs() {
+-	durablePublishWg.Wait()
++// TrackRequestLog marks a request whose trace isn't saved yet. Call the returned function once it is handed over.
++func TrackRequestLog() func() {
++	unsavedRequestLogs.Add(1)
++	return func() { unsavedRequestLogs.Add(-1) }
++}
++
++// FlushPendingRequestLogs waits until every tracked request has its trace on disk. It reports false if ctx ends first.
++func FlushPendingRequestLogs(ctx context.Context) bool {
++	for unsavedRequestLogs.Load() > 0 {
++		select {
++		case <-ctx.Done():
++			return false
++		case <-time.After(10 * time.Millisecond):
++		}
++	}
++	return true
+ }
+ 
+ func validateLogFilename(filename string) error {
+@@ -441,11 +471,22 @@ func validateLogFilename(filename string) error {
+ // then preserves power-loss durability via tmp.Sync() before atomic os.Link(). In production,
+ // Sync()+Link() runs on a bounded background publisher queue so HTTP completion never stalls on fsync;
+ // under backpressure or in go test, it runs synchronously inline.
+-func publishRequestLog(dir, filename string, write func(io.Writer) error, onPublished func()) error {
+-	return publishRequestLogWithMode(dir, filename, write, onPublished, !testing.Testing())
++// On success it also removes the sources, but only once the trace is safely on disk: until then, a WebSocket session
++// among them can still be published by the next start.
++func publishRequestLog(dir, filename string, write func(io.Writer) error, onPublished func(), sources ...*FileBodySource) error {
++	for _, source := range sources {
++		if source != nil && source.isSession {
++			// One at a time and not through the queue: a stop ends every session at once, and together they would need
++			// twice the space they take up.
++			sessionPublishMu.Lock()
++			defer sessionPublishMu.Unlock()
++			return publishRequestLogWithMode(dir, filename, write, onPublished, false, sources...)
++		}
++	}
++	return publishRequestLogWithMode(dir, filename, write, onPublished, !testing.Testing(), sources...)
+ }
+ 
+-func publishRequestLogWithMode(dir, filename string, write func(io.Writer) error, onPublished func(), async bool) error {
++func publishRequestLogWithMode(dir, filename string, write func(io.Writer) error, onPublished func(), async bool, sources ...*FileBodySource) error {
+ 	if errValidate := validateLogFilename(filename); errValidate != nil {
+ 		return errValidate
+ 	}
+@@ -480,15 +521,16 @@ func publishRequestLogWithMode(dir, filename string, write func(io.Writer) error
+ 		tmp:         tmp,
+ 		tmpPath:     tmpPath,
+ 		onPublished: onPublished,
++		sources:     sources,
+ 	}
+ 	if async {
+ 		startDurablePublishWorkers()
+-		durablePublishWg.Add(1)
++		unsavedRequestLogs.Add(1)
+ 		select {
+ 		case durablePublishQueue <- job:
+ 			return nil
+ 		default:
+-			durablePublishWg.Done()
++			unsavedRequestLogs.Add(-1)
+ 		}
+ 	}
+ 	return finishDurablePublishJob(job)
+diff --git a/internal/runtime/executor/helps/logging_helpers.go b/internal/runtime/executor/helps/logging_helpers.go
+index 0738898..7280581 100644
+--- a/internal/runtime/executor/helps/logging_helpers.go
++++ b/internal/runtime/executor/helps/logging_helpers.go
+@@ -106,14 +106,14 @@ func RecordAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequ
+ 			if errEnd := source.AppendBytes([]byte("\n\n")); errEnd != nil {
+ 				log.WithError(errEnd).Warn("failed to append api request log terminator")
+ 			}
++			// A crash must not lose which account served the turns that are already finished.
++			flushLogSource(source)
++			flushLogSource(apiResponseSourceOrNil(ginCtx))
+ 		} else {
+ 			log.WithError(errWrite).Warn("failed to append api request log part")
+-			if len(info.Body) > 0 {
+-				builder.WriteString(string(info.Body))
+-			} else {
+-				builder.WriteString("<empty>")
+-			}
+-			builder.WriteString("\n\n")
++			// Keep only who served the turn. Every body of a long WebSocket chat holds the whole chat, so keeping them in
++			// memory while the disk is full would use up the proxy's memory.
++			builder.WriteString("[REQUEST BODY NOT SAVED]\n\n")
+ 			requestText = builder.String()
+ 		}
+ 	} else {
+@@ -427,6 +427,9 @@ func RecordAPIWebsocketRequest(ctx context.Context, cfg *config.Config, info Ups
+ 	builder.WriteString("\n")
+ 
+ 	appendAPIWebsocketTimeline(ginCtx, []byte(builder.String()))
++	if source, ok := apiWebsocketTimelineSource(ginCtx); ok {
++		flushLogSource(source)
++	}
+ }
+ 
+ // RecordAPIWebsocketHandshake stores the upstream websocket handshake response metadata.
+@@ -647,7 +650,7 @@ func writeAttemptResponse(ginCtx *gin.Context, attempt *upstreamAttempt, payload
+ 			return
+ 		} else {
+ 			log.WithError(errWrite).Warn("failed to append api response log part")
+-			attempt.responseSource = nil
++			return
+ 		}
+ 	}
+ 	if attempt.response == nil {
+@@ -707,6 +710,12 @@ func apiResponseSourceOrNil(ginCtx *gin.Context) *logging.FileBodySource {
+ 	return source
+ }
+ 
++func flushLogSource(source *logging.FileBodySource) {
++	if errFlush := source.Flush(); errFlush != nil {
++		log.WithError(errFlush).Warn("failed to flush api log part")
++	}
++}
++
+ func appendAPIWebsocketTimeline(ginCtx *gin.Context, chunk []byte) {
+ 	if ginCtx == nil {
+ 		return
+@@ -720,6 +729,7 @@ func appendAPIWebsocketTimeline(ginCtx *gin.Context, chunk []byte) {
+ 			return
+ 		} else {
+ 			log.WithError(errAppend).Warn("failed to append api websocket timeline log part")
++			return
+ 		}
+ 	}
+ 	if existing, exists := ginCtx.Get(apiWebsocketTimelineKey); exists {
+diff --git a/sdk/api/handlers/openai/openai_responses_websocket_toolcall_repair.go b/sdk/api/handlers/openai/openai_responses_websocket_toolcall_repair.go
+index c783fc6..ca6f903 100644
+--- a/sdk/api/handlers/openai/openai_responses_websocket_toolcall_repair.go
++++ b/sdk/api/handlers/openai/openai_responses_websocket_toolcall_repair.go
+@@ -2,6 +2,7 @@ package openai
+ 
+ import (
+ 	"bytes"
++	"crypto/sha256"
+ 	"encoding/json"
+ 	"math"
+ 	"net/http"
+@@ -80,6 +81,7 @@ type websocketToolBlob struct {
+ 	diskOffset int64
+ 	diskLen    uint32
+ 	flags      uint32
++	sum        [sha256.Size]byte // of the item before compression
+ }
+ 
+ type websocketToolOutputCache struct {
+@@ -373,7 +375,12 @@ func (c *websocketToolOutputCache) record(sessionKey string, callID string, item
+ 	// Do not sanitize here: client-originated items also reach this method
+ 	// (repair first pass, turn commit) and must round-trip unchanged.
+ 	// Upstream items are sanitized at their recording entry points.
++	sum := sha256.Sum256(item)
++	if c.touchUnchanged(sessionKey, callID, sum) {
++		return
++	}
+ 	blob := encodeWebsocketToolBlob(item)
++	blob.sum = sum
+ 	blobRAM := len(blob.inline)
+ 
+ 	now := time.Now()
+@@ -451,6 +458,26 @@ func (c *websocketToolOutputCache) record(sessionKey string, callID string, item
+ 	}
+ }
+ 
++// touchUnchanged reports whether exactly this item is stored already, and keeps its session alive if so. Every turn
++// records the whole chat's items again, and storing them again would add another copy of each to the spill file.
++func (c *websocketToolOutputCache) touchUnchanged(sessionKey string, callID string, sum [sha256.Size]byte) bool {
++	shard := &c.shards[websocketToolCacheShardIndex(sessionKey)]
++	shard.mu.Lock()
++	defer shard.mu.Unlock()
++	now := time.Now()
++	c.cleanupShardLocked(shard, now)
++	session := shard.sessions[sessionKey]
++	if session == nil {
++		return false
++	}
++	if blob, exists := session.outputs[callID]; !exists || blob.sum != sum {
++		return false
++	}
++	session.lastSeen = now
++	shard.moveToTailLocked(session)
++	return true
++}
++
+ func (c *websocketToolOutputCache) get(sessionKey string, callID string) (json.RawMessage, bool) {
+ 	sessionKey = strings.TrimSpace(sessionKey)
+ 	callID = strings.TrimSpace(callID)
+@@ -710,17 +737,23 @@ func (t *responsesWebsocketToolCacheTurn) commit() {
+ 	mu.Lock()
+ 	defer mu.Unlock()
+ 	if defaultWebsocketToolOutputCache != nil {
+-		for _, callID := range t.outputOrder {
++		for _, callID := range defaultWebsocketToolOutputCache.newest(t.outputOrder) {
+ 			defaultWebsocketToolOutputCache.record(t.sessionKey, callID, t.outputs[callID])
+ 		}
+ 	}
+ 	if defaultWebsocketToolCallCache != nil {
+-		for _, callID := range t.callOrder {
++		for _, callID := range defaultWebsocketToolCallCache.newest(t.callOrder) {
+ 			defaultWebsocketToolCallCache.record(t.sessionKey, callID, t.calls[callID])
+ 		}
+ 	}
+ }
+ 
++// newest returns the items of a turn that a session has room for. Recording the older ones too would push each of them
++// out again within the same turn, and the next turn would store them all anew.
++func (c *websocketToolOutputCache) newest(callIDs []string) []string {
++	return callIDs[max(0, len(callIDs)-c.maxPerSession):]
++}
++
+ func repairResponsesWebsocketToolCalls(sessionKey string, payload []byte) []byte {
+ 	return repairResponsesWebsocketToolCallsWithCaches(defaultWebsocketToolOutputCache, defaultWebsocketToolCallCache, sessionKey, payload)
+ }
