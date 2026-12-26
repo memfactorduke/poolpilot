@@ -237,7 +237,8 @@ export function PoolCard({ provider, heldOut: held = [] }: { provider: Provider;
         </View>
       ) : (
         <Text style={[type.footnote, { marginTop: 10 }]}>
-          {summary.regular.length ? 'This provider doesn’t report quota.' : 'Every account is in reserve or paused.'}
+          {!summary.regular.length ? 'Every account is in reserve or paused.'
+            : summary.regular.every((account) => account.requires_sign_in) ? 'Sign in to see quota.' : 'This provider doesn’t report quota.'}
         </Text>
       )}
       {(() => {

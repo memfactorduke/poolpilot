@@ -734,10 +734,11 @@ function renderSummary() {
     const summary = pool(provider);
     const main = summary.windows.filter((window) => WINDOW_ORDER.includes(window.name));
     const caps = summary.windows.filter((window) => !WINDOW_ORDER.includes(window.name));
+    const signedOut = (summary.regular.length ? summary.regular : summary.all).every((account) => account.requires_sign_in);
     const cells = main.length ? main.slice(0, 2).map((window) => windowCell(window))
       : [h("div", {class: "win"}, h("div", {class: "k", text: "Quota"}),
-        h("div", {class: "v na", text: summary.signin.length === summary.all.length ? "Sign in to see quota" : "Not reported"}),
-        h("div", {class: "r muted", text: summary.signin.length === summary.all.length ? "" : "This provider doesn't report quota"}))];
+        h("div", {class: "v na", text: signedOut ? "Sign in to see quota" : "Not reported"}),
+        h("div", {class: "r muted", text: signedOut ? "" : "This provider doesn't report quota"}))];
     const tone = {ok: "ok", degraded: "limit", down: "bad", off: "off"}[summary.level];
     const ready = summary.level === "down" ? "Down"
       : summary.regular.length ? `${summary.ready.length} of ${summary.regular.length} ready`

@@ -1640,7 +1640,8 @@ class Dashboard:
                                  "ultrafast_tiers": {slug: tier for slug, tiers in native_cache.get(identifier, (0, {}))[1].items()
                                                      for tier in tiers if tier.get('id') == 'ultrafast'},
                                  "models": model_ids,
-                                 "quota": old[1],
+                                 # Unknown until it signs in again, so its last reading can't pass for quota left.
+                                 "quota": {} if requires_sign_in else old[1],
                                  "resets": self.resets.summary_for(identifier) if provider in ("codex", "claude") else None,
                                  "fable_resets": self.resets.fable_for(identifier) if provider == "claude" else None,
                                  'requires_sign_in': requires_sign_in,
@@ -1712,7 +1713,7 @@ class Dashboard:
                     with self.lock:
                         updated_rows = []
                         for row in self.snapshot["accounts"]:
-                            updates = {"quota": quota_cache.get(row["id"], (0, {}))[1]}
+                            updates = {"quota": {} if row["requires_sign_in"] else quota_cache.get(row["id"], (0, {}))[1]}
                             if row["provider"] == "codex" and row["id"] in plan_sources:
                                 plan_val, weight_val = account_plan(
                                     "codex", *plan_sources[row["id"]], plan_cache.get(row["id"], (0, ""))[1])
