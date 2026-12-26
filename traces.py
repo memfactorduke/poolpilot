@@ -98,6 +98,9 @@ _WS_EVENT = re.compile(rb"^Event: ", re.M)
 _AUTH = re.compile(rb"^Auth: (.*)$", re.M)
 _STATUS = re.compile(rb"^Status: ([1-5][0-9]{2})\r?$", re.M)
 _TYPE = re.compile(rb'^\{"type":"([A-Za-z_.]+)"')
+_ERROR_STATUS = re.compile(rb"^HTTP Status: ([45][0-9]{2})$")
+# Replies that ask a Codex client to send its turn again in full, which it does by itself.
+_RESEND_CODES = {"previous_response_not_found", "upstream_http_replay_required"}
 _SECRET_WORDS = (b"authorization", b"apikey", b"token", b"secret", b"credential", b"password", b"cookie", b"signature")
 
 # C-accelerated regexes for bounded-memory streaming JSON field extraction on >64 KiB JSON lines.
@@ -1044,6 +1047,8 @@ class _TraceStreamParser:
         self.drain_headers = drain.ReplyHeadersCollector()
         self.last_resp_status = 0
         self.last_resp_error = ""
+        self.turn_errors = []  # [status, message] per API ERROR RESPONSE: the failures the proxy passed to its client
+        self.ws_moved = False
         self._resp_in_body = False
         self._api_in_body = False
         self._api_saw_headers = False
@@ -1119,6 +1124,11 @@ class _TraceStreamParser:
                 msg = _extract_error_message(ev)
                 if msg:
                     self.last_resp_error = msg
+        elif sec == b"API ERROR RESPONSE":
+            error = ev.get("error")
+            if isinstance(error, dict) and str(error.get("code")) in _RESEND_CODES:
+                self.turn_errors[-1][0] = 0
+            self.turn_errors[-1][1] = _extract_error_message(ev) or self.turn_errors[-1][1]
 
     def _abort_sec_json(self):
         """Exit whole-section JSON mode (modes 2/3) and replay any buffered lines line-by-line."""
@@ -1302,6 +1312,8 @@ class _TraceStreamParser:
             if label == b"RESPONSE":
                 self.last_resp_status = 0
                 self.last_resp_error = ""
+            elif label == b"API ERROR RESPONSE":
+                self.turn_errors.append([0, ""])
             elif label == b"REQUEST BODY":
                 self._sec_json_mode = 1
                 self._sec_json_buf.clear()
@@ -1384,6 +1396,8 @@ class _TraceStreamParser:
                 self._ws_in_req = bool(_WS_REQUEST.fullmatch(normalized))
             else:
                 stripped = normalized.strip()
+                if stripped.startswith(b'{"error"') and b'"upstream_http_replay_required"' in stripped:
+                    self.ws_moved = True
                 if stripped:
                     self._handle_json_line(stripped)
         elif sec == b"RESPONSE":
@@ -1396,6 +1410,14 @@ class _TraceStreamParser:
                 self._process_body_short_line(line, normalized, whole_mode=3)
         elif sec.startswith(b"API RESPONSE"):
             if (self._api_in_body or not self._api_saw_headers) and normalized != b"Body:":
+                self._process_body_short_line(line, normalized, whole_mode=3)
+        elif sec == b"API ERROR RESPONSE":
+            code = _ERROR_STATUS.fullmatch(normalized)
+            if code and not self._sec_saw_body:
+                self.turn_errors[-1][0] = int(code.group(1))
+            else:
+                if not self._sec_saw_body and not normalized.startswith(b"{"):  # the proxy's own words, not JSON
+                    self.turn_errors[-1][1] = " ".join(_text(normalized).split())[:300]
                 self._process_body_short_line(line, normalized, whole_mode=3)
 
         # Redact line & forward to ChunkWriter
@@ -1662,6 +1684,19 @@ class _TraceStreamParser:
                     self._feed_long_line_part(chunk[pos:], ends_line=False)
                     pos = total
 
+    def _session_outcome(self):
+        """(status, message) of a WebSocket session: its last turn that failed for the client, or 101 when none did.
+
+        The proxy logs an API ERROR RESPONSE only once it has given up on a turn, whichever way it reached the
+        provider. A failure it recovered from on another account shows only as that attempt's own API RESPONSE."""
+        errors = self.turn_errors
+        if self.ws_moved:  # the last error only made the proxy move the client to another account
+            errors = errors[:-1]
+        for status, message in reversed(errors):
+            if status and status != 499:  # 499: the client hung up
+                return status, message
+        return 101, ""
+
     def finish(self):
         if self._long_mode:
             self._feed_long_line_part(b"", ends_line=True)
@@ -1685,7 +1720,10 @@ class _TraceStreamParser:
         request_id = _text(self.headers.get(b"x-request-id", b"")) or self.request_id
         client_ip = _client_ip(self.headers.get(b"x-forwarded-for", b""))
         user_agent = _text(self.headers.get(b"user-agent", b""))[:256]
-        status = self.status if self.status else (101 if downstream == "websocket" else 0)
+        status = self.status
+        reason = self.last_resp_error if self.last_resp_status >= 400 else ""
+        if not status and downstream == "websocket":
+            status, reason = self._session_outcome()
 
         row = {
             "trace_id": self.hasher.hexdigest(),
@@ -1711,7 +1749,7 @@ class _TraceStreamParser:
         }
         derived = StreamedTrace(
             self.speeds,
-            self.last_resp_error if self.last_resp_status >= 400 else "",
+            reason,
             self.drain_headers.result,
         )
         return row, derived

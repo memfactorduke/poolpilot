@@ -691,6 +691,11 @@ def _websocket_turns(timeline):
     return turns
 
 
+def _may_hold_turns(trace):
+    """A failed HTTP request finished no turn. A WebSocket session keeps the ones it finished before a turn failed."""
+    return trace["status"] in (101, 200) or trace["downstream_transport"] == "websocket"
+
+
 class SpeedsCollector:
     """Single-pass streaming extractor for per-turn speed & token rows (zero full-trace retention)."""
 
@@ -823,7 +828,7 @@ class SpeedsCollector:
         self.section = b""
 
     def to_rows(self, trace, modified_ns, untimed=False):
-        if trace["status"] not in (101, 200):
+        if not _may_hold_turns(trace):
             return []
         self._flush_api_request()
         if self.has_ws_timeline:
@@ -916,12 +921,12 @@ def _collect_from_bytes(raw):
 
 
 def turn_rows(trace, raw, modified_ns, untimed=False):
-    """`turn_speeds` rows for a successful trace. `trace` is the row traces.py built for it.
+    """`turn_speeds` rows for a trace's finished turns. `trace` is the row traces.py built for it.
 
     Accepts either raw trace `bytes` or a pre-extracted streaming trace view (`raw.speeds_collector`).
     A turn without a finish time is skipped unless `untimed`, which saves it with its token counts and every
     duration 0, for token totals only (the speed report ignores turns with no total time)."""
-    if trace["status"] not in (101, 200):
+    if not _may_hold_turns(trace):
         return []
     collector = getattr(raw, "speeds_collector", None)
     if collector is not None:
@@ -1771,7 +1776,7 @@ def _iter_backfill_pages(db, limit=None):
     cursor = None
     while True:
         params = None
-        where = "status IN (101, 200)"
+        where = "(status IN (101, 200) OR downstream_transport = 'websocket')"
         if cursor is not None:
             # Qualified, because the query names min(started_at) `started_at` too.
             where += (" AND (traces.started_at, traces.trace_id) > "

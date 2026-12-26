@@ -27,6 +27,25 @@ SSE = (
 )
 
 
+def session(*turns, errors=()):
+    """A Codex session as the proxy logs it with its client on WebSocket and the provider on HTTP. A turn is the speed
+    asked, the event that ended it for the client, and a (speed sent, provider's status) pair per upstream attempt."""
+    timeline, requests, responses = [], [], []
+    for minute, (asked, ended, attempts) in enumerate(turns):
+        at = f"Timestamp: 2026-12-23T10:{minute:02d}"
+        timeline.append(f'{at}:00Z\nEvent: websocket.request\n{{"type":"response.create","model":"gpt-6.1-sol","service_tier":"{asked}"}}\n')
+        timeline.append(f"{at}:30Z\nEvent: websocket.{ended}\n")
+        for speed, status in attempts:
+            n = len(requests) + 1
+            requests.append(f"=== API REQUEST {n} ===\n{at}:0{n % 10}Z\nAuth: provider=codex, auth_id=seat-{n}, type=oauth\n\nHeaders:\n\n"
+                            f'Body:\n{{"model":"gpt-6.1-sol","service_tier":"{speed}"}}\n\n')
+            responses.append(f"=== API RESPONSE {n} ===\n{at}:20Z\n\nStatus: {status}\nHeaders:\n\nBody:\n{{}}\n\n")
+    failures = [f"=== API ERROR RESPONSE ===\nHTTP Status: {status}\n{said}\n\n" for status, said in errors]
+    return ("=== REQUEST INFO ===\nPoolPilot Trace: atomic-v1\nURL: /v1/responses\nDownstream Transport: websocket\n"
+            "Upstream Transport: http\nTimestamp: 2026-12-23T10:00:00Z\n\n=== HEADERS ===\nUser-Agent: codex\n\n"
+            "=== WEBSOCKET TIMELINE ===\n" + "\n".join(timeline) + "\n" + "".join(requests + failures + responses)).encode()
+
+
 class TracesTest(unittest.TestCase):
     def test_sse_complete_and_transport_secrets_redacted(self):
         row = _row("v1-responses-2026-11-04T000102-qwe.log", SSE, 0)
@@ -170,6 +189,30 @@ class TracesTest(unittest.TestCase):
              down_row["ultrafast_turns"], down_row["ultrafast_fallbacks"]),
             ("ultrafast", "priority", 1, 1, 1),
         )
+
+    def test_a_websocket_session_fails_only_when_its_client_saw_a_turn_fail(self):
+        done = 'response\n{"type":"response.completed","response":{"usage":{"input_tokens":9,"output_tokens":5}}}'
+        limit = '{"error":{"type":"usage_limit_reached","message":"Limit reached"}}'
+        stale = '{"error":{"message":"Resend","code":"previous_response_not_found"}}'
+        moved = 'disconnect\n{"error":{"message":"replay","code":"upstream_http_replay_required"}}'
+        fine = ("", done, [("", 200)])
+        for name, log, status, reason, turns in (
+            ("told of a 429", session(fine, ("", 'response\n{"type":"error","status":429}', [("", 429)]), errors=[(429, limit)]),
+             429, "Limit reached", 1),
+            ("cut off by a 503, in OpenAI's indented JSON", session(fine, ("", "disconnect\nx", [("", 503)]), errors=[(503, '{\n  "error": {\n    "message": "Busy"\n  }\n}')]),
+             503, "Busy", 1),
+            ("a turn after the failed one worked", session(("", 'response\n{"type":"error","status":400}', []), fine, errors=[(400, "input must be a list")]),
+             400, "input must be a list", 1),
+            ("another account answered", session(fine, ("", done, [("", 429), ("", 200)])), 101, "", 2),
+            ("asked to resend", session(("", 'response\n{"type":"error","status":409}', []), fine, errors=[(409, stale)]), 101, "", 1),
+            ("moved to another account", session(fine, ("", moved, [("", 429)]), errors=[(429, limit)]), 101, "", 1),
+            ("the client hung up", session(fine, ("", "disconnect\nx", [("", 200)]), errors=[(499, "context canceled")]), 101, "", 1),
+        ):
+            with self.subTest(name):
+                parser = traces._TraceStreamParser("s.log", 0)
+                parser.feed(log)
+                row, derived = parser.finish()
+                self.assertEqual((row["status"], error_reason(derived), len(speeds.turn_rows(row, derived, 0))), (status, reason, turns))
 
     def test_streaming_ingest_large_json_lines_and_derived_callbacks(self):
         # Exceed 64 KiB on single JSON lines to exercise _StreamingJsonFields + long_line_mode.
