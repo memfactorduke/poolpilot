@@ -10,7 +10,7 @@ import { Button, Callout, Card, ProviderGlyph, SectionFooter, SectionHeader, use
 import type { AttentionRow } from '@/lib/attention';
 import { useHub } from '@/lib/hub';
 import {
-  accountsOf, accountState, bankedResets, clockTime, fableResets, heldOut, isFable, planName, plural, pool, providerInfo, quotaWindows, relative,
+  accountsOf, accountState, bankedResets, clockTime, exhaustedWindow, fableResets, heldReason, isFable, planName, plural, pool, providerInfo, quotaWindows, relative,
   returnPhrase, WINDOW_ORDER, windowTitle, type Issue,
 } from '@/lib/model';
 import { levelColor, stateColor, system, usePalette } from '@/lib/theme';
@@ -250,7 +250,7 @@ export function PoolCard({ provider, heldOut: held = [] }: { provider: Provider;
             const banked = summary.all.reduce((sum, account) => sum + (bankedResets(account)?.available ?? 0), 0);
             return banked ? `${plural(banked, 'banked reset')} available` : null;
           })(),
-          held.length ? `${held.map((account) => account.label).join(' and ')} held out to avoid extra charges` : null,
+          held.length ? `${held.map((account) => account.label).join(' and ')} held out` : null,
         ].filter(Boolean);
         return notes.length && summary.windows.length ? <Text style={[type.caption, { marginTop: 12 }]}>{notes.join(' · ')}</Text> : null;
       })()}
@@ -269,12 +269,13 @@ export function AccountRow({ account, last, windowNames }: { account: Account; l
   const plan = planName(account);
   const busy = Object.keys(pending).some((key) => key.endsWith(`:${account.id}`));
   const status = state === 'limit' ? (() => {
-    const out = main.find((window) => window.left <= 0);
+    const out = exhaustedWindow(account, showFable);
     return out?.reset ? `Back ${returnPhrase(out.reset)}` : 'At its limit';
-  })() : state === 'signin' ? 'Needs sign-in' : state === 'down' ? (heldOut(account) ? 'Held out to avoid extra charges' : 'Unavailable')
+  })() : state === 'signin' ? 'Needs sign-in' : state === 'down' ? 'Unavailable' : state === 'held' ? 'Held out'
     : state === 'paused' ? 'Paused' : state === 'reserve' ? 'Reserve' : 'Ready';
-  const statusColor = ['limit', 'signin'].includes(state) || (state === 'down' && !heldOut(account)) ? stateColor(state, palette) : undefined;
+  const statusColor = ['limit', 'signin', 'down'].includes(state) ? stateColor(state, palette) : undefined;
   const extras = [
+    state === 'held' ? heldReason(account) || null : null,
     plan || null,
     resets ? plural(resets.available, 'reset') : null,
     fable ? plural(fable.available, 'Fable reset') : null,
@@ -292,7 +293,7 @@ export function AccountRow({ account, last, windowNames }: { account: Account; l
           ...main.map((window) => `${window.name === 'Session' ? '5-hour' : 'weekly'} ${Math.round(window.left)}% left`)].filter(Boolean).join(', ')}
         style={({ pressed }) => [styles.accountRow, pressed && { backgroundColor: system.fill }]}>
         <View style={styles.accountTop}>
-          <StateDot state={state} size={10} held={state === 'down' && heldOut(account)} />
+          <StateDot state={state} size={10} />
           <Text style={[type.headline, { flexShrink: 1 }]} numberOfLines={2}>{account.label}</Text>
           <View style={{ flex: 1 }} />
           {busy ? <Text style={type.caption}>Saving…</Text> : null}

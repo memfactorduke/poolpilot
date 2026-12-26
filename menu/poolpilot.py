@@ -275,7 +275,9 @@ def seat_record(row, fable=True):
              'blocked' if signed_out else
              'cooldown' if not row.get('available') and (row.get('status') == 'Held out' or not exhausted) else
              'exhausted' if exhausted else 'ready')
-    until = next((w['reset_at'] for w in (short, week) if (w['used'] or 0) >= 100), None)
+    # With both windows used up, the one that resets last keeps the account out.
+    clears = [mb.parse_time(w['reset_at']) for w in (short, week) if (w['used'] or 0) >= 100]
+    until = max(clears).isoformat() if clears and None not in clears else None
     if not row.get('available') and state in mb.OUT_STATES:
         until = reset_time(row.get('cooldown_until')) or until
     plan, weight = row.get('plan', ''), row.get('weight')

@@ -8,7 +8,7 @@ import { ConnectionLine, openSignIn, useTick } from '@/components/pool';
 import { Button, Callout, Card, EmptyState, Pill, ProviderGlyph, QuotaBar, Row, SectionFooter, SectionHeader, Separator, StateChip, type } from '@/components/ui';
 import { useHub } from '@/lib/hub';
 import {
-  accountState, bankedResets, capacityShare, eventTone, exhaustedWindow, fableEffect, fableRefills, fableResets, heldOut,
+  accountState, bankedResets, capacityShare, eventTone, exhaustedWindow, fableEffect, fableRefills, fableResets, heldReason,
   historyEvent, isFable, isPaused, isTokenUpdate, percent, planName, plural, pool, providerInfo, quotaWindows, relative,
   SIGN_IN_PROVIDERS, signInSince, toDate, tokenExpiry, ultrafastDelivered, when, WINDOW_ORDER, windowTitle, type Window,
 } from '@/lib/model';
@@ -44,11 +44,15 @@ function stateCallout(account: Account, showFable: boolean, poolDown: boolean) {
   }
   if (state === 'down') {
     const cause = expiry && expiry < new Date() ? `Its access token expired ${when(expiry)}, ${relative(expiry)}.`
-      : heldOut(account) ? 'The hub is holding it back so it isn’t billed for extra usage while another Claude account can answer.'
-        : `The proxy says “${account.status || 'error'}”.`;
-    const fix = canSignIn ? (heldOut(account) ? '' : ' If it keeps failing, sign in again.') : ' Re-add this account’s key on the hub to restore it.';
-    return <Callout tone={heldOut(account) ? 'plain' : 'bad'} symbol={heldOut(account) ? 'hand.raised.fill' : 'exclamationmark.triangle.fill'}
-      title={poolDown ? `${name} is down because of this account` : heldOut(account) ? 'Held out' : 'Unavailable'} text={`${cause}${fix}`} />;
+      : `The proxy says “${account.status || 'error'}”.`;
+    const fix = canSignIn ? ' If it keeps failing, sign in again.' : ' Re-add this account’s key on the hub to restore it.';
+    return <Callout tone="bad" symbol="exclamationmark.triangle.fill"
+      title={poolDown ? `${name} is down because of this account` : 'Unavailable'} text={`${cause}${fix}`} />;
+  }
+  if (state === 'held') {
+    const reason = heldReason(account);
+    return <Callout tone="plain" symbol="hand.raised.fill" title="Held out"
+      text={`${reason ? `${reason[0].toUpperCase()}${reason.slice(1)}. ` : ''}The hub puts it back by itself.`} />;
   }
   if (state === 'limit') {
     const back = exhaustedWindow(account, showFable)!;
@@ -121,7 +125,7 @@ export default function AccountScreen() {
   const pauseBusy = Boolean(pending[`pause:${account.id}`]);
   const reserveBusy = Boolean(pending[`reserve:${account.id}`]);
   const plan = planName(account);
-  const primarySignIn = canSignIn && ['signin', 'down'].includes(state) && !heldOut(account);
+  const primarySignIn = canSignIn && ['signin', 'down'].includes(state);
   const primaryReset = state === 'limit' && Boolean(resets);
   const primaryResume = state === 'paused';
 
@@ -157,7 +161,7 @@ export default function AccountScreen() {
           <ProviderGlyph provider={account.provider} size={52} />
           <Text style={[type.title2, { textAlign: 'center', marginTop: 12 }]} numberOfLines={2} accessibilityRole="header">{account.label}</Text>
           <View style={styles.heroChips}>
-            <StateChip state={state} held={state === 'down' && heldOut(account)} />
+            <StateChip state={state} />
             {account.ultrafast ? (
               <Pill text={ultrafastDelivered(account) ? 'Ultrafast' : 'Ultrafast not delivered'} symbol="bolt.fill"
                 color={ultrafastDelivered(account) ? palette.indigo : palette.gray} background={ultrafastDelivered(account) ? palette.indigoSoft : palette.graySoft} />

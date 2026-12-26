@@ -56,13 +56,14 @@ export type Palette = ReturnType<typeof usePalette>;
 
 export function stateColor(state: AccountState, palette: Palette) {
   return {
-    ready: palette.green, reserve: palette.indigo, limit: palette.orange, signin: palette.red, down: palette.red, paused: palette.gray,
+    ready: palette.green, reserve: palette.indigo, held: palette.gray, limit: palette.orange, signin: palette.red, down: palette.red, paused: palette.gray,
   }[state];
 }
 
 export function stateSoft(state: AccountState, palette: Palette) {
   return {
-    ready: palette.greenSoft, reserve: palette.indigoSoft, limit: palette.orangeSoft, signin: palette.redSoft, down: palette.redSoft, paused: palette.graySoft,
+    ready: palette.greenSoft, reserve: palette.indigoSoft, held: palette.graySoft, limit: palette.orangeSoft, signin: palette.redSoft,
+    down: palette.redSoft, paused: palette.graySoft,
   }[state];
 }
 

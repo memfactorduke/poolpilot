@@ -1,10 +1,9 @@
 // How the Pool screen presents the issue list from model.ts. Critical issues (the hub, the proxy or a whole pool is
-// down) keep a full banner. Everything else becomes one compact row per account in a "Needs attention" list, and a
-// reserve account the hub is deliberately holding out to avoid extra charges is only noted on its pool card: it needs
-// nothing from the owner.
+// down) keep a full banner. Everything else becomes one compact row per account in a "Needs attention" list, and an
+// account the hub is holding out on purpose is only noted on its pool card: it needs nothing from the owner.
 
 import {
-  accountsOf, accountState, bankedResets, failureCause, heldOut, issues, plural, pool, providerInfo, providers, relative, signInSince,
+  accountsOf, accountState, bankedResets, failureCause, issues, plural, pool, providerInfo, providers, relative, signInSince,
   SIGN_IN_PROVIDERS, isPaused, type Issue,
 } from './model';
 import type { Account, Snapshot, Stats } from './types';
@@ -25,7 +24,7 @@ export interface Attention {
   rows: AttentionRow[];
   /** One sentence on what the sign-ins and outages cost each pool, e.g. "Codex is serving on 2 of 5 regular accounts." */
   effect: string | null;
-  /** Reserve accounts held out to avoid extra charges, by provider. */
+  /** Accounts the hub is holding out on purpose, by provider. */
   heldOut: Record<string, Account[]>;
   /** How many rows need the owner: the number on the Pool tab's badge. */
   count: number;
@@ -47,11 +46,9 @@ export function attention(snapshot: Snapshot | null, stats: Stats | null, showFa
       action: SIGN_IN_PROVIDERS.includes(account.provider) ? 'signin' : 'inspect' });
   }
   for (const account of accountsOf(snapshot)) {
-    if (accountState(account, showFable) !== 'down' || downProviders.has(account.provider)) continue;
-    if (heldOut(account) && account.reserve) {
-      (held[account.provider] ??= []).push(account);
-      continue;
-    }
+    const state = accountState(account, showFable);
+    if (state === 'held') (held[account.provider] ??= []).push(account);
+    if (state !== 'down' || downProviders.has(account.provider)) continue;
     const cause = failureCause(account, showFable).replace(/^is /, '');
     rows.push({ key: `down-${account.id}`, tone: 'bad', icon: 'alert', account, title: `${account.label} is unavailable`,
       subtitle: `${providerInfo(account.provider).name} · ${cause[0].toUpperCase()}${cause.slice(1)}. The hub routes around it.`, action: 'inspect' });

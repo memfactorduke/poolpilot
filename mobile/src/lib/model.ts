@@ -77,9 +77,9 @@ export const PROVIDER_ORDER = ['codex', 'claude', 'xai'];
 export const SIGN_IN_PROVIDERS = ['codex', 'claude'];
 export const ESSENTIAL_PROVIDERS = ['codex', 'claude'];
 
-export type AccountState = 'ready' | 'reserve' | 'limit' | 'signin' | 'down' | 'paused';
+export type AccountState = 'ready' | 'reserve' | 'held' | 'limit' | 'signin' | 'down' | 'paused';
 export const STATE_LABEL: Record<AccountState, string> = {
-  ready: 'Ready', reserve: 'Reserve', limit: 'At limit', signin: 'Needs sign-in', down: 'Unavailable', paused: 'Paused',
+  ready: 'Ready', reserve: 'Reserve', held: 'Held out', limit: 'At limit', signin: 'Needs sign-in', down: 'Unavailable', paused: 'Paused',
 };
 
 const PLAN_NAMES: Record<string, string> = {
@@ -126,16 +126,27 @@ export function quotaWindows(account: Account, showFable = true): Window[] {
     .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
 }
 
-/** Only the 5-hour and weekly windows stop an account; a spent per-model cap (Fable) leaves its other models running. */
+/** Only the 5-hour and weekly windows stop an account; a spent per-model cap (Fable) leaves its other models running.
+ * With both used up, the one that resets last keeps it out. */
 export function exhaustedWindow(account: Account, showFable = true) {
-  return quotaWindows(account, showFable).find((window) => WINDOW_ORDER.includes(window.name) && window.left <= 0) ?? null;
+  const resets = (window: Window) => window.reset?.valueOf() ?? Infinity;
+  return quotaWindows(account, showFable).filter((window) => WINDOW_ORDER.includes(window.name) && window.left <= 0)
+    .sort((a, b) => resets(b) - resets(a))[0] ?? null;
 }
 
 export const isPaused = (account: Account) => account.enabled === false;
 
+/** The hub holds a Claude account out on purpose: a reserve that reached the part of its week it keeps, or an account
+ * that would be billed for extra usage while another can answer. It puts the account back by itself. */
+const heldOut = (account: Account) => /held.?out/i.test(account.status || '');
+/** The hub's own words for why, e.g. "reserve keeps 75% of its week, 78% left · back in 1d 21h". */
+export const heldReason = (account: Account) => /^Held out · (.+)$/.exec(account.drain?.note ?? '')?.[1] ?? '';
+
 export function accountState(account: Account, showFable = true): AccountState {
   if (isPaused(account)) return 'paused';
   if (account.requires_sign_in) return 'signin';
+  // A held reserve waits for its week to reset, even when its 5-hour window is used up too.
+  if (heldOut(account) && (account.reserve || !exhaustedWindow(account, showFable))) return 'held';
   if (exhaustedWindow(account, showFable)) return 'limit';
   if (!account.available) return 'down';
   if (account.reserve) return 'reserve';
@@ -150,7 +161,6 @@ export function planName(account: Account) {
 
 export const signInSince = (account: Account) => toDate(account.auth?.sign_in_required_since ?? account.sign_in_required_at);
 export const tokenExpiry = (account: Account) => toDate(account.auth?.access_token_expires_at ?? account.access_token_expires_at);
-export const heldOut = (account: Account) => /held.?out/i.test(account.status || '');
 
 export function windowTitle(name: string) {
   return name === 'Session' ? 'Session · 5 h' : name === 'Weekly' ? 'Weekly' : `${name} weekly`;
@@ -205,9 +215,9 @@ export function failureCause(account: Account, showFable = true) {
     const back = exhaustedWindow(account, showFable)?.reset;
     return back ? `is at its quota limit until ${when(back)}` : 'is at its quota limit';
   }
+  if (state === 'held') return heldReason(account) ? `is held out (${heldReason(account)})` : 'is held out by the hub';
   const expiry = tokenExpiry(account);
   if (expiry && expiry < new Date()) return `is failing (token expired ${dayLabel(expiry)})`;
-  if (heldOut(account)) return 'is held back to avoid extra charges';
   return `is failing (the proxy says “${account.status || 'error'}”)`;
 }
 

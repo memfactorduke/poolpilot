@@ -105,6 +105,9 @@ class MenuStatusTest(unittest.TestCase):
         self.assertEqual(self.reset_text(quota={
             'Session': {'used': 30.0, 'reset': '2026-11-04T22:00:00+00:00'},
             'Weekly': {'used': 100.0, 'reset': '2026-11-06T06:00:00+00:00'}}), 'Back in 1d 9h')
+        self.assertEqual(self.reset_text(quota={
+            'Session': {'used': 100.0, 'reset': '2026-11-04T22:00:00+00:00'},
+            'Weekly': {'used': 100.0, 'reset': '2026-11-06T06:00:00+00:00'}}), 'Back in 1d 9h')
 
     def test_history_append_only_lossless_and_incremental_poll(self):
         import json, tempfile
