@@ -330,9 +330,10 @@ button.pill:hover{background:var(--hover);border-color:var(--line-3)}
 .acct-line.warn .acct-state{color:var(--amber-text)}
 .acct-detail{min-width:0;color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .acct-line.warn{flex-wrap:wrap;row-gap:4px}
+.acct-line.held .acct-detail{white-space:normal}
 .acct-line.warn .acct-detail{min-width:max-content}
 .acct-reset{flex:none;margin-left:auto;color:var(--amber-text)}
-.acct.reserve .acct-name{color:var(--text-2)}
+.acct.reserve .acct-name,.acct.held .acct-name{color:var(--text-2)}
 .acct.paused{background:var(--sunk);box-shadow:none}
 .acct.paused .acct-name{color:var(--text-3)}
 .empty-col{padding:14px 4px;font-size:var(--fs-sm);color:var(--text-3);line-height:1.5}

@@ -33,6 +33,14 @@ class InstallClientsTest(unittest.TestCase):
                           self.configure(again, chatgpt_login=False, expect_login=False).count('stream_max_retries')),
                          ({'screen_reader_detection_done': True}, 12, True, again, 1))
 
+    def test_a_table_added_inside_the_block_is_kept_or_the_install_refused(self):
+        first, line = self.configure(''), 'http_headers = { "X-Machine" = "studio" }  # mine\n'
+        again = self.configure(first.replace('wire_api =', line + 'wire_api ='))
+        self.assertIn(line, again)
+        self.assertEqual(self.configure(again), again)
+        with self.assertRaisesRegex(ValueError, "Can't carry http_headers"):
+            self.configure(first.replace('wire_api =', 'http_headers.a = "1"\nhttp_headers.b = "2"\nwire_api ='))
+
     def test_skip_is_refused_where_the_codex_desktop_app_is_installed(self):
         with tempfile.TemporaryDirectory() as home:
             (key := Path(home) / 'key').write_text(self.KEY)

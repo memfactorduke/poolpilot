@@ -2,6 +2,7 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Event, Lock, Thread
 import time
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 CALLBACKS = {'codex': (1455, '/auth/callback'), 'claude': (54545, '/callback')}
@@ -159,7 +160,11 @@ class NativeSignIn:
                 try:
                     state = request(f"api/reauth/{session['id']}")
                     failures = 0
-                except OSError:
+                except OSError as error:
+                    if isinstance(error, HTTPError) and error.code in (403, 404, 410):
+                        # Sign-ins live in the hub's memory, so one that was open when it restarted is gone.
+                        result = 'This sign-in is no longer available. Try again to open a fresh one.'
+                        return
                     # A network or hub hiccup must not discard a sign-in the user is finishing.
                     failures += 1
                     if failures == 3:

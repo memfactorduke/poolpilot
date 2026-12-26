@@ -266,7 +266,7 @@ const PROVIDER_ORDER = ["codex", "claude", "xai"];
 const SIGN_IN_PROVIDERS = ["codex", "claude"];
 // Pools the devices depend on: one of these going fully down is worth a banner. Others (xAI) only list in Issues.
 const ESSENTIAL_PROVIDERS = ["codex", "claude"];
-const STATE_LABEL = {ready: "Ready", reserve: "Reserve", limit: "At limit", signin: "Needs sign-in", down: "Unavailable", paused: "Paused"};
+const STATE_LABEL = {ready: "Ready", reserve: "Reserve", held: "Held out", limit: "At limit", signin: "Needs sign-in", down: "Unavailable", paused: "Paused"};
 const PLAN_NAMES = {
   plus: "Plus", team: "Team", pro: "Pro", prolite: "Pro Lite", promax: "Pro Max", free: "Free", edu: "Edu",
   enterprise: "Enterprise", business: "Business", self_serve_business_prolite: "Business Pro Lite",
@@ -315,16 +315,27 @@ function quotaWindows(account) {
 }
 
 // Only the 5-hour and weekly windows stop an account; a spent per-model cap (Fable) leaves its other models running.
+// With both used up, the one that resets last keeps it out.
 function exhaustedWindow(account) {
-  return quotaWindows(account).find((window) => WINDOW_ORDER.includes(window.name) && window.left <= 0) ?? null;
+  const resets = (window) => window.reset?.valueOf() ?? Infinity;
+  return quotaWindows(account).filter((window) => WINDOW_ORDER.includes(window.name) && window.left <= 0)
+    .sort((a, b) => resets(b) - resets(a))[0] ?? null;
 }
 
 // A paused account is out of routing whatever else is true of it, so that state wins.
 const isPaused = (account) => account.enabled === false;
 
+// The hub holds a Claude account out on purpose: a reserve that reached the part of its week it keeps, or an account
+// that would be billed for extra usage while another can answer. It puts the account back by itself.
+const heldOut = (account) => /held.?out/i.test(account.status || "");
+// The hub's own words for why, e.g. "reserve keeps 75% of its week, 78% left · back in 1d 21h".
+const heldReason = (account) => /^Held out · (.+)$/.exec(account.drain?.note ?? "")?.[1] ?? "";
+
 function accountState(account) {
   if (isPaused(account)) return "paused";
   if (account.requires_sign_in) return "signin";
+  // A held reserve waits for its week to reset, even when its 5-hour window is used up too.
+  if (heldOut(account) && (account.reserve || !exhaustedWindow(account))) return "held";
   if (exhaustedWindow(account)) return "limit";
   if (!account.available) return "down";
   if (account.reserve) return "reserve";
@@ -377,9 +388,6 @@ function pool(provider) {
   };
 }
 
-// The hub switches off a Claude account that would be billed for extra usage while another can answer.
-const heldOut = (account) => /held.?out/i.test(account.status || "");
-
 function failureCause(account) {
   const state = accountState(account);
   if (state === "signin") return "needs sign-in";
@@ -388,9 +396,9 @@ function failureCause(account) {
     const back = exhaustedWindow(account)?.reset;
     return back ? `is at its quota limit until ${when(back)}` : "is at its quota limit";
   }
+  if (state === "held") return heldReason(account) ? `is held out (${heldReason(account)})` : "is held out by the hub";
   const expiry = tokenExpiry(account);
   if (expiry && expiry < new Date()) return `is failing (token expired ${dayLabel(expiry)})`;
-  if (heldOut(account)) return "is held back to avoid extra charges";
   return `is failing (the proxy says “${account.status || "error"}”)`;
 }
 
@@ -467,6 +475,10 @@ const appIcon = (app) => (app === "Codex desktop" ? "app" : app === "Earlier req
 // main pool, or the hub itself is gone) also get a banner on the Pool page and a count in the tab title.
 // ---------------------------------------------------------------------------
 
+// A hub that just restarted answers before its first pass over the accounts is done: no accounts, and no word from the
+// proxy yet. Once a pass has failed, the proxy really is out of reach.
+const starting = (status) => status.updated_at === null && !status.passes_done;
+
 function issues() {
   const list = [];
   const signInAction = (account) => (SIGN_IN_PROVIDERS.includes(account.provider)
@@ -476,7 +488,7 @@ function issues() {
     list.push({tone: "bad", critical: true, icon: "alert", title: "Can't reach the hub.", text: `${lastUpdated ? `Showing what it reported at ${clockTime(new Date(lastUpdated))}.` : "Check your connection and Tailscale."} This page retries every 15 seconds.`});
   }
   if (!snapshot) return list;
-  if (!snapshot.proxy_ok) {
+  if (!snapshot.proxy_ok && !starting(snapshot)) {
     list.push({tone: "bad", critical: true, icon: "alert", title: "The hub can't reach the proxy.", text: "Requests from your devices fail until it's back. Account details may be stale."});
   }
   const down = new Set();
@@ -581,7 +593,7 @@ function renderHeader() {
   const label = list.length ? plural(list.length, "issue") : checking ? "Checking" : "All good";
   const name = snapshot ? hubName() : "";
   const needsOwner = list.some((item) => item.tone === "bad");
-  health.replaceChildren(name ? h("span", {class: "health-hub", text: name}) : null,
+  health.replaceChildren(...(name ? [h("span", {class: "health-hub", text: name})] : []),
     h("span", {class: "health-label"}, h("span", {class: `sdot ${list.length ? (needsOwner ? "bad" : "limit") : checking ? "" : "ok"}`}), label),
     icon("chev", "i xs health-chev"));
   health.setAttribute("aria-label", `${name ? `${name}: ` : ""}${label}. Show hub health`);
@@ -734,10 +746,11 @@ function renderSummary() {
     const summary = pool(provider);
     const main = summary.windows.filter((window) => WINDOW_ORDER.includes(window.name));
     const caps = summary.windows.filter((window) => !WINDOW_ORDER.includes(window.name));
+    const signedOut = (summary.regular.length ? summary.regular : summary.all).every((account) => account.requires_sign_in);
     const cells = main.length ? main.slice(0, 2).map((window) => windowCell(window))
       : [h("div", {class: "win"}, h("div", {class: "k", text: "Quota"}),
-        h("div", {class: "v na", text: summary.signin.length === summary.all.length ? "Sign in to see quota" : "Not reported"}),
-        h("div", {class: "r muted", text: summary.signin.length === summary.all.length ? "" : "This provider doesn't report quota"}))];
+        h("div", {class: "v na", text: signedOut ? "Sign in to see quota" : "Not reported"}),
+        h("div", {class: "r muted", text: signedOut ? "" : "This provider doesn't report quota"}))];
     const tone = {ok: "ok", degraded: "limit", down: "bad", off: "off"}[summary.level];
     const ready = summary.level === "down" ? "Down"
       : summary.regular.length ? `${summary.ready.length} of ${summary.regular.length} ready`
@@ -838,6 +851,10 @@ function accountNode(account) {
     line = note("bad", "Needs sign-in", since ? `since ${dayLabel(since)}` : "", since ? `Signed out ${when(since)}` : "");
   } else if (state === "down") {
     line = note("bad", "Unavailable", shortCause(account), failureCause(account));
+  } else if (state === "held") {
+    const reason = heldReason(account);
+    if (reason) spoken.push(reason);
+    line = note("held", "Held out", reason, `${account.label} ${failureCause(account)}`);
   } else if (state === "limit") {
     const back = exhaustedWindow(account)?.reset;
     const resets = bankedResets(account);
@@ -924,13 +941,13 @@ function renderHub() {
   const rate = totals?.requests ? (totals.errors / totals.requests) * 100 : 0;
   element("stat-requests").replaceChildren(totals ? formatCount(totals.requests) : "—");
   element("stat-errors").className = `v num ${errorTone(rate) === "bad" ? "bad-text" : ""}`.trim();
-  element("stat-errors").replaceChildren(totals ? formatCount(totals.errors) : "—", totals?.requests ? h("small", {text: `${rate.toFixed(1)}%`}) : null);
+  element("stat-errors").replaceChildren(totals ? formatCount(totals.errors) : "—", totals?.requests ? h("small", {text: `${rate.toFixed(1)}%`}) : "");
   const tracesOk = snapshot.trace_storage_ok && !routingFailed;
   element("hub-footer").replaceChildren(
     h("span", {class: snapshot.proxy_ok ? "" : "bad-text"}, h("span", {class: `sdot ${snapshot.proxy_ok ? "ok" : "bad"}`}), snapshot.proxy_ok ? "Proxy" : "Proxy down"),
     h("span", {class: tracesOk ? "" : "warn-text"}, h("span", {class: `sdot ${tracesOk ? "ok" : "limit"}`}), tracesOk ? "Traces" : "Traces not answering"),
     snapshot.deferred_oversize_traces ? h("span", {class: "push", title: "Traces over 32 MiB wait in the spool until there's room to store them",
-      text: `${formatCount(snapshot.deferred_oversize_traces)} large ${snapshot.deferred_oversize_traces === 1 ? "trace" : "traces"} queued`}) : null);
+      text: `${formatCount(snapshot.deferred_oversize_traces)} large ${snapshot.deferred_oversize_traces === 1 ? "trace" : "traces"} queued`}) : "");
 }
 
 // Apps are listed in the order of the hub rows they draw from (Codex first), so the hub-to-app wires don't cross.
@@ -1169,8 +1186,8 @@ function drawWires() {
         return;
       }
       for (const {account, state, n, lit} of group) {
-        wire(!known ? "unknown" : state === "limit" ? "limit" : state === "reserve" ? "reserve" : "base", bezier(n.r, n.cy, hub.l, y2), 1, lit);
-        tip(paths.at(-1), state === "limit" ? `${account.label} is at its limit${exhaustedWindow(account)?.reset ? `, back ${returnPhrase(exhaustedWindow(account).reset)}` : ""}`
+        wire(!known ? "unknown" : state === "limit" ? "limit" : ["reserve", "held"].includes(state) ? "reserve" : "base", bezier(n.r, n.cy, hub.l, y2), 1, lit);
+        tip(paths.at(-1), state === "held" ? `${account.label} ${failureCause(account)}` : state === "limit" ? `${account.label} is at its limit${exhaustedWindow(account)?.reset ? `, back ${returnPhrase(exhaustedWindow(account).reset)}` : ""}`
           : known ? `${account.label}: no ${name} requests in the ${windowWords()}` : "Traffic unknown");
       }
     });
@@ -1319,16 +1336,18 @@ function renderInspector() {
     banner = callout("bad", "alert", `Needs sign-in${since ? ` since ${when(since)}` : ""}.`, "The provider rejected this account's token. The hub skips it until you sign in again.");
   } else if (state === "down") {
     const cause = expiry && expiry < new Date() ? `Its access token expired ${when(expiry)}, ${relative(expiry)}.`
-      : heldOut(account) ? "The hub is holding it back so it isn't billed for extra usage while another Claude account can answer."
-        : `The proxy says “${account.status || "error"}”.`;
+      : `The proxy says “${account.status || "error"}”.`;
     const fix = canSignIn ? "If it keeps failing, sign in again." : "Re-add this account's key on the hub to restore it.";
     banner = callout("bad", "alert", summary.level === "down" ? `${name} is down because of this account.` : "Unavailable.", `${cause} ${fix}`);
+  } else if (state === "held") {
+    const reason = heldReason(account);
+    banner = callout("plain", "pause", "Held out.", `${reason ? `${reason[0].toUpperCase()}${reason.slice(1)}. ` : ""}The hub puts it back by itself.`);
   } else if (state === "limit") {
     const back = exhaustedWindow(account);
     banner = callout("warn", "clock", `${windowTitle(back.name)} used up.`, `Back ${back.reset ? `${relative(back.reset)}, at ${when(back.reset)}` : "when the window resets"}. Other ${name} accounts take its requests meanwhile.${bankedResets(account) ? " A banked reset brings it back now." : ""}`);
   } else if (state === "reserve") {
     banner = callout("plain", "archive", "Reserve account.", account.provider === "claude"
-      ? "Joins the drain queue in the last 2 days before its weekly reset and keeps its last 30% for when every regular Claude account is out."
+      ? "Joins the drain queue in the last 2 days before its weekly reset, and before that waits until every regular Claude account is out. The hub always keeps 75% of its week."
       : `Takes work only when every regular ${name} account is out of quota or signed out.`);
   } else if (state === "paused") {
     banner = callout("plain", "pause", "Paused.", `Never takes requests, even when every other ${name} account is out. Resume puts it back${account.reserve ? " in reserve" : " in the pool"}.${account.requires_sign_in ? " It also needs sign-in." : ""}`);
@@ -1937,6 +1956,9 @@ function toggleModel(provider, id, model, toggle) {
     if (result) {
       notice(`${model.display_name || id} ${enabled ? "is on" : "is off"} for every device.`, "success");
     } else {
+      // The hub kept the old setting, so show it even if the read below fails too.
+      const current = catalogModel(provider, id);
+      if (current) current.enabled = !enabled;
       await refresh(true);
       notice(failure?.status === 409
         ? `${model.display_name || id} changed on another device. The current setting is shown; try again if needed.`
@@ -3024,9 +3046,20 @@ async function performRefresh(statusOnly, generation) {
       const model = (data.models?.[provider] ?? []).find((item) => (item.slug ?? item.id) === id);
       if (model) model.enabled = enabled;
     }
+    connectionLost = false;
+    if (!snapshot && starting(data)) {
+      renderHeader();
+      element("status-line").textContent = "The hub is starting. Its accounts will appear here shortly.";
+      return false;
+    }
+    if (snapshot && data.updated_at === null) {
+      // The lists stay empty until a pass succeeds, so keep the last ones.
+      data.accounts = snapshot.accounts;
+      data.models = snapshot.models;
+      if (starting(data)) data.proxy_ok = snapshot.proxy_ok;
+    }
     const first = !snapshot;
     snapshot = data;
-    connectionLost = false;
     lastUpdated = Date.now();
     if (first) playIntro();
     renderPage();

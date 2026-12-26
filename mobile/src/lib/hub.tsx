@@ -8,7 +8,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { AppState } from 'react-native';
 
 import { HubError, hubRequest } from './api';
-import { plural } from './model';
+import { keepLists, plural } from './model';
 import type { Account, AuthEvent, Snapshot, Stats } from './types';
 import { useToast } from './toast';
 
@@ -92,13 +92,15 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     return hubRequest<T>(hubRef.current, path, body, timeout);
   }, []);
 
-  const apply = useCallback((next: Snapshot, forcePersist = false) => {
+  const apply = useCallback((status: Snapshot, forcePersist = false) => {
     const now = Date.now();
+    setConnection('ok');
+    setConnectionMessage('');
+    const next = keepLists(status, snapshotRef.current);
+    if (!next) return;
     snapshotRef.current = next;
     setSnapshot(next);
     setUpdatedAt(now);
-    setConnection('ok');
-    setConnectionMessage('');
     const currentHub = hubRef.current;
     if (currentHub) {
       const snapshotJson = JSON.stringify(next);

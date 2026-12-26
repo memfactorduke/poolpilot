@@ -16,6 +16,20 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parent
 
 
+def started(app):
+    """Whether the app that was just put in place is running within 20 seconds."""
+    # Launch Services can refuse the first open of a freshly replaced bundle; open it once more halfway.
+    for attempt in range(2):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if subprocess.run(['pgrep', '-f', str(app / 'Contents/MacOS/PoolPilot')], capture_output=True).returncode == 0:
+                return True
+            time.sleep(0.25)
+        if attempt == 0:
+            subprocess.run(['/usr/bin/open', str(app)], capture_output=True)
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--hub', required=True, help='Private HTTPS dashboard URL, including its port')
@@ -81,20 +95,14 @@ def main():
         agent.write_bytes(plistlib.dumps({'Label': 'local.poolpilot.menu',
             'ProgramArguments': ['/usr/bin/open', str(destination)], 'RunAtLoad': True}))
         subprocess.run(['launchctl', 'bootstrap', f'gui/{os.getuid()}', str(agent)], check=True)
-        # Launch Services can refuse the first open of a freshly replaced bundle; retry once.
-        executable = str(destination / 'Contents/MacOS/PoolPilot')
-        for attempt in range(2):
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                if subprocess.run(['pgrep', '-f', executable], capture_output=True).returncode == 0:
-                    break
-                time.sleep(0.25)
-            else:
-                if attempt == 0:
-                    subprocess.run(['/usr/bin/open', str(destination)], capture_output=True)
-                    continue
+        if not started(destination):
+            if not previous.exists():
                 raise RuntimeError(f'PoolPilot was installed but did not start. Open {destination} to start it.')
-            break
+            destination.rename(staging / 'failed.app')
+            previous.rename(destination)
+            subprocess.run(['/usr/bin/open', str(destination)], capture_output=True)
+            raise RuntimeError('The new PoolPilot did not start, so the previous version was put back and '
+                               + ('is running.' if started(destination) else f'needs opening: {destination}'))
         print('PoolPilot installed and configured to start at login.')
     finally:
         shutil.rmtree(staging)

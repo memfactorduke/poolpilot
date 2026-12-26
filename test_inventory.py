@@ -267,6 +267,20 @@ class InventoryTest(unittest.TestCase):
         run_pass(again)
         self.assertFalse(files[1]['disabled'])
 
+    def test_a_signed_out_account_shows_no_quota_until_it_signs_in_again(self):
+        files, week, shown = [acct('a.json', 'a', 'codex'), acct('b.json', 'b', 'codex')], {'Weekly': {'used': 0.0}}, []
+        app, _ = collect_once([])
+        app.proxy.files, app.proxy.quotas = files, {'a': week, 'b': week}
+        def wait(_):
+            a, b = app.snapshot['accounts']
+            shown.append(a['quota'])
+            if len(shown) == 3: raise Stop
+            files[0]['requires_sign_in'] = len(shown) == 1
+            app.quota_stale = {b['id']}  # the other account's usage read rewrites every row
+        app.inventory_changed.wait = wait
+        run_pass(app)
+        self.assertEqual(shown, [week, {}, week])
+
     def test_a_billed_reply_wakes_the_next_pass(self):
         app, _ = collect_once([])
         app.speeds_ready, app.inventory_changed = False, Event()

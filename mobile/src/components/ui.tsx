@@ -54,18 +54,16 @@ export function ProviderGlyph({ provider, size = 30 }: { provider: string; size?
 // State
 // ---------------------------------------------------------------------------
 
-/** `held` marks a reserve the hub is deliberately holding out to avoid extra charges: shown as a calm grey, not an outage. */
-export function StateDot({ state, size = 8, held }: { state: AccountState; size?: number; held?: boolean }) {
+export function StateDot({ state, size = 8 }: { state: AccountState; size?: number }) {
   const palette = usePalette();
-  return <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: held ? palette.gray : stateColor(state, palette) }} />;
+  return <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: stateColor(state, palette) }} />;
 }
 
-export function StateChip({ state, small, held }: { state: AccountState; small?: boolean; held?: boolean }) {
+export function StateChip({ state, small }: { state: AccountState; small?: boolean }) {
   const palette = usePalette();
-  const color = held ? palette.gray : stateColor(state, palette);
   return (
-    <View style={[styles.chip, small && styles.chipSmall, { backgroundColor: held ? palette.graySoft : stateSoft(state, palette) }]}>
-      <Text style={[styles.chipText, small && styles.chipTextSmall, { color }]}>{held ? 'Held out' : STATE_LABEL[state]}</Text>
+    <View style={[styles.chip, small && styles.chipSmall, { backgroundColor: stateSoft(state, palette) }]}>
+      <Text style={[styles.chipText, small && styles.chipTextSmall, { color: stateColor(state, palette) }]}>{STATE_LABEL[state]}</Text>
     </View>
   );
 }

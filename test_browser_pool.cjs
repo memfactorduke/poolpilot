@@ -151,6 +151,14 @@ runTest(async () => {
   assert.equal(el('inspector-main-fable-reset').disabled, true);
   assert.match(el('inspector-main-fable-reset').textContent, /nothing to refill/);
 
+  // A reserve held out on purpose gives the hub's reason, raises no issue and isn't told to sign in
+  run(`snapshot.accounts.push({id:'res',provider:'claude',label:'Res',reserve:true,available:false,enabled:true,models:[],status:'Held out',
+      quota:{Session:{used:100},Weekly:{used:24}},drain:{note:'Held out · reserve keeps 75% of its week, 76% left · back in 3d 17h'}});
+    activityCache.set("res",{at:Date.now(),events:[]}); selectedAccount = "res"; renderInspector()`);
+  assert.match(run('accountNode(findAccount("res")).textContent'), /Held outreserve keeps 75% of its week, 76% left/);
+  assert.equal(run('issues().some(i => i.text.includes("Res"))'), false);
+  assert.equal(el('inspector').querySelector('.primary'), null);
+
   // Sticky wire scroll optimization tracks both #hub and #devices so right-hand wires never detach
   let devsTop = 20, draws = 0;
   app.el('canvas').getBoundingClientRect = () => ({left: 0, right: 800, top: 0, bottom: 600, width: 800, height: 600});

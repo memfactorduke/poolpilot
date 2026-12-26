@@ -178,6 +178,13 @@ def remove_managed_block(raw, begin, end):
     return before.rstrip() + ("\n\n" + kept + "\n" if kept else "\n") + (("\n" + after) if after.strip() else "")
 
 
+def reads_as(text, expected):
+    try:
+        return tomllib.loads(text) == expected
+    except tomllib.TOMLDecodeError:
+        return False
+
+
 def provider_extras(raw, begin, end):
     """Settings added to the PoolPilot provider that the installer doesn't manage, such as `stream_max_retries`.
 
@@ -203,8 +210,16 @@ def provider_extras(raw, begin, end):
     verbatim = "\n".join(filter(None, [kept, moved]))
     listed = set(tomllib.loads(verbatim)) if verbatim else set()
     provider_table = tomllib.loads(raw).get("model_providers", {}).get("poolpilot", {})
-    loose = [f"{key} = {json.dumps(value)}" for key, value in provider_table.items()
-             if key not in MANAGED_PROVIDER_KEYS and key not in listed and isinstance(value, (str, int, float, bool))]
+    loose = []
+    for key, value in provider_table.items():
+        if key in MANAGED_PROVIDER_KEYS or key in listed:
+            continue
+        if isinstance(value, (str, int, float, bool)):
+            loose.append(f"{key} = {json.dumps(value)}")
+        else:
+            # A table or list moves only as the owner's own line, when that line says all of it. codex_config refuses
+            # the rest.
+            loose += [text.strip() for text in block[:token] if reads_as(text, {key: value})]
     extra = "\n".join(filter(None, [verbatim, *loose]))
     return raw[:match.end()] + "".join(tail[stop:]), (extra + "\n" if extra else "")
 
@@ -228,7 +243,14 @@ def codex_config(raw, client_key, catalog, inference=INFERENCE, chatgpt_login=No
     raw = pin_catalog_discovery(raw)
     block = provider(client_key, catalog, inference, chatgpt_login, extra).lstrip()
     updated = raw.rstrip() + "\n\n" + begin + "\n" + block + end + "\n"
-    tomllib.loads(updated)
+    added = {key: value for key, value in original.get("model_providers", {}).get("poolpilot", {}).items()
+             if key not in MANAGED_PROVIDER_KEYS}
+    kept = tomllib.loads(updated)["model_providers"]["poolpilot"]
+    lost = [key for key, value in added.items() if kept.get(key) != value]
+    if lost:
+        raise ValueError(f"Can't carry {', '.join(lost)} under [model_providers.poolpilot] in config.toml over to the new "
+                         f"provider block. Write each on one line right after '{end}', then run the installer again. "
+                         "Nothing was changed.")
     return updated
 
 
