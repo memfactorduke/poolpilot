@@ -1773,7 +1773,8 @@ def _iter_backfill_pages(db, limit=None):
         params = None
         where = "status IN (101, 200)"
         if cursor is not None:
-            where += (" AND (started_at, trace_id) > "
+            # Qualified, because the query names min(started_at) `started_at` too.
+            where += (" AND (traces.started_at, traces.trace_id) > "
                       "(parseDateTime64BestEffort({after_at:String}, 3, 'UTC'), {after_id:String})")
             params = {"after_at": cursor[0], "after_id": cursor[1]}
         sql = (
